@@ -9,11 +9,24 @@ returned to Claude as additional context. Never fails the tool call.
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import List, Optional
+
+_HOOK_DIR = os.path.dirname(os.path.abspath(__file__))
+_RUNTIME_HOOKS_DIR = os.path.normpath(
+    os.path.join(_HOOK_DIR, "..", "..", "..", "core", "runtime", "hooks")
+)
+if os.path.isdir(_RUNTIME_HOOKS_DIR) and _RUNTIME_HOOKS_DIR not in sys.path:
+    sys.path.append(_RUNTIME_HOOKS_DIR)
+if _HOOK_DIR not in sys.path:
+    sys.path.insert(0, _HOOK_DIR)
+
+import _harness_contain  # noqa: E402
 
 try:
     import tomllib  # Python 3.11+
@@ -445,6 +458,102 @@ def resolve_ruff(start: Path) -> Optional[List[str]]:
     return [path_ruff] if path_ruff else None
 
 
+def _find_git_root(start: Path) -> Optional[Path]:
+    for folder in (start, *start.parents):
+        if (folder / ".git").exists():
+            return folder
+    return None
+
+
+def _is_under(path: str, base: str) -> bool:
+    b = base.rstrip("/") or "/"
+    return path == b or path.startswith(b + "/")
+
+
+def _which_trusted(name: str, root: Path) -> Optional[str]:
+    if not name or "/" in name or "\\" in name:
+        return None
+    try:
+        root_real = os.path.realpath(str(root))
+    except OSError:
+        return None
+    trusted: List[str] = []
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        if not entry or not os.path.isabs(entry):
+            continue
+        try:
+            entry_real = os.path.realpath(entry)
+        except OSError:
+            continue
+        if _is_under(entry_real, root_real):
+            continue
+        trusted.append(entry)
+    if not trusted:
+        return None
+    return shutil.which(name, path=os.pathsep.join(trusted))
+
+
+def _expected_ruff_version(start: Path, ruff_cmd: List[str]) -> Optional[str]:
+    for folder in (start, *start.parents):
+        ver = _uv_lock_ruff_version(folder / "uv.lock")
+        if ver is not None:
+            return ver
+        if (folder / ".git").exists():
+            break
+    exe = Path(ruff_cmd[0])
+    if exe.name.startswith("ruff") and exe.parent.name in ("bin", "Scripts"):
+        venv_root = exe.parent.parent
+        for meta in venv_root.glob("lib/python*/site-packages/ruff-*.dist-info/METADATA"):
+            try:
+                for line in meta.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if line.startswith("Version:"):
+                        val = line.split(":", 1)[1].strip()
+                        if val:
+                            return val
+            except OSError:
+                continue
+    return None
+
+
+def _trusted_matching_path_ruff(start: Path, root: Path, ruff_cmd: List[str]) -> Optional[str]:
+    expected = _expected_ruff_version(start, ruff_cmd)
+    if not expected:
+        return None
+    candidate = _which_trusted("ruff", root)
+    if not candidate:
+        return None
+    try:
+        out = subprocess.run(
+            [candidate, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0:
+        return None
+    m = re.search(r"\b(\d+\.\d+\.\d+)\b", out.stdout or "")
+    if m and m.group(1) == expected:
+        return candidate
+    return None
+
+
+def _needs_containment(ruff_cmd: List[str], root: Path) -> bool:
+    exe_name = Path(ruff_cmd[0]).name.lower()
+    if exe_name in ("uv", "uv.exe") or len(ruff_cmd) > 1:
+        return True
+    try:
+        exe_real = os.path.realpath(ruff_cmd[0])
+        root_real = os.path.realpath(str(root))
+    except OSError:
+        return True
+    if _is_under(exe_real, root_real):
+        return True
+    return ".venv" in Path(ruff_cmd[0]).parts
+
+
 def run(ruff_cmd: List[str], *args: str, cwd: Optional[str] = None) -> subprocess.CompletedProcess:
     return subprocess.run(
         [*ruff_cmd, *args],
@@ -452,6 +561,37 @@ def run(ruff_cmd: List[str], *args: str, cwd: Optional[str] = None) -> subproces
         text=True,
         timeout=9,
         cwd=cwd,
+    )
+
+
+def _run_step(
+    ruff_cmd: List[str],
+    *args: str,
+    cwd: str,
+    root: Path,
+    resolved: Path,
+    contained_flag: bool,
+) -> subprocess.CompletedProcess:
+    if not contained_flag:
+        return run(ruff_cmd, *args, cwd=cwd)
+    home = os.path.expanduser("~")
+    tmp = os.environ.get("TMPDIR") or tempfile.gettempdir()
+    uv_cache = os.environ.get("UV_CACHE_DIR") or os.path.join(home, ".cache", "uv")
+    ruff_cache = os.environ.get("RUFF_CACHE_DIR") or os.path.join(home, ".cache", "ruff")
+    extra_deny = [
+        str(Path(cwd) / name)
+        for name in ("ruff.toml", ".ruff.toml", "pyproject.toml", "uv.lock", ".venv")
+    ]
+    return _harness_contain.run_contained(
+        [*ruff_cmd, *args],
+        cwd=cwd,
+        root=str(root),
+        home=home,
+        timeout=9.0,
+        allow_write=[str(resolved.parent), tmp, uv_cache, ruff_cache],
+        extra_deny_write=extra_deny,
+        extra_env={"RUFF_CACHE_DIR": ruff_cache, "UV_CACHE_DIR": uv_cache},
+        noted=[True],
     )
 
 
@@ -471,11 +611,55 @@ def main() -> None:
             return
 
         cwd = str(config_root)
-        first = run(ruff_cmd, "check", "--fix", "--force-exclude", "--quiet", str(resolved), cwd=cwd)
+        repo_root = _find_git_root(config_root) or config_root
+        use_contain = _needs_containment(ruff_cmd, repo_root)
+
+        try:
+            first = _run_step(
+                ruff_cmd,
+                "check",
+                "--fix",
+                "--force-exclude",
+                "--quiet",
+                str(resolved),
+                cwd=cwd,
+                root=repo_root,
+                resolved=resolved,
+                contained_flag=use_contain,
+            )
+        except _harness_contain.ContainmentUnavailable:
+            trusted = _trusted_matching_path_ruff(resolved.parent, repo_root, ruff_cmd)
+            if not trusted:
+                return
+            ruff_cmd = [trusted]
+            use_contain = False
+            first = _run_step(
+                ruff_cmd,
+                "check",
+                "--fix",
+                "--force-exclude",
+                "--quiet",
+                str(resolved),
+                cwd=cwd,
+                root=repo_root,
+                resolved=resolved,
+                contained_flag=False,
+            )
+
         if first.returncode == 2 and not first.stdout.strip():
             return
-        run(ruff_cmd, "format", "--force-exclude", "--quiet", str(resolved), cwd=cwd)
-        remaining = run(
+        _run_step(
+            ruff_cmd,
+            "format",
+            "--force-exclude",
+            "--quiet",
+            str(resolved),
+            cwd=cwd,
+            root=repo_root,
+            resolved=resolved,
+            contained_flag=use_contain,
+        )
+        remaining = _run_step(
             ruff_cmd,
             "check",
             "--force-exclude",
@@ -484,6 +668,9 @@ def main() -> None:
             "concise",
             str(resolved),
             cwd=cwd,
+            root=repo_root,
+            resolved=resolved,
+            contained_flag=use_contain,
         )
         report = remaining.stdout.strip()
         if remaining.returncode != 0 and report:

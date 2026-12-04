@@ -339,6 +339,7 @@ def build_module_settings(
 def collect_module_artifacts(
     selected: list[str],
     available: dict[str, dict[str, Any]],
+    harness_dir: str | None = None,
 ) -> tuple[dict[str, tuple[str, int, str]], list[str], dict[str, str]]:
     files: dict[str, tuple[str, int, str]] = {}
     runtime_dirs: list[str] = []
@@ -383,6 +384,27 @@ def collect_module_artifacts(
             with open(block_abs, encoding="utf-8") as fh:
                 raw_block = fh.read().replace("\r\n", "\n").strip() + "\n"
             claude_md_blocks[marker] = raw_block
+
+    if selected:
+        eff_harness = harness_dir
+        if eff_harness is None:
+            first_dir = available.get(selected[0], {}).get("_dir")
+            if isinstance(first_dir, str) and first_dir:
+                eff_harness = os.path.dirname(os.path.dirname(first_dir))
+            else:
+                eff_harness = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        runtime_hooks_dir = os.path.join(eff_harness, "core", "runtime", "hooks")
+        if os.path.isdir(runtime_hooks_dir):
+            for fn in sorted(os.listdir(runtime_hooks_dir)):
+                if not fn.endswith(".py") or fn.startswith("."):
+                    continue
+                src_abs = os.path.join(runtime_hooks_dir, fn)
+                if not os.path.isfile(src_abs):
+                    continue
+                dest_rel = f"hooks/{fn}"
+                if dest_rel in files:
+                    raise UsageError(f"duplicate file destination '{dest_rel}' across enabled modules")
+                files[dest_rel] = (src_abs, 0o644, sha256_file(src_abs))
 
     return files, runtime_dirs, claude_md_blocks
 
@@ -1136,7 +1158,9 @@ def cmd_apply(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     selected = resolve_modules(args.modules, available, manifest=old_manifest, for_check=False)
     base_path, base_hash, base_dict = _resolve_base(args.base)
 
-    new_files, runtime_dirs, claude_md_blocks = collect_module_artifacts(selected, available)
+    new_files, runtime_dirs, claude_md_blocks = collect_module_artifacts(
+        selected, available, harness_dir=harness_dir
+    )
     module_settings = build_module_settings(selected, available, protected, claude_dir)
 
     settings_path = os.path.join(claude_dir, "settings.json")
@@ -1319,7 +1343,9 @@ def _compute_drift(
     selected = resolve_modules(modules_spec, available, manifest=old_manifest, for_check=True)
     base_path, base_hash, base_dict = _resolve_base(base_arg)
 
-    new_files, runtime_dirs, claude_md_blocks = collect_module_artifacts(selected, available)
+    new_files, runtime_dirs, claude_md_blocks = collect_module_artifacts(
+        selected, available, harness_dir=harness_dir
+    )
     module_settings = build_module_settings(selected, available, protected, claude_dir)
 
     drift_items: list[str] = []

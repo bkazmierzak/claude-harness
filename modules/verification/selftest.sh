@@ -941,6 +941,11 @@ p = p.replace("SANDBOX_EXEC = \"/usr/bin/sandbox-exec\"", "SANDBOX_EXEC = \"/non
 pathlib.Path(sys.argv[2]).write_text(p)
 ' "$hooks/verify_on_stop.py" "$work/nosb/verify_on_stop.py"
     [ -f "$hooks/_verify_state.py" ] && cp "$hooks/_verify_state.py" "$work/nosb/_verify_state.py"
+    if [ -f "$hooks/_harness_contain.py" ]; then
+      cp "$hooks/_harness_contain.py" "$work/nosb/_harness_contain.py"
+    elif [ -f "$here/../../core/runtime/hooks/_harness_contain.py" ]; then
+      cp "$here/../../core/runtime/hooks/_harness_contain.py" "$work/nosb/_harness_contain.py"
+    fi
     misserr=$(printf '{"stop_hook_active":false}' | env -i PATH="$PATH" HOME="$chome" TMPDIR="$ctmp" \
       CLAUDE_PROJECT_DIR="$crepo" "$pyabs" "$work/nosb/verify_on_stop.py" 2>&1 >/dev/null)
     record "contain [(f) missing sandbox-exec blocks -> 2]" 2 "$?"

@@ -2186,6 +2186,352 @@ def _launched_cmds(seq: List[Word], depth: int = 0) -> List[List[Word]]:
     return [seq]
 
 
+def _archive_download_scope_problem(
+    name: str,
+    rest: List[Word],
+    cwds: Sequence[Optional[str]],
+    state_dir: Optional[str],
+    scope: Scope,
+) -> Optional[str]:
+    if name == "unzip":
+        return _unzip_scope_problem(rest, cwds, state_dir, scope)
+    if name in ("7z", "7za", "7zz"):
+        return _sevenzip_scope_problem(name, rest, cwds, scope)
+    if name == "cpio":
+        return _cpio_scope_problem(rest, cwds, scope)
+    if name == "curl":
+        return _curl_scope_problem(rest, cwds, scope)
+    if name == "wget":
+        return _wget_scope_problem(rest, cwds, scope)
+    return None
+
+
+def _unzip_scope_problem(
+    rest: List[Word],
+    cwds: Sequence[Optional[str]],
+    state_dir: Optional[str],
+    scope: Scope,
+) -> Optional[str]:
+    readonly = False
+    dest_word: Optional[Word] = None
+    operands: List[Word] = []
+    i = 0
+    opts_done = False
+    while i < len(rest):
+        w = rest[i]
+        i += 1
+        if not w.known:
+            operands.append(w)
+            continue
+        v = w.value
+        if not opts_done and v == "--":
+            opts_done = True
+            operands.extend(rest[i:])
+            break
+        if not opts_done and v.startswith("-") and v != "-":
+            if v == "-d":
+                if i < len(rest):
+                    dest_word = rest[i]
+                    i += 1
+                else:
+                    dest_word = Word("", "", False, False)
+                continue
+            if v.startswith("-d") and len(v) > 2:
+                dest_word = w._replace(value=v[2:])
+                continue
+            if any(ch in v[1:] for ch in "lZtvpc"):
+                readonly = True
+            if v in ("-x", "-P"):
+                i += 1
+            continue
+        operands.append(w)
+    if readonly:
+        return None
+    target_dir = dest_word if dest_word is not None else Word(".", ".", True, False)
+    if operands and operands[0].known:
+        arch_paths = _word_paths(operands[0], cwds)
+        if arch_paths is not None:
+            existing = [p for p in arch_paths if os.path.isfile(p)]
+            if existing:
+                extract_cwds = _word_paths(target_dir, cwds)
+                if extract_cwds is None:
+                    return "scope lock: 'unzip -d' target directory can't be resolved."
+                import zipfile
+                for ap in existing:
+                    try:
+                        with zipfile.ZipFile(ap, "r") as zf:
+                            names = zf.namelist()
+                    except (OSError, zipfile.BadZipFile):
+                        return f"scope lock: 'unzip' archive '{ap}' cannot be opened to verify allowed_paths."
+                    if len(names) > 2000:
+                        return f"scope lock: 'unzip' archive '{ap}' has too many entries ({len(names)}) to verify."
+                    for c in extract_cwds:
+                        if c is None:
+                            return "scope lock: 'unzip' extraction runs in an unknown working directory."
+                        for nm in names:
+                            real_m = os.path.realpath(os.path.join(c, nm))
+                            what = destroys_protected_reason(real_m, state_dir)
+                            if what:
+                                return f"'unzip' would extract over '{real_m}' ({what})."
+                            sv = _scope_violation(real_m, scope)
+                            if sv:
+                                return f"scope lock: 'unzip' member {sv}."
+                return None
+    return _check_target_words("unzip", [target_dir], cwds, scope)
+
+
+def _sevenzip_scope_problem(
+    name: str,
+    rest: List[Word],
+    cwds: Sequence[Optional[str]],
+    scope: Scope,
+) -> Optional[str]:
+    out_dir: Optional[Word] = None
+    operands: List[Word] = []
+    opts_done = False
+    for w in rest:
+        if not w.known:
+            operands.append(w)
+            continue
+        v = w.value
+        if not opts_done and v == "--":
+            opts_done = True
+            continue
+        if not opts_done and v.startswith("-") and v != "-":
+            if v == "-o":
+                out_dir = Word("", "", False, False)
+            elif v.startswith("-o") and len(v) > 2:
+                out_dir = w._replace(value=v[2:])
+            continue
+        if out_dir is not None and not out_dir.known and out_dir.value == "":
+            out_dir = w
+            continue
+        operands.append(w)
+    sub = operands[0].value if operands and operands[0].known else ""
+    if sub in ("l", "t", "i", "h"):
+        return None
+    if sub in ("a", "u", "d", "rn") and len(operands) > 1:
+        return _check_target_words(name, [operands[1]], cwds, scope)
+    target = out_dir if out_dir is not None else Word(".", ".", True, False)
+    return _check_target_words(name, [target], cwds, scope)
+
+
+def _cpio_scope_problem(
+    rest: List[Word],
+    cwds: Sequence[Optional[str]],
+    scope: Scope,
+) -> Optional[str]:
+    mode_extract = False
+    mode_create = False
+    mode_pass = False
+    mode_list = False
+    dir_word: Optional[Word] = None
+    out_file: Optional[Word] = None
+    operands: List[Word] = []
+    i = 0
+    opts_done = False
+    while i < len(rest):
+        w = rest[i]
+        i += 1
+        if not w.known:
+            operands.append(w)
+            continue
+        v = w.value
+        if not opts_done and v == "--":
+            opts_done = True
+            operands.extend(rest[i:])
+            break
+        if not opts_done and v.startswith("--"):
+            if v == "--extract":
+                mode_extract = True
+            elif v == "--create":
+                mode_create = True
+            elif v == "--pass-through":
+                mode_pass = True
+            elif v == "--list":
+                mode_list = True
+            elif v == "--directory" and i < len(rest):
+                dir_word = rest[i]
+                i += 1
+            elif v.startswith("--directory="):
+                dir_word = w._replace(value=v[12:])
+            elif v == "--file" and i < len(rest):
+                out_file = rest[i]
+                i += 1
+            elif v.startswith("--file="):
+                out_file = w._replace(value=v[7:])
+            continue
+        if not opts_done and v.startswith("-") and v != "-":
+            flags = v[1:]
+            if "t" in flags:
+                mode_list = True
+            if "i" in flags:
+                mode_extract = True
+            if "o" in flags:
+                mode_create = True
+            if "p" in flags:
+                mode_pass = True
+            if "D" in flags:
+                after_d = flags.split("D", 1)[1]
+                if after_d:
+                    dir_word = w._replace(value=after_d)
+                elif i < len(rest):
+                    dir_word = rest[i]
+                    i += 1
+            if "F" in flags or "O" in flags:
+                ch = "F" if "F" in flags else "O"
+                after_f = flags.split(ch, 1)[1]
+                if after_f:
+                    out_file = w._replace(value=after_f)
+                elif i < len(rest):
+                    out_file = rest[i]
+                    i += 1
+            continue
+        operands.append(w)
+    if mode_list:
+        return None
+    if mode_extract:
+        target = dir_word if dir_word is not None else Word(".", ".", True, False)
+        return _check_target_words("cpio", [target], cwds, scope)
+    if mode_create and out_file is not None:
+        return _check_target_words("cpio", [out_file], cwds, scope)
+    if mode_pass and operands:
+        return _check_target_words("cpio", [operands[-1]], cwds, scope)
+    return None
+
+
+def _curl_scope_problem(
+    rest: List[Word],
+    cwds: Sequence[Optional[str]],
+    scope: Scope,
+) -> Optional[str]:
+    targets: List[Word] = []
+    out_dir: Optional[Word] = None
+    remote_name = False
+    i = 0
+    opts_done = False
+    while i < len(rest):
+        w = rest[i]
+        i += 1
+        if not w.known or opts_done or not w.value.startswith("-") or w.value == "-":
+            if w.known and w.value == "--" and not opts_done:
+                opts_done = True
+            continue
+        v = w.value
+        if v == "--output":
+            targets.append(rest[i] if i < len(rest) else Word("", "", False, False))
+            i += 1
+        elif v.startswith("--output="):
+            targets.append(w._replace(value=v[9:]))
+        elif v == "--output-dir":
+            if i < len(rest):
+                out_dir = rest[i]
+                i += 1
+        elif v.startswith("--output-dir="):
+            out_dir = w._replace(value=v[13:])
+        elif v in ("--remote-name", "--remote-name-all"):
+            remote_name = True
+        elif not v.startswith("--"):
+            flags = v[1:]
+            if "O" in flags:
+                remote_name = True
+            if "o" in flags:
+                after_o = flags.split("o", 1)[1]
+                if after_o:
+                    targets.append(w._replace(value=after_o))
+                else:
+                    targets.append(rest[i] if i < len(rest) else Word("", "", False, False))
+                    i += 1
+    non_stdout = [t for t in targets if not (t.known and t.value == "-")]
+    if non_stdout:
+        if out_dir is not None:
+            resolved_targets: List[Word] = []
+            for t in non_stdout:
+                if t.known and not os.path.isabs(t.value):
+                    if not out_dir.known:
+                        resolved_targets.append(Word("", t.raw, False, False))
+                    else:
+                        resolved_targets.append(t._replace(value=os.path.join(out_dir.value, t.value)))
+                else:
+                    resolved_targets.append(t)
+            non_stdout = resolved_targets
+        prob = _check_target_words("curl", non_stdout, cwds, scope)
+        if prob:
+            return prob
+    if remote_name:
+        dest_dir = out_dir if out_dir is not None else Word(".", ".", True, False)
+        return _check_target_words("curl -O", [dest_dir], cwds, scope)
+    return None
+
+
+def _wget_scope_problem(
+    rest: List[Word],
+    cwds: Sequence[Optional[str]],
+    scope: Scope,
+) -> Optional[str]:
+    targets: List[Word] = []
+    dir_prefix: Optional[Word] = None
+    spider = False
+    has_operands = False
+    i = 0
+    opts_done = False
+    while i < len(rest):
+        w = rest[i]
+        i += 1
+        if not w.known:
+            has_operands = True
+            continue
+        v = w.value
+        if not opts_done and v == "--":
+            opts_done = True
+            if i < len(rest):
+                has_operands = True
+            break
+        if not opts_done and v.startswith("-") and v != "-":
+            if v == "--spider":
+                spider = True
+            elif v == "--output-document":
+                targets.append(rest[i] if i < len(rest) else Word("", "", False, False))
+                i += 1
+            elif v.startswith("--output-document="):
+                targets.append(w._replace(value=v[18:]))
+            elif v == "--directory-prefix":
+                if i < len(rest):
+                    dir_prefix = rest[i]
+                    i += 1
+            elif v.startswith("--directory-prefix="):
+                dir_prefix = w._replace(value=v[19:])
+            elif not v.startswith("--"):
+                flags = v[1:]
+                if "P" in flags:
+                    after_p = flags.split("P", 1)[1]
+                    if after_p:
+                        dir_prefix = w._replace(value=after_p)
+                    elif i < len(rest):
+                        dir_prefix = rest[i]
+                        i += 1
+                if "O" in flags:
+                    after_o = flags.split("O", 1)[1]
+                    if after_o:
+                        targets.append(w._replace(value=after_o))
+                    else:
+                        targets.append(rest[i] if i < len(rest) else Word("", "", False, False))
+                        i += 1
+            continue
+        has_operands = True
+    if spider:
+        return None
+    if targets:
+        non_stdout = [t for t in targets if not (t.known and t.value == "-")]
+        if not non_stdout:
+            return None
+        return _check_target_words("wget", non_stdout, cwds, scope)
+    if has_operands:
+        dest_dir = dir_prefix if dir_prefix is not None else Word(".", ".", True, False)
+        return _check_target_words("wget", [dest_dir], cwds, scope)
+    return None
+
+
 def _bash_scope_problem(seg: Segment, seq: List[Word], cwds: Sequence[Optional[str]],
                         env: Env, state_dir: Optional[str], scope: Scope) -> Optional[str]:
     """Enforce active-phase allowed_paths on non-git Bash commands when scope lock is active."""
@@ -2228,6 +2574,11 @@ def _bash_scope_problem(seg: Segment, seq: List[Word], cwds: Sequence[Optional[s
             continue
         if name == "tar":
             prob = _tar_scope_problem(rest, cwds, state_dir, scope)
+            if prob:
+                return prob
+            continue
+        if name in ("unzip", "7z", "7za", "7zz", "cpio", "curl", "wget"):
+            prob = _archive_download_scope_problem(name, rest, cwds, state_dir, scope)
             if prob:
                 return prob
             continue
@@ -2404,6 +2755,14 @@ def _check_bash_toks(toks: List[Tok], cwds: List[Optional[str]], state_dir: Opti
                     return f"'{a}' disables git hooks."
                 if "core.hookspath" in text.lower():
                     return "changing core.hooksPath disables git hooks."
+                if name == "GIT_CONFIG_PARAMETERS" or re.fullmatch(r"GIT_CONFIG_KEY_\d+", name):
+                    low_t = text.lower()
+                    for dkey in _DANGEROUS_GIT_CONFIG_EXACT:
+                        if dkey in low_t:
+                            return f"{name} setting '{dkey}' can execute arbitrary programs."
+                    for dpfx in _DANGEROUS_GIT_CONFIG_PREFIXES:
+                        if dpfx in low_t:
+                            return f"{name} setting '{dpfx}*' can execute arbitrary programs."
         for (op, raw_target), tk in zip(seg.redirects, seg.redirect_kinds):
             if ">" not in op or not raw_target or raw_target.isdigit() or raw_target == "-":
                 continue
@@ -2864,6 +3223,35 @@ def _check_git(argv: List[str], cwd: str, state_dir: Optional[str],
     return None
 
 
+_DANGEROUS_GIT_CONFIG_EXACT = frozenset({
+    "core.fsmonitor", "core.sshcommand", "core.hookspath",
+    "core.pager", "credential.helper", "diff.external",
+})
+_DANGEROUS_GIT_CONFIG_PREFIXES = ("filter.", "alias.")
+_GIT_REMOTE_EXEC_SUBS = frozenset({"push", "fetch", "pull", "clone", "ls-remote", "archive"})
+
+
+def _dangerous_git_config_key(raw: str) -> Optional[str]:
+    key = raw.split("=", 1)[0].strip().lower()
+    if key in _DANGEROUS_GIT_CONFIG_EXACT:
+        return key
+    for prefix in _DANGEROUS_GIT_CONFIG_PREFIXES:
+        if key.startswith(prefix):
+            return key
+    return None
+
+
+def _is_git_remote_exec_flag(tok: str) -> bool:
+    if not tok.startswith("--"):
+        return False
+    opt_name = tok.split("=", 1)[0]
+    if opt_name in ("--exec", "--receive-pack", "--upload-pack"):
+        return True
+    if len(opt_name) >= 6 and "--receive-pack".startswith(opt_name):
+        return True
+    return len(opt_name) >= 8 and "--upload-pack".startswith(opt_name)
+
+
 def _check_git_split(split: GitSplit, cwd: str, state_dir: Optional[str],
                      scope: Optional[Scope] = None, redirects: Sequence[Tuple[str, str]] = (),
                      redirect_kinds: Sequence[str] = (), env: Optional[Env] = None,
@@ -2878,21 +3266,54 @@ def _check_git_split(split: GitSplit, cwd: str, state_dir: Optional[str],
         if name == "-c" and v is not None:
             key, eq2, val = v.partition("=")
             reason = _alias_problem(key, val if eq2 else "")
+            if not reason:
+                dkey = _dangerous_git_config_key(key)
+                if dkey:
+                    reason = f"git -c setting '{dkey}' can execute arbitrary programs."
+        elif name.startswith("-c") and not name.startswith("--") and len(name) > 2:
+            key, eq2, val = name[2:].partition("=")
+            reason = _alias_problem(key, val if eq2 else "")
+            if not reason:
+                dkey = _dangerous_git_config_key(key)
+                if dkey:
+                    reason = f"git -c setting '{dkey}' can execute arbitrary programs."
         elif name == "--config-env":
             spec = rest if eq else (v or "")
-            reason = _alias_problem(spec.partition("=")[0], None)
+            key = spec.partition("=")[0]
+            reason = _alias_problem(key, None)
+            if not reason:
+                dkey = _dangerous_git_config_key(key)
+                if dkey:
+                    reason = f"git --config-env setting '{dkey}' can execute arbitrary programs."
         else:
             reason = None
         if reason:
             return reason
-    if sub == "config" and not any(t in ("--get", "--get-all", "--get-regexp", "--list", "-l",
-                                         "--unset", "--unset-all", "get", "list", "unset")
-                                   for t in args):
-        for i, t in enumerate(args):
-            if t.lower().startswith("alias."):
-                reason = _alias_problem(t, args[i + 1] if i + 1 < len(args) else "")
-                if reason:
-                    return reason
+    if sub == "config":
+        is_readonly = any(
+            t in ("--get", "--get-all", "--get-regexp", "--get-urlmatch",
+                  "--get-color", "--get-colorbool", "--list", "-l")
+            for t in args
+        ) or (bool(args) and args[0] in ("get", "list"))
+        has_mutating = any(
+            t in ("--add", "--replace-all", "--unset", "--unset-all", "set", "unset")
+            for t in args
+        )
+        if not is_readonly or has_mutating:
+            for i, t in enumerate(args):
+                if t.lower().startswith("alias."):
+                    reason = _alias_problem(t, args[i + 1] if i + 1 < len(args) else "")
+                    if reason:
+                        return reason
+                dkey = _dangerous_git_config_key(t)
+                if dkey:
+                    return f"git config mutating '{dkey}' can execute arbitrary programs."
+    if sub in _GIT_REMOTE_EXEC_SUBS:
+        for t in args:
+            if t == "--":
+                break
+            if _is_git_remote_exec_flag(t):
+                return f"git {sub} '{t}' overrides the remote helper program."
     if any(hook_skip_spelling(t) for t in args):
         return ("--no-verify (in any spelling git accepts: exact, abbreviated, or as a negation) "
                 "skips git hooks; fix the failing check instead of bypassing it.")
@@ -2929,6 +3350,12 @@ def _fallback_bash(cmd: str) -> Optional[str]:
         return "--no-verify (or an abbreviation of it) skips git hooks."
     if "core.hookspath" in low:
         return "changing core.hooksPath disables git hooks."
+    if "git" in low:
+        for dkey in _DANGEROUS_GIT_CONFIG_EXACT:
+            if dkey in low:
+                return f"git config setting '{dkey}' can execute arbitrary programs."
+        if re.search(r"(?:^|\s)--(?:receive-pack|upload-pack|exec)(?:\s|=|$)", low):
+            return "git remote helper override (--receive-pack/--upload-pack/--exec) is blocked."
     if any(m in cmd for m in STATE_FILE_MARKERS) and re.search(
             r"(^|[\s;&|])(rm|mv|cp|tee|truncate|touch|chmod|ln|dd)\s|sed\s+-i|perl\s+-i|>", cmd):
         return "unparseable command that appears to write a protected plan-engine path."

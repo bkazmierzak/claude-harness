@@ -636,10 +636,27 @@ def _read_cv_state(path: str) -> Optional[Dict[str, Any]]:
         return None
 
 
+def _safe_git_args() -> Tuple[str, ...]:
+    hooks_dir = core.HOOKS_DIR
+    runtime_dir = os.path.normpath(
+        os.path.join(hooks_dir, "..", "..", "..", "..", "core", "runtime", "hooks")
+    )
+    if os.path.isdir(runtime_dir) and runtime_dir not in sys.path:
+        sys.path.append(runtime_dir)
+    if hooks_dir not in sys.path:
+        sys.path.insert(0, hooks_dir)
+    try:
+        import _harness_contain
+
+        return _harness_contain.SAFE_GIT_ARGS
+    except ImportError:
+        return ("-c", "core.fsmonitor=false", "-c", "core.quotepath=false")
+
+
 def _git_out(root: str, args: List[str]) -> Tuple[int, str]:
     try:
         proc = subprocess.run(
-            ["git", *args], cwd=root, stdin=subprocess.DEVNULL,
+            ["git", *_safe_git_args(), *args], cwd=root, stdin=subprocess.DEVNULL,
             capture_output=True, text=True, errors="replace", timeout=3.0, check=False,
         )
         return proc.returncode, proc.stdout

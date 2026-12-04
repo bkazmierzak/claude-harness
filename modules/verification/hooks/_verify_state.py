@@ -12,10 +12,23 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
+_HOOK_DIR = os.path.dirname(os.path.abspath(__file__))
+_RUNTIME_HOOKS_DIR = os.path.normpath(
+    os.path.join(_HOOK_DIR, "..", "..", "..", "core", "runtime", "hooks")
+)
+if os.path.isdir(_RUNTIME_HOOKS_DIR) and _RUNTIME_HOOKS_DIR not in sys.path:
+    sys.path.append(_RUNTIME_HOOKS_DIR)
+if _HOOK_DIR not in sys.path:
+    sys.path.insert(0, _HOOK_DIR)
+
+import _harness_contain  # noqa: E402
+
+ABSENT_CHECK_FAST = "__ABSENT__"
 STATE_ERRORS = (OSError, ValueError)
 SUBPROCESS_ERRORS = (OSError, subprocess.SubprocessError)
 JUSTFILE_NAMES = ("justfile", "Justfile", ".justfile")
@@ -30,6 +43,7 @@ _LEADING_WS = re.compile(r"\s*")
 _RECIPE_HEADER_RE = re.compile(
     r"^(?:@[A-Za-z_][A-Za-z0-9_-]*\s+)*([A-Za-z_][A-Za-z0-9_-]*)(?:\s+[^:=#]*)?:(?!=)\s*(.*)$"
 )
+_DIRECTIVE_RE = re.compile(r"^(?:(?:set|alias|export)\b|[A-Za-z_][A-Za-z0-9_-]*\s*:=)")
 _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
 _IMPORT_OR_MOD_RE = re.compile(r"^\s*(?:import|mod)\b", re.M)
 
@@ -105,12 +119,48 @@ def find_justfile(root: str) -> Path | None:
     return None
 
 
-def _parse_just_recipes(text: str) -> dict[str, tuple[str, str]]:
-    """Return {recipe_name: (deps_header, normalized_block)} for top-level recipes."""
+def _bracket_delta(line: str) -> int:
+    in_sq = False
+    in_dq = False
+    delta = 0
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if in_sq:
+            if ch == "'":
+                in_sq = False
+        elif in_dq:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_dq = False
+        else:
+            if ch == "'":
+                in_sq = True
+            elif ch == '"':
+                in_dq = True
+            elif ch == "#":
+                break
+            elif ch in "([{":
+                delta += 1
+            elif ch in ")]}":
+                delta -= 1
+        i += 1
+    return delta
+
+
+def _parse_justfile(text: str) -> tuple[dict[str, tuple[str, str]], list[str]]:
+    """Return ({recipe_name: (deps_header, normalized_block)}, top_level_directives)."""
     recipes: dict[str, tuple[str, list[str]]] = {}
+    directives: list[str] = []
     current_name: str | None = None
     current_deps = ""
     current_lines: list[str] = []
+    in_directive = False
+    directive_depth = 0
+    directive_cont = False
 
     def flush() -> None:
         nonlocal current_name
@@ -125,6 +175,17 @@ def _parse_just_recipes(text: str) -> dict[str, tuple[str, str]]:
         if current_name is not None and (not line or line[0] in (" ", "\t")):
             current_lines.append(line)
             continue
+        if in_directive and (
+            directive_depth > 0 or directive_cont or (line and line[0] in (" ", "\t"))
+        ):
+            directives.append(line)
+            directive_depth = max(0, directive_depth + _bracket_delta(line))
+            directive_cont = line.endswith("\\")
+            continue
+        in_directive = False
+        directive_depth = 0
+        directive_cont = False
+
         stripped = line.lstrip()
         if not line:
             flush()
@@ -137,9 +198,13 @@ def _parse_just_recipes(text: str) -> dict[str, tuple[str, str]]:
         flush()
         if line[0] in (" ", "\t"):
             continue
-        if re.match(r"^(?:set|alias|export|import|mod)\b", line):
+        if re.match(r"^(?:import|mod)\b", line):
             continue
-        if re.match(r"^[A-Za-z_][A-Za-z0-9_-]*\s*:=", line):
+        if _DIRECTIVE_RE.match(line):
+            directives.append(line)
+            directive_depth = max(0, _bracket_delta(line))
+            directive_cont = line.endswith("\\")
+            in_directive = True
             continue
         m = _RECIPE_HEADER_RE.match(line)
         if m:
@@ -148,30 +213,30 @@ def _parse_just_recipes(text: str) -> dict[str, tuple[str, str]]:
             current_deps = deps_raw
             current_lines = [line]
     flush()
-    return {name: (deps, "\n".join(lines)) for name, (deps, lines) in recipes.items()}
+    return {name: (deps, "\n".join(lines)) for name, (deps, lines) in recipes.items()}, directives
 
 
-def compute_check_fast_hash(root: str) -> str | None:
-    """SHA-256 of normalized `check-fast` recipe + transitive dependencies, or None."""
+def compute_check_fast_hash(root: str) -> str:
+    """SHA-256 of normalized `check-fast` recipe, transitive deps, and directives, or '__ABSENT__'."""
     jf = find_justfile(root)
     if jf is None:
-        return None
+        return ABSENT_CHECK_FAST
     try:
         text = jf.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return None
+        return ABSENT_CHECK_FAST
     if _IMPORT_OR_MOD_RE.search(text):
         if "check-fast" not in text:
-            return None
+            return ABSENT_CHECK_FAST
         normalized = "\n".join(ln.rstrip() for ln in text.splitlines()).strip()
         return sha256_text(normalized)
-    recipes = _parse_just_recipes(text)
+    recipes, directives = _parse_justfile(text)
     alias_m = re.search(r"^alias\s+check-fast\s*:=\s*([A-Za-z_][A-Za-z0-9_-]*)", text, re.M)
     entry = "check-fast"
     if entry not in recipes and alias_m and alias_m.group(1) in recipes:
         entry = alias_m.group(1)
     if entry not in recipes:
-        return None
+        return ABSENT_CHECK_FAST
     visited: set[str] = set()
     queue = [entry]
     while queue:
@@ -184,6 +249,8 @@ def compute_check_fast_hash(root: str) -> str | None:
             if tok in recipes and tok not in visited:
                 queue.append(tok)
     parts = [f"## {name}\n{recipes[name][1]}" for name in sorted(visited)]
+    if directives:
+        parts.append("## directives\n" + "\n".join(directives))
     if alias_m:
         parts.append(f"## alias\n{alias_m.group(0)}")
     return sha256_text("\n\n".join(parts))
@@ -207,12 +274,13 @@ def git_head_and_stash(
     run_fn: Callable[[list[str], str], subprocess.CompletedProcess[str]] | None = None,
 ) -> tuple[str, str]:
     runner = run_fn or _default_run
-    head_res = runner(["git", "rev-parse", "--verify", "-q", "HEAD"], root)
+    git_prefix = ["git", *_harness_contain.SAFE_GIT_ARGS]
+    head_res = runner([*git_prefix, "rev-parse", "--verify", "-q", "HEAD"], root)
     head = head_res.stdout.strip() if head_res.returncode == 0 else ""
-    has_stash = runner(["git", "rev-parse", "--verify", "-q", "refs/stash"], root)
+    has_stash = runner([*git_prefix, "rev-parse", "--verify", "-q", "refs/stash"], root)
     if has_stash.returncode != 0:
         return head, ""
-    stash_res = runner(["git", "stash", "list", "--format=%H"], root)
+    stash_res = runner([*git_prefix, "stash", "list", "--format=%H"], root)
     stash = stash_res.stdout.strip() if stash_res.returncode == 0 else ""
     return head, stash
 
@@ -263,7 +331,7 @@ def ensure_baseline_fast(start_dir: str, home: str, session_id: str) -> None:
         if state_path(start_dir, home).is_file():
             return
         top = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"],
+            ["git", *_harness_contain.SAFE_GIT_ARGS, "rev-parse", "--show-toplevel"],
             cwd=start_dir,
             stdin=subprocess.DEVNULL,
             capture_output=True,

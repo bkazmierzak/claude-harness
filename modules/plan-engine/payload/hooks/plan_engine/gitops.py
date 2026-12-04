@@ -6,9 +6,24 @@ import hashlib
 import os
 import re
 import subprocess
+import sys
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from .guards import path_allowed
+
+_HOOKS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_RUNTIME_HOOKS_DIR = os.path.normpath(
+    os.path.join(_HOOKS_DIR, "..", "..", "..", "..", "core", "runtime", "hooks")
+)
+if os.path.isdir(_RUNTIME_HOOKS_DIR) and _RUNTIME_HOOKS_DIR not in sys.path:
+    sys.path.append(_RUNTIME_HOOKS_DIR)
+if _HOOKS_DIR not in sys.path:
+    sys.path.insert(0, _HOOKS_DIR)
+
+try:
+    from _harness_contain import SAFE_GIT_ARGS  # noqa: E402
+except ImportError:
+    SAFE_GIT_ARGS = ("-c", "core.fsmonitor=false", "-c", "core.quotepath=false")
 
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", "target",
              ".tox", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".next", ".gradle"}
@@ -32,7 +47,7 @@ ASSERT_RE = re.compile(
 def git(root: str, *args: str, input_text: Optional[str] = None,
         timeout: float = 60) -> subprocess.CompletedProcess:
     return subprocess.run(
-        ["git", "-C", root, "-c", "core.quotepath=false", *args],
+        ["git", "-C", root, *SAFE_GIT_ARGS, *args],
         input=input_text, capture_output=True, text=True, timeout=timeout, check=False,
     )
 

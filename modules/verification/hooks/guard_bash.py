@@ -94,9 +94,26 @@ GIT_GREP_VAL_OPTS = frozenset(
     {"-e", "-f", "-m", "-A", "-B", "-C", "--threads", "--parent-basename"}
 )
 
+DANGEROUS_GIT_CONFIG_EXACT = frozenset(
+    {
+        "core.fsmonitor",
+        "core.sshcommand",
+        "core.hookspath",
+        "core.pager",
+        "credential.helper",
+        "diff.external",
+    }
+)
+DANGEROUS_GIT_CONFIG_PREFIXES = ("filter.", "alias.")
+GIT_REMOTE_EXEC_SUBS = frozenset({"push", "fetch", "pull", "clone", "ls-remote", "archive"})
+
 PROT_ALWAYS_PATTERN = (
     r"\.claude/settings(?:\.local)?\.json(?=$|[^A-Za-z0-9_.-])"
+    r"|\.claude/CLAUDE\.md(?=$|[^A-Za-z0-9_.-])"
     r"|\.claude/hooks(?:/|$|[^A-Za-z0-9_.-])"
+    r"|\.claude/agents(?:/|$|[^A-Za-z0-9_.-])"
+    r"|\.claude/skills(?:/|$|[^A-Za-z0-9_.-])"
+    r"|\.claude/verification-kit(?:/|$|[^A-Za-z0-9_.-])"
     r"|\.claude/verify-state(?:/|$|[^A-Za-z0-9_.-])"
     r"|\.git/hooks(?:/|$|[^A-Za-z0-9_.-])"
 )
@@ -104,7 +121,6 @@ PROT_OPTIN_PATTERN = (
     r"(?:justfile|lefthook\.yml|sgconfig\.yml|ruff\.toml|pyrightconfig\.json|pytest\.ini"
     r"|\.basedpyright(?:/|$|[^A-Za-z0-9_.-])|scripts/hooks(?:/|$|[^A-Za-z0-9_.-])"
     r"|scripts/blind-diff-review\.sh|scripts/verify-selftest\.sh"
-    r"|\.claude/agents(?:/|$|[^A-Za-z0-9_.-])|\.claude/skills(?:/|$|[^A-Za-z0-9_.-])"
     r"|\.claude/verification\.lock|rules(?:/|$|[^A-Za-z0-9_.-]))"
 )
 PROT_ALWAYS_RE = re.compile(r"(?:^|/)" + PROT_ALWAYS_PATTERN, re.IGNORECASE)
@@ -355,6 +371,27 @@ def _is_protected_token(tok: str, optin: bool) -> bool:
     return bool(optin and PROT_OPTIN_RE.search(p))
 
 
+def _dangerous_git_config_key(raw: str) -> str | None:
+    key = raw.split("=", 1)[0].strip().lower()
+    if key in DANGEROUS_GIT_CONFIG_EXACT:
+        return key
+    for prefix in DANGEROUS_GIT_CONFIG_PREFIXES:
+        if key.startswith(prefix):
+            return key
+    return None
+
+
+def _is_git_remote_exec_flag(tok: str) -> bool:
+    if not tok.startswith("--"):
+        return False
+    opt_name = tok.split("=", 1)[0]
+    if opt_name in ("--exec", "--receive-pack", "--upload-pack"):
+        return True
+    if len(opt_name) >= 6 and "--receive-pack".startswith(opt_name):
+        return True
+    return len(opt_name) >= 8 and "--upload-pack".startswith(opt_name)
+
+
 def _check_assignments(assignments: list[str]) -> None:
     for item in assignments:
         if ENV_BYPASS_RE.match(item):
@@ -362,11 +399,16 @@ def _check_assignments(assignments: list[str]) -> None:
         if item.startswith("LEFTHOOK_EXCLUDE="):
             deny("LEFTHOOK_EXCLUDE skips git hook jobs.")
         name, _, val = item.partition("=")
-        if (
-            name in ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_KEY_0", "GIT_CONFIG_KEY_1")
-            and "core.hookspath" in val.lower()
-        ):
-            deny("changing core.hooksPath disables the git hooks.")
+        low_val = val.lower()
+        if name == "GIT_CONFIG_PARAMETERS" or re.fullmatch(r"GIT_CONFIG_KEY_\d+", name):
+            if "core.hookspath" in low_val:
+                deny("changing core.hooksPath disables the git hooks.")
+            for key in DANGEROUS_GIT_CONFIG_EXACT:
+                if key in low_val:
+                    deny(f"{name} setting '{key}' can execute arbitrary programs.")
+            for pfx in DANGEROUS_GIT_CONFIG_PREFIXES:
+                if pfx in low_val:
+                    deny(f"{name} setting '{pfx}*' can execute arbitrary programs.")
 
 
 def _split_git(argv: list[str]) -> tuple[list[tuple[str, str]], str | None, list[str]]:
@@ -436,12 +478,46 @@ def _check_hook_bypass_options(sub: str, args: list[str]) -> None:
 def _check_git(argv: list[str], optin: bool, history_blocked: bool) -> None:
     gopts, sub, args = _split_git(argv)
     for opt, val in gopts:
-        if opt in ("-c", "--config-env") and "core.hookspath" in val.lower():
-            deny("changing core.hooksPath disables the git hooks.")
+        if opt in ("-c", "--config-env"):
+            key = _dangerous_git_config_key(val)
+            if key == "core.hookspath":
+                deny("changing core.hooksPath disables the git hooks.")
+            if key is not None:
+                deny(f"git {opt} setting '{key}' can execute arbitrary programs.")
     if sub is None:
         return
-    if sub == "config" and any("core.hookspath" in a.lower() for a in args):
-        deny("changing core.hooksPath disables the git hooks.")
+    if sub == "config":
+        is_readonly = any(
+            a
+            in (
+                "--get",
+                "--get-all",
+                "--get-regexp",
+                "--get-urlmatch",
+                "--get-color",
+                "--get-colorbool",
+                "--list",
+                "-l",
+            )
+            for a in args
+        ) or (bool(args) and args[0] in ("get", "list"))
+        has_mutating = any(
+            a in ("--add", "--replace-all", "--unset", "--unset-all", "set", "unset")
+            for a in args
+        )
+        if not is_readonly or has_mutating:
+            for a in args:
+                key = _dangerous_git_config_key(a)
+                if key == "core.hookspath":
+                    deny("changing core.hooksPath disables the git hooks.")
+                if key is not None:
+                    deny(f"git config mutating '{key}' can execute arbitrary programs.")
+    if sub in GIT_REMOTE_EXEC_SUBS:
+        for tok in args:
+            if tok == "--":
+                break
+            if _is_git_remote_exec_flag(tok):
+                deny(f"git {sub} '{tok}' overrides the remote helper program.")
     if sub in HOOK_GIT_SUBS:
         _check_hook_bypass_options(sub, args)
     if sub in GIT_WRITE_SUBS and any(_is_protected_token(a, optin) for a in args if a != "--"):
@@ -552,8 +628,15 @@ def _check_fallback_regex(flat: str, optin: bool) -> None:
     """Fail-safe fallback when unbalanced quotes prevent full shlex tokenization."""
     if re.search(r"(?:^|\s)--no-v(?:erify|erif|eri|er|e)?(?=\s|=|$)", flat):
         deny("--no-verify skips the git hooks. Fix the failing check instead of bypassing it.")
-    if "core.hookspath" in flat.lower() and "git" in flat:
-        deny("changing core.hooksPath disables the git hooks.")
+    low = flat.lower()
+    if "git" in low:
+        if "core.hookspath" in low:
+            deny("changing core.hooksPath disables the git hooks.")
+        for key in DANGEROUS_GIT_CONFIG_EXACT:
+            if key in low:
+                deny(f"git config setting '{key}' can execute arbitrary programs.")
+        if re.search(r"(?:^|\s)--(?:receive-pack|upload-pack|exec)(?:\s|=|$)", low):
+            deny("git remote helper override (--receive-pack/--upload-pack/--exec) is blocked.")
     if re.search(r"(?:^|[^A-Za-z0-9_])(?:LEFTHOOK|HUSKY)=[\"']?(?:0|false)", flat, re.IGNORECASE):
         deny("LEFTHOOK=0 / HUSKY=0 disables the git hooks. Fix the failing check instead.")
     norm = flat.replace("\\", "/")
