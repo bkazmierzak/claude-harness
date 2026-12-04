@@ -1,0 +1,160 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Provision tools (macOS)
+        if: runner.os == 'macOS'
+        run: brew install jq ruff just
+
+      - name: Provision tools (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y jq perl git
+          python3 -m pip install --upgrade pip ruff
+
+      - name: Install just (Ubuntu)
+        if: runner.os == 'Linux'
+        uses: extractions/setup-just@v2
+
+      - name: Verify tool versions
+        run: |
+          bash --version | head -n 1
+          python3 --version
+          ruff --version
+          jq --version
+          just --version
+          shasum --version || true
+
+      - name: Syntax check shell scripts (bash -n)
+        run: |
+          bash -n install.sh bin/claude-harness
+          find modules -name '*.sh' -print0 | xargs -0 bash -n
+
+      - name: Lint with ruff
+        run: ruff check core modules tests
+
+      - name: Run core and installer unit tests
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Run plan-engine unit tests
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -m unittest discover -s modules/plan-engine/payload/hooks/plan_engine/tests -v
+
+      - name: Run verification module selftest
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: bash modules/verification/selftest.sh
+
+      - name: Run plan-engine module selftest
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: bash modules/plan-engine/payload/hooks/plan_engine/selftest.sh
+
+      - name: Hermetic install -> check -> uninstall round-trip
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -euo pipefail
+          SANDBOX_HOME="$(mktemp -d "${RUNNER_TEMP:-/tmp}/harness-ci-home.XXXXXX")"
+          MOCK_BIN="$(mktemp -d "${RUNNER_TEMP:-/tmp}/harness-ci-bin.XXXXXX")"
+          trap 'rm -rf "$SANDBOX_HOME" "$MOCK_BIN"' EXIT
+
+          cat >"$MOCK_BIN/claude" <<'EOF'
+          #!/usr/bin/env bash
+          if [ "${1:-}" = "--version" ]; then
+            echo "2.1.333 (Claude Code)"
+            exit 0
+          fi
+          exit 0
+          EOF
+          chmod 0755 "$MOCK_BIN/claude"
+
+          mkdir -p "$SANDBOX_HOME/.claude/skills/my-custom-skill"
+          cat >"$SANDBOX_HOME/.claude/settings.json" <<'EOF'
+          {
+            "theme": "solarized",
+            "customKey": {
+              "keep": true
+            }
+          }
+          EOF
+          printf '# My Personal Notes\nKeep this line.\n' >"$SANDBOX_HOME/.claude/CLAUDE.md"
+          printf '# Custom Skill\nDo not delete.\n' >"$SANDBOX_HOME/.claude/skills/my-custom-skill/SKILL.md"
+
+          unset CLAUDE_CONFIG_DIR
+          export HOME="$SANDBOX_HOME"
+          export CLAUDE_DIR="$SANDBOX_HOME/.claude"
+          export CLAUDE_HARNESS_SHARE_DIR="$SANDBOX_HOME/.local/share/claude-harness"
+          export CLAUDE_HARNESS_BIN_DIR="$SANDBOX_HOME/.local/bin"
+          export CLAUDE_HARNESS_TMP="${RUNNER_TEMP:-/tmp}"
+          export PATH="$MOCK_BIN:$PATH"
+
+          bash install.sh --with-python-hooks
+
+          "$SANDBOX_HOME/.local/bin/claude-harness" check
+          "$SANDBOX_HOME/.local/bin/claude-harness" status --json | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          assert data["installed"] is True, data
+          assert data["drift"] == "clean", data
+          assert data["modules"] == ["verification", "verification-kit", "plan-engine", "python-hooks"], data
+          '
+
+          python3 - "$SANDBOX_HOME" <<'EOF'
+          import json, pathlib, sys
+          home = pathlib.Path(sys.argv[1])
+          settings = json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8"))
+          assert settings["theme"] == "solarized"
+          assert settings["customKey"] == {"keep": True}
+          claude_md = (home / ".claude" / "CLAUDE.md").read_text(encoding="utf-8")
+          assert "# My Personal Notes\nKeep this line." in claude_md
+          assert "<!-- plan-engine:begin" in claude_md
+          skill = (home / ".claude" / "skills" / "my-custom-skill" / "SKILL.md").read_text(encoding="utf-8")
+          assert "Do not delete." in skill
+          EOF
+
+          "$SANDBOX_HOME/.local/bin/claude-harness" uninstall
+
+          python3 - "$SANDBOX_HOME" <<'EOF'
+          import json, pathlib, sys
+          home = pathlib.Path(sys.argv[1])
+          claude_dir = home / ".claude"
+          assert not (claude_dir / ".claude-harness-manifest.json").exists()
+          assert not (claude_dir / "hooks" / "guard_bash.py").exists()
+          assert not (claude_dir / "hooks" / "ledger-cli.py").exists()
+          assert not (claude_dir / "hooks" / "pip_guard.py").exists()
+          settings = json.loads((claude_dir / "settings.json").read_text(encoding="utf-8"))
+          assert settings["theme"] == "solarized"
+          assert settings["customKey"] == {"keep": True}
+          claude_md = (claude_dir / "CLAUDE.md").read_text(encoding="utf-8")
+          assert "# My Personal Notes\nKeep this line." in claude_md
+          assert "plan-engine:begin" not in claude_md
+          skill = (claude_dir / "skills" / "my-custom-skill" / "SKILL.md").read_text(encoding="utf-8")
+          assert "Do not delete." in skill
+          EOF

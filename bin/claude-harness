@@ -1,0 +1,1253 @@
+#!/usr/bin/env bash
+# claude-harness CLI — portable non-destructive installer, checker, updater, and repo initializer.
+# Written for bash 3.2 (macOS /bin/bash), Linux bash, and Windows Git Bash (MINGW/MSYS).
+set -euo pipefail
+
+export PYTHONDONTWRITEBYTECODE=1
+
+say() { printf '==> %s\n' "$*"; }
+warn() { printf 'claude-harness: warning: %s\n' "$*" >&2; }
+die() { printf 'claude-harness: error: %s\n' "$*" >&2; exit 2; }
+refuse() { printf 'claude-harness: refused: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+  cat <<'EOF'
+Usage: claude-harness <subcommand> [options]
+
+Subcommands:
+  install [options]           Non-destructively install/update harness into $CLAUDE_DIR
+  check [options]             Read-only semantic drift check against $CLAUDE_DIR
+  update [--ref <tag>] [opts] Download release tarball, update CLI/share, and re-apply
+  uninstall [options]         Remove only harness-owned files, settings, and CLAUDE.md blocks
+  init-repo [dir] [options]   Install Tier-1 verification-kit into a Python/uv git repo
+  status [--json]             Show installed harness status and drift summary
+  --help, -h                  Show this help message
+  --version, -V               Print version
+
+Options (install, check, update):
+  --only <modules>            Select modules: verification, plan-engine, python-hooks, none, or CSV
+  --with-python-hooks         Enable opt-in python-hooks module
+  --base <file>               Merge user settings.base.json beneath harness modules
+  --dry-run                   Preview actions without modifying disk
+  --force                     Override version gate, drop-refusal, and file conflicts
+  --no-fetch                  Disallow network fetches (causes update to refuse)
+  --no-selftest               Compatibility no-op flag
+  --ref <tag>                 Release tag/branch/SHA for update (default: main)
+  --json                      Emit machine-readable JSON output
+
+Options (uninstall):
+  --dry-run                   Preview removals without modifying disk
+  --purge                     Also remove verify-state/ and plan-state/
+  --force                     Remove locally modified owned files and skip invalid JSON errors
+  --json                      Emit machine-readable JSON output
+
+Options (init-repo):
+  --dry-run                   Preview files that would be added/kept/merged (non-overwriting)
+  --force                     Compatibility no-op (init-repo never overwrites existing files)
+
+Environment overrides:
+  CLAUDE_DIR                  Target Claude config dir [$HOME/.claude]
+  CLAUDE_HARNESS_SHARE_DIR    Share directory [$HOME/.local/share/claude-harness]
+  CLAUDE_HARNESS_BIN_DIR      CLI install directory [$HOME/.local/bin]
+  CLAUDE_HARNESS_TMP          Scratch parent dir [$TMPDIR or /tmp]
+  CLAUDE_HARNESS_MAX_BACKUPS  Max retained backups per file [3]
+  CLAUDE_CODE_VERSION         Override `claude --version` for version gate testing
+  CLAUDE_HARNESS_REPO         GitHub owner/repo for update [bkazmierzak/claude-harness]
+  CLAUDE_HARNESS_REF          Default git ref for update [main]
+  CLAUDE_HARNESS_TARBALL_URL  Override tarball URL for update (file:// or http(s)://)
+  GH_TOKEN / GITHUB_TOKEN     Optional Bearer token for private GitHub tarball download
+EOF
+}
+
+resolve_self_dir() {
+  local self="${BASH_SOURCE[0]:-${0:-}}"
+  local dir
+  if [ -z "$self" ] || [ ! -e "$self" ]; then
+    return 1
+  fi
+  dir=${self%/*}
+  [ "$dir" = "$self" ] && dir=.
+  (cd "$dir" 2>/dev/null && pwd -P) || return 1
+}
+
+BIN_DIR="${CLAUDE_HARNESS_BIN_DIR:-$HOME/.local/bin}"
+BIN_DIR="${BIN_DIR%/}"
+
+if [ -n "${CLAUDE_HARNESS_SHARE_DIR:-}" ]; then
+  HARNESS_DIR="${CLAUDE_HARNESS_SHARE_DIR%/}"
+else
+  _self_dir=$(resolve_self_dir || true)
+  if [ -n "$_self_dir" ] && [ -f "$_self_dir/../core/merge.py" ]; then
+    HARNESS_DIR=$(cd "$_self_dir/.." && pwd -P)
+  else
+    HARNESS_DIR="$HOME/.local/share/claude-harness"
+  fi
+fi
+
+HARNESS_VERSION="0.1.0"
+if [ -f "$HARNESS_DIR/VERSION" ]; then
+  IFS= read -r HARNESS_VERSION <"$HARNESS_DIR/VERSION" || HARNESS_VERSION="0.1.0"
+fi
+HARNESS_REF="local"
+if [ -f "$HARNESS_DIR/.harness-ref" ]; then
+  IFS= read -r HARNESS_REF <"$HARNESS_DIR/.harness-ref" || HARNESS_REF="local"
+fi
+
+CLAUDE_DIR="${CLAUDE_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}}"
+case "$CLAUDE_DIR" in
+  /* | [A-Za-z]:*) ;;
+  *) CLAUDE_DIR="$PWD/$CLAUDE_DIR" ;;
+esac
+CLAUDE_DIR="${CLAUDE_DIR%/}"
+
+TMP_PARENT="${CLAUDE_HARNESS_TMP:-${BOOTSTRAP_TMP:-${TMPDIR:-/tmp}}}"
+TMP_PARENT="${TMP_PARENT%/}"
+MAX_BACKUPS="${CLAUDE_HARNESS_MAX_BACKUPS:-${BOOTSTRAP_MAX_BACKUPS:-3}}"
+
+WORK=""
+made_parent=0
+ROLLBACK=""
+ROLLBACK_ACTIVE=0
+
+init_work() {
+  if [ -n "$WORK" ]; then
+    return 0
+  fi
+  if [ ! -d "$TMP_PARENT" ]; then
+    mkdir -p "$TMP_PARENT"
+    made_parent=1
+  fi
+  WORK=$(mktemp -d "${TMP_PARENT}/claude-harness.XXXXXX")
+}
+
+cleanup() {
+  if [ -n "${WORK:-}" ] && [ -d "$WORK" ]; then
+    rm -rf "$WORK"
+  fi
+  if [ "${made_parent:-0}" = 1 ] && [ -n "${TMP_PARENT:-}" ]; then
+    rmdir "$TMP_PARENT" 2>/dev/null || true
+  fi
+}
+
+check_python() {
+  if ! command -v python3 >/dev/null 2>&1; then
+    die "python3 is required but was not found on PATH (need python3 >= 3.9)"
+  fi
+  case "$(uname -s 2>/dev/null || echo unknown)" in
+    MINGW* | MSYS* | CYGWIN*)
+      case "$(command -v python3)" in
+        *WindowsApps*)
+          warn "python3 resolves to the Microsoft Store WindowsApps stub ($(command -v python3)); hooks run 'python3 ...' and will fail. Install Python 3 from python.org and put a real python3 shim earlier on PATH."
+          ;;
+      esac
+      ;;
+  esac
+  if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' >/dev/null 2>&1; then
+    die "python3 >= 3.9 is required (found: $(python3 --version 2>&1 || echo 'not runnable'))"
+  fi
+}
+
+check_d7_guard() {
+  if [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then
+    local cfg_real def_real
+    cfg_real=$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$CLAUDE_CONFIG_DIR")
+    def_real=$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$HOME/.claude")
+    if [ "$cfg_real" != "$def_real" ]; then
+      printf 'claude-harness: refusing CLAUDE_CONFIG_DIR=%s (resolves outside %s): hook commands reference $HOME/.claude/hooks and will not run from a relocated config dir. Unset CLAUDE_CONFIG_DIR or point it at %s.\n' \
+        "$CLAUDE_CONFIG_DIR" "$HOME/.claude" "$HOME/.claude" >&2
+      exit 1
+    fi
+  fi
+}
+
+check_git_dir() {
+  local mode=$1
+  if [ -e "$CLAUDE_DIR/.git" ]; then
+    if [ "$mode" = "install" ]; then
+      printf 'claude-harness: refusing to apply: %s/.git exists (in-place git checkout).\n' "$CLAUDE_DIR" >&2
+      printf '  Retire it first, e.g.:  mv "%s/.git" "%s/claude-config-old.git"\n' "$CLAUDE_DIR" "$HOME" >&2
+      exit 1
+    fi
+    warn "$CLAUDE_DIR/.git exists; install will refuse until it is retired"
+  fi
+}
+
+check_claude_version() {
+  local mode=$1 force_flag=$2 json_mode=${3:-0}
+  local claude_ver="${CLAUDE_CODE_VERSION:-}"
+  if [ -z "$claude_ver" ] && command -v claude >/dev/null 2>&1; then
+    claude_ver=$(claude --version 2>/dev/null || true)
+  fi
+  if [ -z "$claude_ver" ]; then
+    if [ "$json_mode" = 0 ]; then
+      warn "claude is not on PATH; skipping version check (need >= 2.1.295 for onFailure:block and >= 2.1.271 for omitClaudeMd)"
+    fi
+    return 0
+  fi
+  case "$claude_ver" in
+    *bench-stub*)
+      return 0
+      ;;
+  esac
+  local ver_msg
+  ver_msg=$(python3 - "$claude_ver" <<'EOF'
+import re, sys
+raw = sys.argv[1].strip()
+m = re.search(r"(\d+)\.(\d+)\.(\d+)", raw)
+if not m:
+    print(f"UNPARSEABLE:{raw}")
+    sys.exit(0)
+ver = tuple(int(x) for x in m.groups())
+missing = []
+if ver < (2, 1, 295):
+    missing.append("onFailure:block requires Claude Code >= 2.1.295")
+if ver < (2, 1, 271):
+    missing.append("omitClaudeMd requires Claude Code >= 2.1.271")
+if missing:
+    print(f"OLD:{raw}:" + "; ".join(missing))
+else:
+    print("OK")
+EOF
+  )
+  case "$ver_msg" in
+    OK)
+      ;;
+    UNPARSEABLE:*)
+      if [ "$json_mode" = 0 ]; then
+        warn "could not parse Claude Code version from '${ver_msg#UNPARSEABLE:}'; need >= 2.1.295 for onFailure:block and >= 2.1.271 for omitClaudeMd"
+      fi
+      ;;
+    OLD:*)
+      local detail=${ver_msg#OLD:}
+      if [ "$mode" = "install" ] && [ "$force_flag" = 0 ]; then
+        refuse "unsupported Claude Code version ($detail). Upgrade Claude Code or rerun with --force."
+      fi
+      if [ "$json_mode" = 0 ]; then
+        warn "unsupported Claude Code version ($detail)"
+      fi
+      ;;
+  esac
+}
+
+file_hash() {
+  python3 - "$1" <<'EOF'
+import hashlib, os, sys
+p = sys.argv[1]
+if not os.path.isfile(p):
+    print("ABSENT")
+    sys.exit(0)
+h = hashlib.sha256()
+with open(p, "rb") as fh:
+    for chunk in iter(lambda: fh.read(65536), b""):
+        h.update(chunk)
+print(h.hexdigest())
+EOF
+}
+
+unique_backup_path() {
+  local base=$1 ts=$2 n=0 cand
+  while [ "$n" -le 99 ]; do
+    cand=$(printf '%s.bak.%s-%02d-harness' "$base" "$ts" "$n")
+    if [ ! -e "$cand" ]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+    n=$((n + 1))
+  done
+  printf '%s.bak.%s-%s-harness\n' "$base" "$ts" "$$"
+}
+
+rotate_backups() {
+  python3 - "$1" "$2" <<'EOF'
+import glob, os, sys
+base = sys.argv[1]
+try:
+    keep = max(1, int(sys.argv[2]))
+except ValueError:
+    keep = 3
+files = sorted(glob.glob(base + ".bak.*-harness"))
+for old in files[:max(0, len(files) - keep)]:
+    try:
+        os.remove(old)
+    except OSError:
+        pass
+EOF
+}
+
+resolve_modules_csv() {
+  local only_set=$1 only_val=$2 with_py=$3
+  python3 - "$only_set" "$only_val" "$with_py" <<'EOF'
+import sys
+
+only_set = sys.argv[1] == "1"
+only_val = sys.argv[2].strip()
+with_py = sys.argv[3] == "1"
+
+order = ["verification", "verification-kit", "plan-engine", "python-hooks"]
+valid = set(order)
+
+if not only_set:
+    if not with_py:
+        print("")
+        sys.exit(0)
+    mods = ["verification", "verification-kit", "plan-engine", "python-hooks"]
+    print(",".join(mods))
+    sys.exit(0)
+
+if only_val in ("", "none"):
+    if with_py:
+        print("python-hooks")
+    else:
+        print("none")
+    sys.exit(0)
+
+tokens = [t.strip() for t in only_val.split(",")]
+if any(not t for t in tokens):
+    print("ERROR:empty token in --only", file=sys.stderr)
+    sys.exit(2)
+if "none" in tokens:
+    print("ERROR:'none' cannot be combined with other modules in --only", file=sys.stderr)
+    sys.exit(2)
+
+selected = set()
+for tok in tokens:
+    if tok not in valid:
+        print(f"ERROR:unknown module '{tok}'", file=sys.stderr)
+        sys.exit(2)
+    selected.add(tok)
+    if tok == "verification":
+        selected.add("verification-kit")
+
+if with_py:
+    selected.add("python-hooks")
+
+ordered = [m for m in order if m in selected]
+print(",".join(ordered))
+EOF
+}
+
+validate_base_file() {
+  local base_file=$1
+  [ -f "$base_file" ] || die "--base file not found: $base_file"
+  python3 - "$base_file" <<'EOF'
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as fh:
+        data = json.load(fh)
+except (OSError, ValueError) as exc:
+    print(f"invalid --base JSON: {exc}", file=sys.stderr)
+    sys.exit(2)
+if not isinstance(data, dict):
+    print("--base must contain a JSON object", file=sys.stderr)
+    sys.exit(2)
+EOF
+}
+
+rollback_apply() {
+  local preserve=${1:-0}
+  rm -f "$CLAUDE_DIR/.settings.json.harness.$$" \
+        "$CLAUDE_DIR/.CLAUDE.md.harness.$$" \
+        "$CLAUDE_DIR/.claude-harness-manifest.json.harness.$$" 2>/dev/null || true
+  python3 - "$CLAUDE_DIR" "$ROLLBACK" "$WORK/newly-created" "$preserve" <<'EOF'
+import os, shutil, sys
+live, rollback, created_p, preserve_flag = sys.argv[1:5]
+preserve = preserve_flag == "1"
+if os.path.isfile(created_p):
+    with open(created_p, encoding="utf-8") as fh:
+        for line in fh:
+            rel = line.rstrip("\n")
+            if not rel or (preserve and rel == "settings.json"):
+                continue
+            target = os.path.join(live, rel)
+            if os.path.lexists(target) and not os.path.isdir(target):
+                try:
+                    os.remove(target)
+                except OSError:
+                    pass
+                parent = os.path.dirname(target)
+                while parent and parent != live and parent.startswith(live + os.sep):
+                    try:
+                        os.rmdir(parent)
+                        parent = os.path.dirname(parent)
+                    except OSError:
+                        break
+if os.path.isdir(rollback):
+    for dp, _dn, fns in os.walk(rollback):
+        for fn in fns:
+            src = os.path.join(dp, fn)
+            rel = os.path.relpath(src, rollback).replace(os.sep, "/")
+            if preserve and rel == "settings.json":
+                continue
+            dst = os.path.join(live, rel)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            if os.path.lexists(dst):
+                try:
+                    os.remove(dst)
+                except OSError:
+                    pass
+            if os.path.islink(src):
+                os.symlink(os.readlink(src), dst)
+            else:
+                shutil.copy2(src, dst)
+EOF
+  rm -rf "$ROLLBACK"
+  ROLLBACK_ACTIVE=0
+}
+
+disarm_rollback() {
+  ROLLBACK_ACTIVE=0
+  trap cleanup EXIT
+  trap - TERM INT HUP
+  if [ -n "${ROLLBACK:-}" ] && [ -d "$ROLLBACK" ]; then
+    rm -rf "$ROLLBACK"
+  fi
+}
+
+require_harness_dir() {
+  [ -f "$HARNESS_DIR/core/merge.py" ] || die "harness share directory missing core/merge.py: $HARNESS_DIR"
+  [ -f "$HARNESS_DIR/core/protected-paths.json" ] || die "harness share directory missing core/protected-paths.json: $HARNESS_DIR"
+}
+
+run_install() {
+  local only_set=0 only_val="" with_py=0 base_file="" dry_run=0 force=0 json_mode=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --only)
+        [ "$#" -ge 2 ] || die "--only requires a value"
+        only_set=1; only_val=$2; shift 2 ;;
+      --only=*)
+        only_set=1; only_val=${1#*=}; shift ;;
+      --with-python-hooks)
+        with_py=1; shift ;;
+      --base)
+        [ "$#" -ge 2 ] || die "--base requires a file path"
+        base_file=$2; shift 2 ;;
+      --base=*)
+        base_file=${1#*=}; shift ;;
+      --dry-run)
+        dry_run=1; shift ;;
+      --force)
+        force=1; shift ;;
+      --no-fetch | --no-selftest)
+        shift ;;
+      --json)
+        json_mode=1; shift ;;
+      -h | --help)
+        usage; exit 0 ;;
+      *)
+        die "unknown option for install: $1" ;;
+    esac
+  done
+
+  check_python
+  require_harness_dir
+
+  local modules_csv
+  modules_csv=$(resolve_modules_csv "$only_set" "$only_val" "$with_py") || exit $?
+  if [ -n "$base_file" ]; then
+    validate_base_file "$base_file"
+  fi
+
+  check_d7_guard
+  check_git_dir install
+  check_claude_version install "$force" "$json_mode"
+
+  if [ "$json_mode" = 0 ]; then
+    case ",${modules_csv}," in
+      *,python-hooks,*)
+        command -v ruff >/dev/null 2>&1 || warn "ruff is not on PATH; the ruff_on_edit.py hook will do nothing until ruff is installed"
+        ;;
+    esac
+  fi
+
+  local merge_args=()
+  merge_args+=(--claude-dir "$CLAUDE_DIR" --harness-dir "$HARNESS_DIR" --harness-ref "$HARNESS_REF")
+  if [ -n "$modules_csv" ]; then
+    merge_args+=(--modules "$modules_csv")
+  fi
+  if [ -n "$base_file" ]; then
+    merge_args+=(--base "$base_file")
+  fi
+  if [ "$force" = 1 ]; then
+    merge_args+=(--force)
+  fi
+
+  if [ "$dry_run" = 1 ]; then
+    local dry_args=("${merge_args[@]}" --dry-run)
+    if [ "$json_mode" = 1 ]; then
+      dry_args+=(--json)
+    fi
+    python3 "$HARNESS_DIR/core/merge.py" apply "${dry_args[@]}"
+    return $?
+  fi
+
+  init_work
+  trap cleanup EXIT
+
+  local stage="$WORK/stage"
+  mkdir -p "$stage"
+  local settings_hash_before
+  settings_hash_before=$(file_hash "$CLAUDE_DIR/settings.json")
+
+  local rc=0
+  python3 "$HARNESS_DIR/core/merge.py" apply "${merge_args[@]}" --stage-dir "$stage" --json \
+    >"$WORK/merge.json" 2>"$WORK/merge.err" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    if [ "$json_mode" = 1 ]; then
+      if [ -s "$WORK/merge.json" ]; then
+        cat "$WORK/merge.json"
+      else
+        cat "$WORK/merge.err" >&2
+      fi
+    else
+      if [ -s "$WORK/merge.err" ]; then
+        cat "$WORK/merge.err" >&2
+      elif [ -s "$WORK/merge.json" ]; then
+        python3 - "$WORK/merge.json" <<'EOF' >&2
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+    print("claude-harness: " + (d.get("error") or str(d)))
+except Exception:
+    pass
+EOF
+      fi
+    fi
+    exit "$rc"
+  fi
+
+  python3 - "$WORK/merge.json" "$WORK" <<'EOF'
+import json, os, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    data = json.load(fh)
+work = sys.argv[2]
+for key, fname in (
+    ("owned_files", "owned-files"),
+    ("stale_files", "stale-files"),
+    ("runtime_dirs", "runtime-dirs"),
+    ("stale_runtime_dirs", "stale-runtime-dirs"),
+    ("warnings", "warnings"),
+):
+    with open(os.path.join(work, fname), "w", encoding="utf-8") as out:
+        for item in data.get(key, []):
+            out.write(str(item) + "\n")
+with open(os.path.join(work, "flags.env"), "w", encoding="utf-8") as out:
+    out.write(f"WRITE_CLAUDE_MD={1 if data.get('write_claude_md') else 0}\n")
+    out.write(f"DELETE_CLAUDE_MD={1 if data.get('delete_claude_md') else 0}\n")
+EOF
+
+  local WRITE_CLAUDE_MD=0 DELETE_CLAUDE_MD=0
+  # shellcheck disable=SC1091
+  . "$WORK/flags.env"
+
+  if [ "$json_mode" = 0 ] && [ -s "$WORK/warnings" ]; then
+    while IFS= read -r wline; do
+      [ -n "$wline" ] && warn "$wline"
+    done <"$WORK/warnings"
+  fi
+
+  local ts backup="" md_backup=""
+  ts=$(date +%Y%m%d-%H%M%S)
+  mkdir -p "$CLAUDE_DIR"
+
+  if [ -f "$CLAUDE_DIR/settings.json" ]; then
+    backup=$(unique_backup_path "$CLAUDE_DIR/settings.json" "$ts")
+    cp -p "$CLAUDE_DIR/settings.json" "$backup"
+    rotate_backups "$CLAUDE_DIR/settings.json" "$MAX_BACKUPS"
+    if [ "$json_mode" = 0 ]; then
+      say "backed up settings.json -> $backup"
+    fi
+  fi
+  if [ -f "$CLAUDE_DIR/CLAUDE.md" ] && { [ "$WRITE_CLAUDE_MD" = 1 ] || [ "$DELETE_CLAUDE_MD" = 1 ]; }; then
+    md_backup=$(unique_backup_path "$CLAUDE_DIR/CLAUDE.md" "$ts")
+    cp -p "$CLAUDE_DIR/CLAUDE.md" "$md_backup"
+    rotate_backups "$CLAUDE_DIR/CLAUDE.md" "$MAX_BACKUPS"
+  fi
+
+  ROLLBACK="$CLAUDE_DIR/.claude-harness-rollback.$$"
+  python3 - "$CLAUDE_DIR" "$ROLLBACK" "$WORK/owned-files" "$WORK/stale-files" "$WORK/newly-created" <<'EOF'
+import os, shutil, sys
+live, rollback, owned_p, stale_p, created_p = sys.argv[1:6]
+os.makedirs(rollback, exist_ok=True)
+def read_lines(p):
+    if not os.path.isfile(p):
+        return []
+    with open(p, encoding="utf-8") as fh:
+        return [x.rstrip("\n") for x in fh if x.rstrip("\n")]
+
+new_files = set(read_lines(owned_p))
+stale_files = set(read_lines(stale_p))
+new_all = new_files | {".claude-harness-manifest.json", "settings.json", "CLAUDE.md"}
+to_save = new_all | stale_files
+
+newly_created = []
+for rel in sorted(to_save):
+    src = os.path.join(live, rel)
+    if os.path.lexists(src):
+        if not os.path.isdir(src) or os.path.islink(src):
+            dst = os.path.join(rollback, rel)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            if os.path.islink(src):
+                os.symlink(os.readlink(src), dst)
+            else:
+                shutil.copy2(src, dst)
+    elif rel in new_all:
+        newly_created.append(rel)
+
+with open(created_p, "w", encoding="utf-8") as fh:
+    for rel in newly_created:
+        fh.write(rel + "\n")
+EOF
+
+  ROLLBACK_ACTIVE=1
+  trap 'trap "" TERM INT HUP; if [ "${ROLLBACK_ACTIVE:-0}" = 1 ]; then rollback_apply 0; fi; cleanup; exit 143' TERM
+  trap 'trap "" TERM INT HUP; if [ "${ROLLBACK_ACTIVE:-0}" = 1 ]; then rollback_apply 0; fi; cleanup; exit 130' INT
+  trap 'trap "" TERM INT HUP; if [ "${ROLLBACK_ACTIVE:-0}" = 1 ]; then rollback_apply 0; fi; cleanup; exit 129' HUP
+
+  # Remove stale files and empty stale subdirs
+  if [ -s "$WORK/stale-files" ]; then
+    python3 - "$CLAUDE_DIR" "$WORK/stale-files" <<'EOF'
+import os, shutil, sys
+live, stale_p = sys.argv[1:3]
+root_real = os.path.realpath(live)
+known_tops = {"hooks", "agents", "skills", "verification-kit", "plan-state"}
+with open(stale_p, encoding="utf-8") as fh:
+    for line in fh:
+        rel = line.rstrip("\n")
+        if not rel:
+            continue
+        target = os.path.join(live, rel)
+        if os.path.lexists(target) and not os.path.isdir(target):
+            try:
+                os.unlink(target)
+            except OSError:
+                pass
+        parent = os.path.dirname(target)
+        while parent:
+            pr = os.path.realpath(parent)
+            if pr == root_real or not pr.startswith(root_real + os.sep):
+                break
+            rel_p = os.path.relpath(pr, root_real).replace(os.sep, "/")
+            if rel_p.split("/")[0] not in known_tops:
+                break
+            pc = os.path.join(parent, "__pycache__")
+            if os.path.isdir(pc):
+                shutil.rmtree(pc, ignore_errors=True)
+            try:
+                os.rmdir(parent)
+            except OSError:
+                break
+            parent = os.path.dirname(parent)
+EOF
+  fi
+
+  if [ -s "$WORK/stale-runtime-dirs" ]; then
+    python3 - "$CLAUDE_DIR" "$WORK/stale-runtime-dirs" <<'EOF'
+import os, sys
+live, p = sys.argv[1:3]
+with open(p, encoding="utf-8") as fh:
+    dirs = [x.rstrip("\n") for x in fh if x.rstrip("\n")]
+for rdir in sorted(dirs, key=len, reverse=True):
+    r_abs = os.path.join(live, rdir)
+    if os.path.isdir(r_abs):
+        try:
+            os.rmdir(r_abs)
+        except OSError:
+            pass
+        parent = os.path.dirname(r_abs)
+        if parent != live and os.path.isdir(parent):
+            try:
+                os.rmdir(parent)
+            except OSError:
+                pass
+EOF
+  fi
+
+  if [ "$DELETE_CLAUDE_MD" = 1 ] && [ -e "$CLAUDE_DIR/CLAUDE.md" ]; then
+    rm -f "$CLAUDE_DIR/CLAUDE.md"
+  fi
+
+  while IFS= read -r rdir; do
+    [ -n "$rdir" ] && mkdir -p "$CLAUDE_DIR/$rdir"
+  done <"$WORK/runtime-dirs"
+
+  while IFS= read -r rel; do
+    [ -n "$rel" ] || continue
+    case "$rel" in
+      */*) mkdir -p "$CLAUDE_DIR/${rel%/*}" ;;
+    esac
+    cp -p "$stage/$rel" "$CLAUDE_DIR/$rel"
+  done <"$WORK/owned-files"
+
+  if [ "$WRITE_CLAUDE_MD" = 1 ] && [ -f "$stage/CLAUDE.md" ]; then
+    cp -p "$stage/CLAUDE.md" "$CLAUDE_DIR/.CLAUDE.md.harness.$$"
+    mv -f "$CLAUDE_DIR/.CLAUDE.md.harness.$$" "$CLAUDE_DIR/CLAUDE.md"
+  fi
+
+  cp -p "$stage/.claude-harness-manifest.json" "$CLAUDE_DIR/.claude-harness-manifest.json.harness.$$"
+  mv -f "$CLAUDE_DIR/.claude-harness-manifest.json.harness.$$" "$CLAUDE_DIR/.claude-harness-manifest.json"
+
+  cp "$stage/settings.json" "$CLAUDE_DIR/.settings.json.harness.$$"
+  chmod 600 "$CLAUDE_DIR/.settings.json.harness.$$"
+
+  local settings_hash_now
+  settings_hash_now=$(file_hash "$CLAUDE_DIR/settings.json")
+  if [ "$settings_hash_now" != "$settings_hash_before" ]; then
+    rm -f "$CLAUDE_DIR/.settings.json.harness.$$"
+    rollback_apply 1
+    printf 'claude-harness: refusing to overwrite %s/settings.json: it changed while apply was running (concurrent edit preserved; other changes rolled back).\n' \
+      "$CLAUDE_DIR" >&2
+    exit 1
+  fi
+  mv -f "$CLAUDE_DIR/.settings.json.harness.$$" "$CLAUDE_DIR/settings.json"
+
+  disarm_rollback
+
+  local check_args=(--claude-dir "$CLAUDE_DIR" --harness-dir "$HARNESS_DIR")
+  if [ -n "$base_file" ]; then
+    check_args+=(--base "$base_file")
+  fi
+  if ! python3 "$HARNESS_DIR/core/merge.py" check "${check_args[@]}" >"$WORK/post-check" 2>&1; then
+    cat "$WORK/post-check" >&2
+    refuse "applied, but $CLAUDE_DIR still differs from expected state"
+  fi
+
+  if [ "$json_mode" = 1 ]; then
+    cat "$WORK/merge.json"
+  else
+    say "applied to $CLAUDE_DIR (no drift)"
+    if [ -n "$backup" ] && [ -f "$backup" ]; then
+      echo "Undo settings: cp \"$backup\" \"$CLAUDE_DIR/settings.json\""
+    fi
+  fi
+}
+
+run_check() {
+  local only_set=0 only_val="" with_py=0 base_file="" json_mode=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --only)
+        [ "$#" -ge 2 ] || die "--only requires a value"
+        only_set=1; only_val=$2; shift 2 ;;
+      --only=*)
+        only_set=1; only_val=${1#*=}; shift ;;
+      --with-python-hooks)
+        with_py=1; shift ;;
+      --base)
+        [ "$#" -ge 2 ] || die "--base requires a file path"
+        base_file=$2; shift 2 ;;
+      --base=*)
+        base_file=${1#*=}; shift ;;
+      --no-fetch | --no-selftest)
+        shift ;;
+      --json)
+        json_mode=1; shift ;;
+      -h | --help)
+        usage; exit 0 ;;
+      *)
+        die "unknown option for check: $1" ;;
+    esac
+  done
+
+  check_python
+  require_harness_dir
+
+  local modules_csv
+  modules_csv=$(resolve_modules_csv "$only_set" "$only_val" "$with_py") || exit $?
+  if [ -n "$base_file" ]; then
+    validate_base_file "$base_file"
+  fi
+
+  check_d7_guard
+  check_git_dir check
+  check_claude_version check 0 "$json_mode"
+
+  local merge_args=(--claude-dir "$CLAUDE_DIR" --harness-dir "$HARNESS_DIR")
+  if [ -n "$modules_csv" ]; then
+    merge_args+=(--modules "$modules_csv")
+  fi
+  if [ -n "$base_file" ]; then
+    merge_args+=(--base "$base_file")
+  fi
+  if [ "$json_mode" = 1 ]; then
+    merge_args+=(--json)
+  fi
+  python3 "$HARNESS_DIR/core/merge.py" check "${merge_args[@]}"
+}
+
+run_uninstall() {
+  local dry_run=0 purge=0 force=0 json_mode=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --dry-run) dry_run=1; shift ;;
+      --purge) purge=1; shift ;;
+      --force) force=1; shift ;;
+      --json) json_mode=1; shift ;;
+      -h | --help) usage; exit 0 ;;
+      *) die "unknown option for uninstall: $1" ;;
+    esac
+  done
+
+  check_python
+  require_harness_dir
+  check_d7_guard
+
+  local merge_args=(--claude-dir "$CLAUDE_DIR" --harness-dir "$HARNESS_DIR")
+  [ "$dry_run" = 1 ] && merge_args+=(--dry-run)
+  [ "$purge" = 1 ] && merge_args+=(--purge)
+  [ "$force" = 1 ] && merge_args+=(--force)
+  [ "$json_mode" = 1 ] && merge_args+=(--json)
+
+  if [ "$dry_run" = 1 ]; then
+    python3 "$HARNESS_DIR/core/merge.py" uninstall "${merge_args[@]}"
+    return $?
+  fi
+
+  init_work
+  trap cleanup EXIT
+
+  local manifest="$CLAUDE_DIR/.claude-harness-manifest.json"
+  if [ -f "$manifest" ]; then
+    local ts
+    ts=$(date +%Y%m%d-%H%M%S)
+    if [ -f "$CLAUDE_DIR/settings.json" ]; then
+      local bak
+      bak=$(unique_backup_path "$CLAUDE_DIR/settings.json" "$ts")
+      cp -p "$CLAUDE_DIR/settings.json" "$bak"
+      rotate_backups "$CLAUDE_DIR/settings.json" "$MAX_BACKUPS"
+    fi
+    if [ -f "$CLAUDE_DIR/CLAUDE.md" ]; then
+      local mdbak
+      mdbak=$(unique_backup_path "$CLAUDE_DIR/CLAUDE.md" "$ts")
+      cp -p "$CLAUDE_DIR/CLAUDE.md" "$mdbak"
+      rotate_backups "$CLAUDE_DIR/CLAUDE.md" "$MAX_BACKUPS"
+    fi
+
+    ROLLBACK="$CLAUDE_DIR/.claude-harness-rollback.$$"
+    python3 - "$CLAUDE_DIR" "$ROLLBACK" "$manifest" "$WORK/newly-created" <<'EOF'
+import json, os, shutil, sys
+live, rollback, manifest_p, created_p = sys.argv[1:5]
+os.makedirs(rollback, exist_ok=True)
+with open(created_p, "w", encoding="utf-8") as fh:
+    pass
+to_save = {".claude-harness-manifest.json", "settings.json", "CLAUDE.md"}
+try:
+    with open(manifest_p, encoding="utf-8") as fh:
+        data = json.load(fh)
+    if isinstance(data.get("owned_files"), dict):
+        to_save.update(data["owned_files"].keys())
+except Exception:
+    pass
+for rel in sorted(to_save):
+    src = os.path.join(live, rel)
+    if os.path.lexists(src) and (not os.path.isdir(src) or os.path.islink(src)):
+        dst = os.path.join(rollback, rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        if os.path.islink(src):
+            os.symlink(os.readlink(src), dst)
+        else:
+            shutil.copy2(src, dst)
+EOF
+    ROLLBACK_ACTIVE=1
+    trap 'trap "" TERM INT HUP; if [ "${ROLLBACK_ACTIVE:-0}" = 1 ]; then rollback_apply 0; fi; cleanup; exit 143' TERM
+    trap 'trap "" TERM INT HUP; if [ "${ROLLBACK_ACTIVE:-0}" = 1 ]; then rollback_apply 0; fi; cleanup; exit 130' INT
+    trap 'trap "" TERM INT HUP; if [ "${ROLLBACK_ACTIVE:-0}" = 1 ]; then rollback_apply 0; fi; cleanup; exit 129' HUP
+  fi
+
+  local rc=0
+  python3 "$HARNESS_DIR/core/merge.py" uninstall "${merge_args[@]}" || rc=$?
+  if [ "$rc" -ne 0 ] && [ "${ROLLBACK_ACTIVE:-0}" = 1 ]; then
+    rollback_apply 0
+    exit "$rc"
+  fi
+  disarm_rollback
+  exit "$rc"
+}
+
+run_status() {
+  local json_mode=0 only_set=0 only_val="" with_py=0 base_file=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --json) json_mode=1; shift ;;
+      --only)
+        [ "$#" -ge 2 ] || die "--only requires a value"
+        only_set=1; only_val=$2; shift 2 ;;
+      --only=*)
+        only_set=1; only_val=${1#*=}; shift ;;
+      --with-python-hooks) with_py=1; shift ;;
+      --base)
+        [ "$#" -ge 2 ] || die "--base requires a file path"
+        base_file=$2; shift 2 ;;
+      --base=*) base_file=${1#*=}; shift ;;
+      -h | --help) usage; exit 0 ;;
+      *) die "unknown option for status: $1" ;;
+    esac
+  done
+
+  check_python
+  check_d7_guard
+  check_git_dir status
+
+  local merge_script="$HARNESS_DIR/core/merge.py"
+  [ -f "$merge_script" ] || die "cannot locate core/merge.py in $HARNESS_DIR"
+
+  local modules_csv=""
+  if [ "$only_set" = 1 ] || [ "$with_py" = 1 ]; then
+    modules_csv=$(resolve_modules_csv "$only_set" "$only_val" "$with_py") || exit $?
+  fi
+
+  local args=(--claude-dir "$CLAUDE_DIR" --harness-dir "$HARNESS_DIR")
+  [ -n "$modules_csv" ] && args+=(--modules "$modules_csv")
+  [ -n "$base_file" ] && args+=(--base "$base_file")
+  [ "$json_mode" = 1 ] && args+=(--json)
+  python3 "$merge_script" status "${args[@]}"
+}
+
+run_update() {
+  local ref_arg="" only_set=0 only_val="" with_py=0 base_file="" dry_run=0 force=0 no_fetch=0 json_mode=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --ref)
+        [ "$#" -ge 2 ] || die "--ref requires a tag or ref"
+        ref_arg=$2; shift 2 ;;
+      --ref=*)
+        ref_arg=${1#*=}; shift ;;
+      --only)
+        [ "$#" -ge 2 ] || die "--only requires a value"
+        only_set=1; only_val=$2; shift 2 ;;
+      --only=*)
+        only_set=1; only_val=${1#*=}; shift ;;
+      --with-python-hooks)
+        with_py=1; shift ;;
+      --base)
+        [ "$#" -ge 2 ] || die "--base requires a file path"
+        base_file=$2; shift 2 ;;
+      --base=*)
+        base_file=${1#*=}; shift ;;
+      --dry-run) dry_run=1; shift ;;
+      --force) force=1; shift ;;
+      --no-fetch) no_fetch=1; shift ;;
+      --no-selftest) shift ;;
+      --json) json_mode=1; shift ;;
+      -h | --help) usage; exit 0 ;;
+      *) die "unknown option for update: $1" ;;
+    esac
+  done
+
+  check_python
+  if [ "$no_fetch" = 1 ]; then
+    refuse "update refused: --no-fetch disables network downloads"
+  fi
+  command -v curl >/dev/null 2>&1 || die "curl is required for update"
+  command -v tar >/dev/null 2>&1 || die "tar is required for update"
+
+  local modules_csv=""
+  if [ "$only_set" = 1 ] || [ "$with_py" = 1 ]; then
+    modules_csv=$(resolve_modules_csv "$only_set" "$only_val" "$with_py") || exit $?
+  fi
+  if [ -n "$base_file" ]; then
+    validate_base_file "$base_file"
+  fi
+
+  local repo="${CLAUDE_HARNESS_REPO:-bkazmierzak/claude-harness}"
+  local ref="${ref_arg:-${CLAUDE_HARNESS_REF:-main}}"
+  local tarball_url="${CLAUDE_HARNESS_TARBALL_URL:-https://api.github.com/repos/${repo}/tarball/${ref}}"
+
+  init_work
+  trap cleanup EXIT
+
+  local tgz="$WORK/harness.tar.gz"
+  local token="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
+  if [ -n "$token" ]; then
+    curl -fsSL -H "Authorization: Bearer ${token}" -H "Accept: application/vnd.github+json" -o "$tgz" "$tarball_url" \
+      || refuse "failed to download release tarball from $tarball_url"
+  else
+    curl -fsSL -o "$tgz" "$tarball_url" \
+      || refuse "failed to download release tarball from $tarball_url"
+  fi
+
+  mkdir -p "$WORK/extract"
+  tar -xzf "$tgz" -C "$WORK/extract" || refuse "failed to extract tarball"
+
+  local src_root=""
+  if [ -f "$WORK/extract/core/merge.py" ]; then
+    src_root="$WORK/extract"
+  else
+    local cand
+    for cand in "$WORK/extract"/*; do
+      if [ -d "$cand" ] && [ -f "$cand/core/merge.py" ]; then
+        src_root="$cand"
+        break
+      fi
+    done
+  fi
+  [ -n "$src_root" ] || refuse "extracted tarball missing core/merge.py"
+  [ -f "$src_root/core/protected-paths.json" ] || refuse "extracted tarball missing core/protected-paths.json"
+  [ -f "$src_root/bin/claude-harness" ] || refuse "extracted tarball missing bin/claude-harness"
+  [ -d "$src_root/modules" ] || refuse "extracted tarball missing modules/"
+
+  local manifest="$CLAUDE_DIR/.claude-harness-manifest.json"
+  local has_manifest=0
+  [ -f "$manifest" ] && has_manifest=1
+
+  if [ "$dry_run" = 1 ]; then
+    local will_reapply=0
+    if [ "$has_manifest" = 1 ] || [ "$only_set" = 1 ] || [ "$with_py" = 1 ] || [ -n "$base_file" ]; then
+      will_reapply=1
+    fi
+    if [ "$json_mode" = 1 ]; then
+      python3 - "$HARNESS_DIR" "$BIN_DIR/claude-harness" "$ref" "$CLAUDE_DIR" "$will_reapply" <<'EOF'
+import json, sys
+print(json.dumps({
+    "status": "ok",
+    "action": "update",
+    "dry_run": True,
+    "harness_dir": sys.argv[1],
+    "bin_path": sys.argv[2],
+    "ref": sys.argv[3],
+    "claude_dir": sys.argv[4],
+    "would_reapply": sys.argv[5] == "1",
+}, indent=2))
+EOF
+      return 0
+    fi
+    say "[dry-run] would update share dir: $HARNESS_DIR (ref: $ref)"
+    say "[dry-run] would update CLI binary: $BIN_DIR/claude-harness"
+    if [ "$will_reapply" = 1 ]; then
+      say "[dry-run] would re-apply to $CLAUDE_DIR"
+    fi
+    return 0
+  fi
+
+  # Atomically swap $HARNESS_DIR
+  local share_parent="${HARNESS_DIR%/*}"
+  mkdir -p "$share_parent" "$BIN_DIR"
+  local new_share="${HARNESS_DIR}.new.$$"
+  local bak_share="${HARNESS_DIR}.bak.$$"
+  rm -rf "$new_share" "$bak_share"
+  mkdir -p "$new_share"
+
+  python3 - "$src_root" "$new_share" <<'EOF'
+import os, shutil, sys
+src, dst = sys.argv[1:3]
+ignore = shutil.ignore_patterns(".git", "__pycache__", "*.pyc", ".DS_Store", ".venv", ".ruff_cache", ".pytest_cache", ".verify-tmp")
+for item in ("core", "modules", "bin"):
+    s = os.path.join(src, item)
+    if os.path.isdir(s):
+        shutil.copytree(s, os.path.join(dst, item), symlinks=True, ignore=ignore, dirs_exist_ok=True)
+for f in ("LICENSE", "pyproject.toml", "README.md", "SECURITY.md", "CHANGELOG.md", "VERSION"):
+    s = os.path.join(src, f)
+    if os.path.isfile(s):
+        shutil.copy2(s, os.path.join(dst, f))
+EOF
+  printf '%s\n' "$ref" >"$new_share/.harness-ref"
+
+  if [ -e "$HARNESS_DIR" ]; then
+    mv "$HARNESS_DIR" "$bak_share"
+  fi
+  if mv "$new_share" "$HARNESS_DIR"; then
+    rm -rf "$bak_share"
+  else
+    if [ -e "$bak_share" ]; then
+      mv "$bak_share" "$HARNESS_DIR"
+    fi
+    rm -rf "$new_share"
+    refuse "failed to swap share directory $HARNESS_DIR"
+  fi
+
+  cp "$HARNESS_DIR/bin/claude-harness" "$BIN_DIR/.claude-harness.new.$$"
+  chmod 0755 "$BIN_DIR/.claude-harness.new.$$"
+  mv -f "$BIN_DIR/.claude-harness.new.$$" "$BIN_DIR/claude-harness"
+  if [ "$json_mode" = 0 ]; then
+    say "updated CLI -> $BIN_DIR/claude-harness (share: $HARNESS_DIR, ref: $ref)"
+  fi
+
+  if [ "$has_manifest" = 1 ] || [ "$only_set" = 1 ] || [ "$with_py" = 1 ] || [ -n "$base_file" ]; then
+    local reapply_args=()
+    if [ "$only_set" = 0 ] && [ "$with_py" = 0 ] && [ "$has_manifest" = 1 ]; then
+      python3 - "$manifest" "$WORK/saved-state.env" <<'EOF'
+import json, shlex, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    m = json.load(fh)
+mods = m.get("modules") if isinstance(m.get("modules"), list) else []
+base_path = m.get("base_path") or ""
+with_py = "python-hooks" in mods
+non_py = [x for x in mods if x != "python-hooks"]
+if not mods:
+    only = "none"
+elif non_py:
+    only = ",".join(non_py)
+else:
+    only = "none"
+with open(sys.argv[2], "w", encoding="utf-8") as out:
+    out.write(f"SAVED_ONLY={shlex.quote(only)}\n")
+    out.write(f"SAVED_WITH_PY={1 if with_py else 0}\n")
+    out.write(f"SAVED_BASE={shlex.quote(base_path)}\n")
+EOF
+      local SAVED_ONLY="" SAVED_WITH_PY=0 SAVED_BASE=""
+      # shellcheck disable=SC1091
+      . "$WORK/saved-state.env"
+      reapply_args+=(--only "$SAVED_ONLY")
+      [ "$SAVED_WITH_PY" = 1 ] && reapply_args+=(--with-python-hooks)
+      if [ -z "$base_file" ] && [ -n "$SAVED_BASE" ]; then
+        if [ -f "$SAVED_BASE" ]; then
+          reapply_args+=(--base "$SAVED_BASE")
+        else
+          warn "saved base_path '$SAVED_BASE' no longer exists; preserving existing base keys"
+        fi
+      fi
+    else
+      if [ "$only_set" = 1 ]; then
+        reapply_args+=(--only "$only_val")
+      fi
+      [ "$with_py" = 1 ] && reapply_args+=(--with-python-hooks)
+    fi
+    if [ -n "$base_file" ]; then
+      reapply_args+=(--base "$base_file")
+    fi
+    [ "$force" = 1 ] && reapply_args+=(--force)
+    [ "$json_mode" = 1 ] && reapply_args+=(--json)
+
+    CLAUDE_HARNESS_SHARE_DIR="$HARNESS_DIR" \
+    CLAUDE_HARNESS_BIN_DIR="$BIN_DIR" \
+    CLAUDE_DIR="$CLAUDE_DIR" \
+      "$BIN_DIR/claude-harness" install ${reapply_args[@]+"${reapply_args[@]}"}
+  elif [ "$json_mode" = 1 ]; then
+    python3 - "$HARNESS_DIR" "$BIN_DIR/claude-harness" "$ref" "$CLAUDE_DIR" <<'EOF'
+import json, sys
+print(json.dumps({
+    "status": "ok",
+    "action": "update",
+    "dry_run": False,
+    "harness_dir": sys.argv[1],
+    "bin_path": sys.argv[2],
+    "ref": sys.argv[3],
+    "claude_dir": sys.argv[4],
+    "reapplied": False,
+}, indent=2))
+EOF
+  fi
+}
+
+run_init_repo() {
+  local target_dir="" dry_run=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --dry-run) dry_run=1; shift ;;
+      --force) shift ;;
+      -h | --help) usage; exit 0 ;;
+      -*) die "unknown option for init-repo: $1" ;;
+      *)
+        if [ -n "$target_dir" ]; then
+          die "init-repo accepts at most one directory argument"
+        fi
+        target_dir=$1; shift ;;
+    esac
+  done
+  [ -n "$target_dir" ] || target_dir="."
+  [ -d "$target_dir" ] || die "target directory does not exist: $target_dir"
+
+  check_python
+  local target_real
+  target_real=$(cd "$target_dir" && pwd -P)
+
+  local kit_dir=""
+  if [ -f "$CLAUDE_DIR/verification-kit/install.sh" ]; then
+    kit_dir="$CLAUDE_DIR/verification-kit"
+  else
+    require_harness_dir
+    local mod_kit="$HARNESS_DIR/modules/verification-kit"
+    [ -f "$mod_kit/module.json" ] || die "verification-kit module not found at $mod_kit"
+    init_work
+    trap cleanup EXIT
+    kit_dir="$WORK/verification-kit"
+    python3 - "$mod_kit" "$kit_dir" <<'EOF'
+import json, os, shutil, sys
+mod_dir, out_dir = sys.argv[1:3]
+with open(os.path.join(mod_dir, "module.json"), encoding="utf-8") as fh:
+    meta = json.load(fh)
+os.makedirs(out_dir, exist_ok=True)
+for entry in meta.get("files", []):
+    src = os.path.join(mod_dir, entry["src"])
+    dest = entry["dest"]
+    if dest.startswith("verification-kit/"):
+        dest = dest[len("verification-kit/"):]
+    dst = os.path.join(out_dir, dest)
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    shutil.copyfile(src, dst)
+    os.chmod(dst, int(entry.get("mode", "0644"), 8))
+EOF
+  fi
+
+  if [ "$dry_run" = 1 ]; then
+    (
+      cd "$target_real"
+      local root
+      root=$(git rev-parse --show-toplevel 2>/dev/null) || refuse "not inside a git repository: $target_real"
+      cd "$root"
+      if [ -f .claude/verification.lock ]; then
+        say "[dry-run] already bootstrapped (.claude/verification.lock exists)"
+        return 0
+      fi
+      say "[dry-run] init-repo target: $root (kit: $kit_dir)"
+      local f
+      for f in justfile lefthook.yml sgconfig.yml rules/anti-hack.yml scripts/blind-diff-review.sh scripts/verify-selftest.sh ruff.toml pyrightconfig.json pytest.ini .claude/verification.lock; do
+        if [ -e "$f" ]; then
+          echo "  would keep (existing): $f"
+        else
+          echo "  would add: $f"
+        fi
+      done
+      if [ -f .claude/settings.json ]; then
+        echo "  would merge: .claude/settings.json"
+      else
+        echo "  would add: .claude/settings.json"
+      fi
+    )
+    return $?
+  fi
+
+  (
+    cd "$target_real"
+    bash "$kit_dir/install.sh"
+  )
+}
+
+if [ "$#" -lt 1 ]; then
+  usage >&2
+  exit 2
+fi
+
+SUBCMD=$1
+shift
+case "$SUBCMD" in
+  -h | --help | help)
+    usage
+    exit 0
+    ;;
+  -V | --version | version)
+    printf 'claude-harness %s (share: %s, ref: %s)\n' "$HARNESS_VERSION" "$HARNESS_DIR" "$HARNESS_REF"
+    exit 0
+    ;;
+  install)
+    run_install "$@"
+    ;;
+  check)
+    run_check "$@"
+    ;;
+  update)
+    run_update "$@"
+    ;;
+  uninstall)
+    run_uninstall "$@"
+    ;;
+  init-repo)
+    run_init_repo "$@"
+    ;;
+  status)
+    run_status "$@"
+    ;;
+  *)
+    die "unknown subcommand '$SUBCMD' (see --help)"
+    ;;
+esac

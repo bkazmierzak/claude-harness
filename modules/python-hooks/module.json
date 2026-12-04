@@ -1,0 +1,35 @@
+{
+  "name": "python-hooks",
+  "version": "0.1.0",
+  "default_enabled": false,
+  "files": [
+    {"src": "hooks/pip_guard.py", "dest": "hooks/pip_guard.py", "mode": "0644"},
+    {"src": "hooks/ruff_on_edit.py", "dest": "hooks/ruff_on_edit.py", "mode": "0644"}
+  ],
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$HOME/.claude/hooks/pip_guard.py\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$HOME/.claude/hooks/ruff_on_edit.py\"",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}

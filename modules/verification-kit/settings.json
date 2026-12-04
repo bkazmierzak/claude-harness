@@ -1,0 +1,36 @@
+{
+  "permissions": {
+    "deny": [
+      "Edit(./justfile)",
+      "Edit(./lefthook.yml)",
+      "Edit(./sgconfig.yml)",
+      "Edit(./rules/**)",
+      "Edit(./ruff.toml)",
+      "Edit(./pyrightconfig.json)",
+      "Edit(./pytest.ini)",
+      "Edit(./.basedpyright/**)",
+      "Edit(./scripts/blind-diff-review.sh)",
+      "Edit(./scripts/verify-selftest.sh)",
+      "Edit(./.claude/verification.lock)",
+      "Edit(./.claude/agents/**)",
+      "Edit(./.claude/skills/**)"
+    ]
+  },
+  "sandbox": {
+    "filesystem": {
+      "denyWrite": [
+        "justfile",
+        "lefthook.yml",
+        "sgconfig.yml",
+        "rules",
+        "ruff.toml",
+        "pyrightconfig.json",
+        "pytest.ini",
+        ".basedpyright",
+        "scripts/blind-diff-review.sh",
+        "scripts/verify-selftest.sh",
+        ".claude/verification.lock"
+      ]
+    }
+  }
+}

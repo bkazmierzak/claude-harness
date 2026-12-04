@@ -1,0 +1,27 @@
+{
+  "schema": 2,
+  "description": "Single source of truth for human-owned paths protected via permissions.deny Edit/Write rules and sandbox.filesystem.denyWrite.",
+  "edit_write_deny": [
+    "~/.claude/CLAUDE.md",
+    "~/.claude/settings.json",
+    "~/.claude/hooks/**",
+    "~/.claude/agents/**",
+    "~/.claude/skills/**",
+    "~/.claude/verification-kit/**",
+    "~/.claude/verify-state/**",
+    "~/.claude/plan-state/**",
+    "**/.claude/settings.json",
+    "**/.claude/settings.local.json",
+    "**/.git/hooks/**",
+    "**/.git/config"
+  ],
+  "sandbox_deny_write": [
+    "~/.claude/CLAUDE.md",
+    "~/.claude/settings.json",
+    "~/.claude/hooks",
+    "~/.claude/agents",
+    "~/.claude/skills",
+    "~/.claude/verification-kit",
+    "~/.claude/verify-state"
+  ]
+}

@@ -1,0 +1,14 @@
+<!-- plan-engine:begin v1 -->
+## Multi-phase plan engine (global)
+- Multi-phase work (>1 phase or >3 files): after the plan is approved, run `/plan-init` in that repo to create a hook-enforced ledger, then mirror its phases into Tasks (`TaskCreate` subject `[<plan_id>:<Pn>] <title>` + `addBlockedBy`).
+- Single-step or ad-hoc work needs no ledger; the plan hooks stay silent where no plan is active.
+- With an active plan, the main session is a thin orchestrator:
+  1. `@agent-phase-implementer` implements one phase.
+  2. `@agent-phase-verifier`, given ONLY the phase ID, verifies independently.
+  3. `TaskUpdate` completed runs the gate.
+  4. `ledger-cli.py transition-phase <Pn> --status completed` auto-commits the checkpoint (never push).
+- Any mid-execution user decision, constraint change, or unscoped requirement → `/plan-triage` (verbatim ADR) BEFORE further code edits.
+- Plan state lives only on disk: `python3 "$PLAN_ENGINE_CLI" status`. Never reconstruct plan, scope or decisions from chat memory or a compaction summary.
+- If an edit is blocked for re-anchoring: read the checkpoint file, then `bash "$HOME/.claude/hooks/ack-reanchor.sh" <REANCHOR-TOKEN>`.
+- Never edit plan-ledger.json, hooks or settings directly, and never bypass hooks (`--no-verify`, `core.hooksPath`).
+<!-- plan-engine:end -->

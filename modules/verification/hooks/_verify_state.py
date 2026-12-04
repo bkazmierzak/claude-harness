@@ -1,0 +1,297 @@
+"""Shared session state, justfile check-fast hashing, and retry helpers for global hooks.
+
+Python 3.9+ stdlib only. Uses named exception tuples rather than `except (A, B):` so
+`ruff format` with `target-version = "py314"` stays valid on Python 3.9.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import os
+import re
+import subprocess
+import tempfile
+from collections.abc import Callable
+from pathlib import Path
+
+STATE_ERRORS = (OSError, ValueError)
+SUBPROCESS_ERRORS = (OSError, subprocess.SubprocessError)
+JUSTFILE_NAMES = ("justfile", "Justfile", ".justfile")
+MAX_VERIFIED_KEYS = 32
+MAX_STOP_RETRIES = 3
+
+SYNTHETIC_BLOCK_RES = (
+    re.compile(r"<task-notification>.*?\n</task-notification>[ \t]*(?=\n|\Z)", re.S),
+    re.compile(r"<agent-message from=[^>\n]*>.*?\n</agent-message>[ \t]*(?=\n|\Z)", re.S),
+)
+_LEADING_WS = re.compile(r"\s*")
+_RECIPE_HEADER_RE = re.compile(
+    r"^(?:@[A-Za-z_][A-Za-z0-9_-]*\s+)*([A-Za-z_][A-Za-z0-9_-]*)(?:\s+[^:=#]*)?:(?!=)\s*(.*)$"
+)
+_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
+_IMPORT_OR_MOD_RE = re.compile(r"^\s*(?:import|mod)\b", re.M)
+
+
+def is_synthetic_prompt(text: str) -> bool:
+    """True when `text` consists only of leading synthetic wrapper blocks and whitespace."""
+    pos = 0
+    matched_block = False
+    while True:
+        pos = _LEADING_WS.match(text, pos).end()
+        hit = False
+        for rx in SYNTHETIC_BLOCK_RES:
+            m = rx.match(text, pos)
+            if m:
+                matched_block = True
+                pos = m.end()
+                hit = True
+                break
+        if not hit:
+            break
+    if not matched_block:
+        return False
+    return _LEADING_WS.match(text, pos).end() == len(text)
+
+
+def sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def state_dir(home: str) -> Path:
+    return Path(home) / ".claude" / "verify-state"
+
+
+def state_path(root: str, home: str) -> Path:
+    key = sha256_text(os.path.realpath(root))[:16]
+    return state_dir(home) / f"{key}.json"
+
+
+def read_state(root: str, home: str) -> dict[str, object] | None:
+    path = state_path(root, home)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except STATE_ERRORS:
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
+def write_state(root: str, home: str, data: dict[str, object]) -> None:
+    path = state_path(root, home)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(str(path.parent), 0o700)
+        fd, tmp = tempfile.mkstemp(prefix=f".{path.stem}.", dir=str(path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, indent=2, sort_keys=True)
+                fh.write("\n")
+            os.replace(tmp, str(path))
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.remove(tmp)
+            raise
+    except STATE_ERRORS:
+        return
+
+
+def find_justfile(root: str) -> Path | None:
+    top = Path(root)
+    for name in JUSTFILE_NAMES:
+        candidate = top / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _parse_just_recipes(text: str) -> dict[str, tuple[str, str]]:
+    """Return {recipe_name: (deps_header, normalized_block)} for top-level recipes."""
+    recipes: dict[str, tuple[str, list[str]]] = {}
+    current_name: str | None = None
+    current_deps = ""
+    current_lines: list[str] = []
+
+    def flush() -> None:
+        nonlocal current_name
+        if current_name is not None:
+            while current_lines and not current_lines[-1].strip():
+                current_lines.pop()
+            recipes[current_name] = (current_deps, list(current_lines))
+            current_name = None
+
+    for raw_line in text.splitlines():
+        line = raw_line.rstrip()
+        if current_name is not None and (not line or line[0] in (" ", "\t")):
+            current_lines.append(line)
+            continue
+        stripped = line.lstrip()
+        if not line:
+            flush()
+            continue
+        if stripped.startswith("#"):
+            if current_name is None:
+                continue
+            flush()
+            continue
+        flush()
+        if line[0] in (" ", "\t"):
+            continue
+        if re.match(r"^(?:set|alias|export|import|mod)\b", line):
+            continue
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_-]*\s*:=", line):
+            continue
+        m = _RECIPE_HEADER_RE.match(line)
+        if m:
+            current_name = m.group(1)
+            deps_raw = m.group(2).split("#", 1)[0].strip()
+            current_deps = deps_raw
+            current_lines = [line]
+    flush()
+    return {name: (deps, "\n".join(lines)) for name, (deps, lines) in recipes.items()}
+
+
+def compute_check_fast_hash(root: str) -> str | None:
+    """SHA-256 of normalized `check-fast` recipe + transitive dependencies, or None."""
+    jf = find_justfile(root)
+    if jf is None:
+        return None
+    try:
+        text = jf.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    if _IMPORT_OR_MOD_RE.search(text):
+        if "check-fast" not in text:
+            return None
+        normalized = "\n".join(ln.rstrip() for ln in text.splitlines()).strip()
+        return sha256_text(normalized)
+    recipes = _parse_just_recipes(text)
+    alias_m = re.search(r"^alias\s+check-fast\s*:=\s*([A-Za-z_][A-Za-z0-9_-]*)", text, re.M)
+    entry = "check-fast"
+    if entry not in recipes and alias_m and alias_m.group(1) in recipes:
+        entry = alias_m.group(1)
+    if entry not in recipes:
+        return None
+    visited: set[str] = set()
+    queue = [entry]
+    while queue:
+        name = queue.pop(0)
+        if name in visited or name not in recipes:
+            continue
+        visited.add(name)
+        deps_hdr, _ = recipes[name]
+        for tok in _IDENT_RE.findall(deps_hdr):
+            if tok in recipes and tok not in visited:
+                queue.append(tok)
+    parts = [f"## {name}\n{recipes[name][1]}" for name in sorted(visited)]
+    if alias_m:
+        parts.append(f"## alias\n{alias_m.group(0)}")
+    return sha256_text("\n\n".join(parts))
+
+
+def _default_run(args: list[str], cwd: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        args,
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=3.0,
+        check=False,
+    )
+
+
+def git_head_and_stash(
+    root: str,
+    run_fn: Callable[[list[str], str], subprocess.CompletedProcess[str]] | None = None,
+) -> tuple[str, str]:
+    runner = run_fn or _default_run
+    head_res = runner(["git", "rev-parse", "--verify", "-q", "HEAD"], root)
+    head = head_res.stdout.strip() if head_res.returncode == 0 else ""
+    has_stash = runner(["git", "rev-parse", "--verify", "-q", "refs/stash"], root)
+    if has_stash.returncode != 0:
+        return head, ""
+    stash_res = runner(["git", "stash", "list", "--format=%H"], root)
+    stash = stash_res.stdout.strip() if stash_res.returncode == 0 else ""
+    return head, stash
+
+
+def record_baseline(
+    root: str,
+    home: str,
+    session_id: str,
+    run_fn: Callable[[list[str], str], subprocess.CompletedProcess[str]] | None = None,
+    force: bool = False,
+) -> dict[str, object]:
+    existing = read_state(root, home)
+    if not force and existing is not None:
+        return existing
+    head, stash = git_head_and_stash(root, run_fn)
+    cf_hash = compute_check_fast_hash(root)
+    verified: list[object] = []
+    retries: dict[str, object] = {}
+    last_stop: dict[str, object] = {}
+    if isinstance(existing, dict):
+        if isinstance(existing.get("verified"), list):
+            verified = list(existing["verified"])[-MAX_VERIFIED_KEYS:]
+        if isinstance(existing.get("retries"), dict):
+            retries = dict(existing["retries"])
+        if isinstance(existing.get("last_stop"), dict):
+            last_stop = dict(existing["last_stop"])
+    if session_id and force:
+        retries[session_id] = 0
+    state: dict[str, object] = {
+        "version": 1,
+        "root": os.path.realpath(root),
+        "start_head": head,
+        "start_stash": stash,
+        "check_fast_hash": cf_hash,
+        "verified": verified,
+        "retries": retries,
+        "last_stop": last_stop,
+    }
+    write_state(root, home, state)
+    return state
+
+
+def ensure_baseline_fast(start_dir: str, home: str, session_id: str) -> None:
+    """Fast O(1) lazy baseline initialization for allowed PreToolUse calls."""
+    if not session_id:
+        return
+    try:
+        if state_path(start_dir, home).is_file():
+            return
+        top = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=start_dir,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=2.0,
+            check=False,
+        )
+        if top.returncode != 0:
+            return
+        root = top.stdout.strip()
+        if not root or state_path(root, home).is_file():
+            return
+        record_baseline(root, home, session_id, force=False)
+    except SUBPROCESS_ERRORS:
+        return
+
+
+def reset_retries(root: str, home: str, session_id: str) -> None:
+    if not session_id:
+        return
+    state = read_state(root, home)
+    if state is None:
+        return
+    retries = state.get("retries")
+    new_retries: dict[str, object] = dict(retries) if isinstance(retries, dict) else {}
+    if new_retries.get(session_id) == 0:
+        return
+    new_retries[session_id] = 0
+    state["retries"] = new_retries
+    write_state(root, home, state)

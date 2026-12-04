@@ -1,0 +1,8 @@
+{
+  "venvPath": ".",
+  "venv": ".venv",
+  "typeCheckingMode": "recommended",
+  "failOnWarnings": true,
+  "reportIgnoreCommentWithoutRule": "error",
+  "enableTypeIgnoreComments": false
+}

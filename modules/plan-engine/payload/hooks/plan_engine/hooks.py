@@ -1,0 +1,832 @@
+"""Hook event handlers. Exit 2 + stderr blocks; exit 0 (+ optional plain stdout) allows/adds context.
+
+Only reached after the pure-bash fast path in lib/fastpath.sh found an active plan registered for
+a root containing the hook's cwd (verifier-bash is always reached).
+"""
+
+from __future__ import annotations
+
+import importlib
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import time
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from . import core
+from .core import Project
+from .ledger import TASK_TAG_RE, active_phase, declared_commands, find_phase, unpassed
+
+_LAZY_SUBMODS = frozenset({"gate", "gitops", "guards", "render"})
+
+
+def __getattr__(name: str) -> Any:
+    """Lazy-load heavy sibling modules so Stop/Prompt hooks skip parsing guards/gate/render."""
+    if name in _LAZY_SUBMODS:
+        mod = importlib.import_module(f".{name}", __package__)
+        globals()[name] = mod
+        return mod
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
+STRIKE_LIMIT = 3  # TaskCompleted failures before the block message escalates to the user
+STOP_STRIKE_LIMIT = 3  # Stop claims blocked per session (resets on real user prompt, D11)
+
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
+ONGOING_WORK_RE = re.compile(
+    r"\bstill\s+(?:fail(?:s|ing)?|broken|working|pending|open)\b"
+    r"|\bremaining\s*:"
+    r"|\b(?:criteria|tasks?|items?|parts?|work)\s+remain(?:s|ing)?\b"
+    r"|\bremains\s*\."
+    r"|\bcontinuing\s+with\b"
+    r"|\bin\s+progress\b"
+    r"|\bunderway\b"
+    r"|\breopened\s+it\b"
+    r"|\bam\s+(?:now\s+)?(?:fixing|working|looking\s+at|starting)\b"
+    r"|\b(?:work|phase|task|feature)\s+is\s+blocked\b"
+    r"|\bnot\s+(?:yet\s+)?(?:complete|completed|done|finished)\b"
+    r"|\bnothing\s+(?:here\s+)?is\s+(?:done|finished|complete)\b",
+    re.IGNORECASE,
+)
+_FOLLOWUP_CLAIM_Q_RE = re.compile(
+    r"(?:^|[^?]*\b)(?:I(?:'ve|\s+have)\s+(?:completed|finished)"
+    r"|(?:phase|plan|work|feature|task)\s+is\s+(?:done|complete|finished))"
+    r"\b[^?]*?,\s*(?:but|and|so)\s+(?:should|shall|would|could|can|do)\b",
+    re.IGNORECASE,
+)
+_FOLLOWUP_Q_SPLIT_RE = re.compile(
+    r",\s*(?:but|and|so)\s+(?:should|shall|would|could|can|do)\b", re.IGNORECASE
+)
+CLAIM_RE = re.compile(
+    r"\b(?:phase|plan|P\d+|implementation|feature|milestone|work|task|change|changes|PR"
+    r"|pull\s+request|bug|fix|refactor|migration|everything(?:\s+requested)?"
+    r"|all\s+(?:the\s+)?(?:tasks|phases|criteria|acceptance\s+criteria|checks|tests|work))\b"
+    r"[^.!?;:\n]{0,60}?"
+    r"\b(?:complete|completed|done|finished|implemented|shipped|fixed|resolved|verified"
+    r"|satisfied|met|green|ready\s+for\s+review|pass(?:ing|ed)?)\b"
+    r"|\ball\s+done\b"
+    r"|^\s*done\s*(?:[.!]|$)"
+    r"|^\s*shipped(?:\s+it)?\b"
+    r"|\bthat\s+wraps\s+(?:it|things|everything)\s+up\b"
+    r"|\bmission\s+accomplished\b"
+    r"|\bI(?:'ve|\s+have)?\s+(?:finished|completed)\b"
+    r"|\bsuccessfully\s+(?:completed|implemented|finished)\b"
+    r"|\ball\s+(?:the\s+)?(?:acceptance\s+)?(?:criteria|checks|tests)\s+"
+    r"(?:are\s+|have\s+been\s+)?(?:met|pass(?:ing|ed)?|satisfied|green)\b",
+    re.IGNORECASE,
+)
+NEGATION_RE = re.compile(
+    r"\b(?:not|never|no|none|nothing|neither|without|yet\s+to|incomplete|unfinished|unmet"
+    r"|will|would|shall|should|can\s+be|could\s+be|once|when|after|until|before|if|unless|whether"
+    r"|about\s+to|going\s+to|plan\s+to|need\s+to|half\s+of|part\s+of|partially|mostly|almost|nearly"
+    r"|previous|prior|earlier|yesterday|by\s+mistake|mistakenly)\b"
+    r"|n't\b"
+    r"|\b\d+\s+of\s+\d+\b",
+    re.IGNORECASE,
+)
+_CLAIM_SUFFIX_DISQUALIFY_RE = re.compile(
+    r"\b(?:so\s+far|by\s+mistake|earlier|yesterday|yet)\b", re.IGNORECASE
+)
+
+
+class Ctx:
+    def __init__(self, proj: Project, ledger: Dict[str, Any], tampered: bool, corrupt: bool = False):
+        self.proj = proj
+        self.ledger = ledger
+        self.tampered = tampered
+        self.corrupt = corrupt
+        self.phase = None if corrupt else active_phase(ledger)
+        self.reanchor = core.reanchor_state(proj)
+
+
+def context(data: Dict[str, Any]) -> Optional[Ctx]:
+    proj = Project(data.get("cwd") or os.getcwd())
+    ledger, tampered = core.load_ledger(proj)
+    if ledger is None:
+        if tampered:
+            return Ctx(proj, {}, True, corrupt=True)
+        if os.path.exists(proj.registry_file):
+            core.unregister(proj)  # stale fast-path entry
+        return None
+    if ledger.get("active_phase_id") is None:
+        if os.path.exists(proj.registry_file):
+            core.unregister(proj)  # stale fast-path entry
+        return None
+    return Ctx(proj, ledger, tampered)
+
+
+def _active_ctx_for(path: Optional[str]) -> Optional[Ctx]:
+    if not path:
+        return None
+    proj = Project(path)
+    ledger, tampered = core.load_ledger(proj)
+    if ledger is None:
+        return Ctx(proj, {}, True, corrupt=True) if tampered else None
+    if ledger.get("active_phase_id") is None:
+        return None
+    return Ctx(proj, ledger, tampered)
+
+
+def _registered_roots() -> List[str]:
+    roots: List[str] = []
+    rdir = core.registry_dir()
+    if not os.path.isdir(rdir):
+        return roots
+    for name in sorted(os.listdir(rdir)):
+        if not name.endswith(".root"):
+            continue
+        try:
+            with open(os.path.join(rdir, name), encoding="utf-8") as fh:
+                root = fh.readline().strip()
+            if root:
+                roots.append(root)
+        except OSError:
+            continue
+    return roots
+
+
+def _resolve_tool_context(data: Dict[str, Any]) -> Optional[Ctx]:
+    """Resolve active plan context from cwd, else (for outside-repo cwd like /tmp) from target
+    file path, non-git CLAUDE_PROJECT_DIR, or a registered plan root named in the Bash command."""
+    ctx = context(data)
+    if ctx is not None:
+        return ctx
+    ti = data.get("tool_input") or {}
+    path = ti.get("file_path") or ti.get("notebook_path") or ""
+    cwd_raw = data.get("cwd") or os.getcwd()
+    cwd = os.path.realpath(cwd_raw)
+    if isinstance(path, str) and path:
+        target = path if os.path.isabs(path) else os.path.realpath(os.path.join(cwd, path))
+        cand = os.path.dirname(target) or target
+        ctx = _active_ctx_for(cand)
+        if ctx is not None:
+            return ctx
+    cwd_proj = Project(cwd_raw)
+    if not cwd_proj.is_git:
+        ctx = _active_ctx_for(os.environ.get("CLAUDE_PROJECT_DIR"))
+        if ctx is not None:
+            return ctx
+    cmd = ti.get("command") or ""
+    if isinstance(cmd, str) and cmd:
+        for root in _registered_roots():
+            if root in cmd:
+                ctx = _active_ctx_for(root)
+                if ctx is not None:
+                    return ctx
+    return None
+
+
+def block(ctx: Optional[Ctx], event: str, message: str, **fields: Any) -> int:
+    if ctx is not None:
+        try:
+            core.log(ctx.proj, "hook_block", event=event, reason=message[:400], **fields)
+        except OSError:
+            pass
+    print(message, file=sys.stderr)
+    return 2
+
+
+# ---------------------------------------------------------------- compaction
+
+def on_pre_compact(data: Dict[str, Any]) -> int:
+    ctx = context(data)
+    if ctx is None or ctx.corrupt:
+        return 0
+    from . import gitops, render
+
+    trigger = data.get("trigger") or "auto"
+    render.write_checkpoint(ctx.proj, ctx.ledger, ctx.tampered)
+    st = gitops.status(ctx.proj.root, ctx.proj.is_git)
+    custom = data.get("custom_instructions") or ""
+    core.log(ctx.proj, "pre_compact", trigger=trigger, dirty=len(st["dirty"]),
+             custom_instructions_sha256=core.sha256_text(custom) if custom else None)
+    valve = ctx.proj.path(core.ALLOW_DIRTY)
+    if (trigger != "manual" and ctx.phase and ctx.phase.get("status") == "in_progress"
+            and st["dirty"] and not os.path.exists(valve)):
+        core.atomic_write_text(valve, core.now_iso() + "\n")
+        return block(ctx, "pre-compact", (
+            f"plan-engine deferred this {trigger} compaction once: phase {ctx.phase['id']} is mid-edit "
+            f"with {len(st['dirty'])} uncommitted file(s). Finish the current micro-step and record "
+            f"progress (`{core.cli_cmd()} mark-criterion …` / `log-event`) first. The next compaction "
+            "attempt will be allowed."))
+    print(render.preserve_block(ctx.proj, ctx.ledger))
+    return 0
+
+
+def on_post_compact(data: Dict[str, Any]) -> int:
+    ctx = context(data)
+    if ctx is None or ctx.corrupt:
+        return 0
+    from . import render
+
+    core.remove(ctx.proj.path(core.ALLOW_DIRTY))
+    summary = data.get("compact_summary") or ""
+    anchors = [ctx.ledger["plan_id"], ctx.ledger.get("active_phase_id")]
+    anchors += [r.get("id") for r in core.adrs(ctx.proj)[-2:]]
+    missing = [a for a in anchors if a and a not in summary]
+    trigger = data.get("trigger") or "auto"
+    reason = f"compaction:{trigger}"
+    try:
+        # serialised with ack-reanchor's re-read-and-delete so an ack can never drop this marker
+        with core.Lock(ctx.proj.state_dir):
+            core.set_reanchor(ctx.proj, ctx.ledger.get("active_phase_id"), reason,
+                              missing_anchors=missing)
+    except core.EngineError:
+        # lock timeout: a lost re-anchor is worse than an unserialised write
+        core.set_reanchor(ctx.proj, ctx.ledger.get("active_phase_id"), reason,
+                          missing_anchors=missing, lock_timeout=True)
+    core.log(ctx.proj, "post_compact_audit", trigger=trigger, missing_anchors=missing,
+             summary_chars=len(summary))
+    render.write_checkpoint(ctx.proj, ctx.ledger, ctx.tampered)
+    print(f"plan-engine: post-compact audit — missing anchors: {missing or 'none'}. "
+          "Re-anchoring is required before the next code edit.")
+    return 0
+
+
+def on_session_start(data: Dict[str, Any]) -> int:
+    ctx = context(data)
+    if ctx is None:
+        return 0
+    if ctx.corrupt:
+        print(f"plan-engine: plan-ledger.json and .ledger.last-good.json are both unreadable in {ctx.proj.state_dir}. Recover or remove corrupt state and re-run /plan-init.")
+        return 0
+    from . import render
+
+    if data.get("session_id"):
+        _clear_strikes(ctx.proj, f"stop:{data.get('session_id')}")
+    text = render.write_checkpoint(ctx.proj, ctx.ledger, ctx.tampered)
+    core.log(ctx.proj, "session_start", source=data.get("source"),
+             session_id=data.get("session_id"))
+    print(text)
+    reanchor = core.reanchor_state(ctx.proj)
+    if reanchor:
+        tok = core.derive_reanchor_token(reanchor.get("nonce"), text) or "None"
+        print(f"Re-anchor: REQUIRED. After reading the checkpoint above run: "
+              f"{core.ack_cmd()} {tok}")
+    else:
+        print("Re-anchor: not required.")
+    return 0
+
+
+# ---------------------------------------------------------------- prompts
+
+def _capture(ctx: Ctx, source: str, text: str, data: Dict[str, Any],
+             user_text: Optional[str] = None) -> None:
+    """Append one prompts.jsonl record under the state-dir lock (seq = 1 + max seq in the file).
+    If the lock cannot be taken (timeout, read-only .lock), fall back to a best-effort unlocked
+    append. Never raises: a capture failure must not suppress the hook's own output."""
+    record: Dict[str, Any] = {
+        "ts": core.now_iso(), "source": source,
+        "session_id": data.get("session_id"), "prompt_id": data.get("prompt_id"),
+        "sha256": core.sha256_text(text), "text": text,
+    }
+    if user_text is not None:
+        record["user_text"] = user_text
+    lock = core.Lock(ctx.proj.state_dir, timeout=5)
+    try:
+        lock.__enter__()
+        locked = True
+    except (OSError, core.EngineError):
+        locked = False
+    try:
+        core.append_prompt(ctx.proj.path(core.PROMPTS_LOG), record)
+    except (OSError, ValueError):
+        pass
+    finally:
+        if locked:
+            try:
+                lock.__exit__(None, None, None)
+            except OSError:
+                pass
+
+
+def on_prompt_submit(data: Dict[str, Any]) -> int:
+    ctx = context(data)
+    if ctx is None:
+        return 0
+    from . import render
+
+    prompt = data.get("prompt")
+    source = None
+    if isinstance(prompt, str) and prompt.strip():
+        source, user_text = core.classify_prompt(prompt)
+        _capture(ctx, source, prompt, data, user_text)
+    if ctx.corrupt:
+        print(f"plan-engine: plan-ledger.json and .ledger.last-good.json are both unreadable in {ctx.proj.state_dir}. Recover or remove corrupt state and re-run /plan-init.")
+        return 0
+    if source == "user_prompt" and data.get("session_id"):
+        _clear_strikes(ctx.proj, f"stop:{data.get('session_id')}")
+    print(render.reminder(ctx.proj, ctx.ledger, ctx.tampered))
+    return 0
+
+
+def on_capture_answers(data: Dict[str, Any]) -> int:
+    ctx = context(data)
+    if ctx is None:
+        return 0
+    resp = data.get("tool_response")
+    text = user_text = None
+    if isinstance(resp, dict) and isinstance(resp.get("answers"), dict):
+        text = "\n".join(f"{q}\n=> {a}" for q, a in resp["answers"].items())
+        user_text = "\n".join(str(a) for a in resp["answers"].values())  # answers only
+    if not text:
+        text = resp if isinstance(resp, str) else json.dumps(resp, ensure_ascii=False)
+        user_text = text
+    _capture(ctx, "ask_user_question", text, data, user_text)
+    return 0
+
+
+# ---------------------------------------------------------------- tool guard
+
+def on_pre_tool(data: Dict[str, Any]) -> int:
+    ctx = _resolve_tool_context(data)
+    if ctx is None:
+        return 0
+    from . import guards
+
+    tool = data.get("tool_name") or ""
+    ti = data.get("tool_input") or {}
+    agent = data.get("agent_type") or ""
+    cwd = os.path.realpath(data.get("cwd") or os.getcwd())
+    proj = ctx.proj
+    if ctx.corrupt:
+        if tool == "Bash":
+            cmd = ti.get("command") or ""
+            if agent == "phase-verifier":
+                reason = guards.verifier_check(cmd, (), cwd, proj.root)
+                if reason:
+                    return block(ctx, "pre-tool", f"Blocked (phase-verifier is read-only): {reason}")
+            reason = guards.check_bash(cmd, cwd, proj.state_dir, agent, scope=None)
+            if reason:
+                return block(ctx, "pre-tool", f"Blocked by plan-engine: {reason} Plan state changes go "
+                                              f"through `{core.cli_cmd()} <subcommand>`.")
+            return 0
+        if tool in EDIT_TOOLS:
+            return block(ctx, "pre-tool", (
+                f"Blocked: plan-ledger.json and .ledger.last-good.json are both unreadable "
+                f"(corrupt plan state in {proj.state_dir}). Recover the ledger or remove the "
+                "corrupt state and re-initialize with /plan-init before editing code."))
+        return 0
+    plan_root = os.path.realpath(ctx.ledger.get("project_root") or proj.root)
+    strict = bool(ctx.ledger.get("strict_scope_lock", True)) and ctx.phase is not None
+    if tool == "Bash":
+        cmd = ti.get("command") or ""
+        if agent == "phase-verifier":
+            reason = guards.verifier_check(cmd, declared_commands(ctx.ledger), cwd, plan_root)
+            if reason:
+                return block(ctx, "pre-tool", f"Blocked (phase-verifier is read-only): {reason}")
+        scope = (plan_root, ctx.phase.get("allowed_paths", []), data.get("scratchpad_dir")) if strict else None
+        reason = guards.check_bash(cmd, cwd, proj.state_dir, agent, scope=scope)
+        if reason:
+            return block(ctx, "pre-tool", f"Blocked by plan-engine: {reason} Plan state changes go "
+                                          f"through `{core.cli_cmd()} <subcommand>`.")
+        return 0
+    if tool not in EDIT_TOOLS:
+        return 0
+    path = ti.get("file_path") or ti.get("notebook_path") or ""
+    if not path:
+        return 0
+    target = guards.resolve(path, cwd)
+    what = guards.protected_reason(target, proj.state_dir)
+    if what:
+        return block(ctx, "pre-tool", (
+            f"Blocked: {target} is {what} and may not be edited directly while plan "
+            f"{ctx.ledger['plan_id']} is active. Ledger changes go through `{core.cli_cmd()}` "
+            "(use /plan-triage for scope/constraint changes)."))
+    if agent == "phase-verifier":
+        return block(ctx, "pre-tool", "Blocked: @agent-phase-verifier is read-only (verify, do not repair).")
+    if ctx.tampered:
+        return block(ctx, "pre-tool", (
+            "Blocked: plan-ledger.json was modified outside ledger-cli.py. Run "
+            f"`{core.cli_cmd()} restore-ledger` and record intended changes via /plan-triage."))
+    if ctx.reanchor:
+        return block(ctx, "pre-tool", (
+            "Blocked: Context compaction or a major requirement shift occurred. Read "
+            f"`{proj.path(core.CHECKPOINT)}` and run `{core.cli_cmd()} ack-reanchor --token <TOKEN>` "
+            f"(or `{core.ack_cmd()} <TOKEN>`) before modifying code. The REANCHOR-TOKEN is in that file."))
+    if not strict:
+        return 0
+    allowed = ctx.phase.get("allowed_paths", [])
+    if guards.under(target, plan_root):
+        rel = os.path.relpath(target, plan_root).replace(os.sep, "/")
+        if not guards.path_allowed(rel, allowed):
+            return block(ctx, "pre-tool", (
+                f"Blocked by plan-engine scope lock: {rel} is outside {ctx.phase['id']} allowed_paths "
+                f"{allowed}. Stay in scope, or run /plan-triage to log an ADR that expands scope "
+                "(ABSORB_INTO_CURRENT_PHASE) or defers the work to a new phase (DEFER_NEW_PHASE)."),
+                path=rel)
+        return 0
+    if not guards.outside_root_allowed(target, data.get("scratchpad_dir")):
+        return block(ctx, "pre-tool", (
+            f"Blocked by plan-engine scope lock: {target} is outside the project root {plan_root} "
+            f"while phase {ctx.phase['id']} is active (allowed: {allowed}, plus temp/scratchpad dirs). "
+            "Use /plan-triage if this work is genuinely required."), path=target)
+    return 0
+
+
+def on_post_bash(data: Dict[str, Any]) -> int:
+    ctx = _resolve_tool_context(data)
+    if ctx is None or (data.get("agent_type") or "") == "phase-verifier":
+        return 0
+    if not ctx.ledger.get("strict_scope_lock", True) or ctx.phase is None or not ctx.proj.is_git:
+        return 0
+    plan_root = os.path.realpath(ctx.ledger.get("project_root") or ctx.proj.root)
+    allowed = ctx.phase.get("allowed_paths", [])
+    from . import gitops, guards
+
+    st = gitops.status(plan_root, True)
+    if st.get("error"):
+        return 0
+    changed = set(st.get("dirty") or [])
+    base = ctx.phase.get("base_commit")
+    if base and st.get("head") != base:
+        changed.update(gitops.changed_since(plan_root, base))
+    outside = sorted(p for p in changed if not guards.path_allowed(p, allowed))
+    if not outside:
+        return 0
+    return block(
+        ctx,
+        "post-bash",
+        (
+            f"plan-engine PostToolUse scope audit: Bash left changes outside {ctx.phase['id']} "
+            f"allowed_paths {allowed}: {outside[:10]}. Revert out-of-scope edits, or run "
+            "/plan-triage (`log-adr`) if this scope expansion is needed."
+        ),
+        paths=outside[:20],
+    )
+
+
+def on_verifier_bash(data: Dict[str, Any]) -> int:
+    from . import guards
+
+    proj = Project(data.get("cwd") or os.getcwd())
+    ledger, _ = core.load_ledger(proj)
+    cmd = (data.get("tool_input") or {}).get("command") or ""
+    cwd = os.path.realpath(data.get("cwd") or os.getcwd())
+    reason = guards.verifier_check(cmd, declared_commands(ledger), cwd, proj.root)
+    if reason:
+        print(f"Blocked (phase-verifier is read-only): {reason} Allowed: read-only inspection "
+              "(git diff/status/show/log, ls, cat, rg, head, tail, wc, …), commands declared in "
+              f"plan-ledger.json, and `{core.cli_cmd()} status|record-verdict|resolve-dir|run-checks`.",
+              file=sys.stderr)
+        return 2
+    return 0
+
+
+# ---------------------------------------------------------------- completion
+
+def on_task_completed(data: Dict[str, Any]) -> int:
+    ctx = context(data)
+    if ctx is None:
+        return 0
+    if ctx.corrupt:
+        return block(ctx, "task-completed", (
+            f"Blocked: plan-ledger.json and .ledger.last-good.json are both unreadable in {ctx.proj.state_dir}; "
+            "recover plan state before marking tasks complete."))
+    ledger = ctx.ledger
+    subject = str(data.get("task_subject") or "")
+    task_id = str(data.get("task_id") or "")
+    m = TASK_TAG_RE.match(subject)
+    phase = None
+    if m:
+        if m.group("plan") == ledger["plan_id"]:
+            phase = find_phase(ledger, m.group("phase"))
+    elif task_id and os.environ.get("CLAUDE_CODE_TASK_LIST_ID") == ledger["plan_id"]:
+        phase = next((p for p in ledger["phases"] if str(p.get("task_id")) == task_id), None)
+    if phase is None or phase.get("status") == "completed":
+        return 0
+    key = f"task:{task_id or phase['id']}"
+    # The gate runs on every attempt; a failing gate always blocks (exit 2). The strike count only
+    # changes the wording: from attempt STRIKE_LIMIT + 1 on, the message escalates to the user.
+    # From here on no internal error may turn into a let-through: main() maps an exception from
+    # this handler to exit 0, so every step after a failed (or crashed) gate is contained.
+    try:
+        from . import gate
+
+        ok, failures, fp, results = gate.run_gate(ctx.proj, ledger, phase, ctx.tampered)
+    except Exception as exc:  # noqa: BLE001 - a crashed gate is a failed gate, never a pass
+        ok, fp, results = False, "unavailable", []
+        failures = [f"the completion gate raised an internal error ({type(exc).__name__}: {exc}); "
+                    "fix the plan state and retry"]
+    try:
+        core.log(ctx.proj, "gate_result", phase_id=phase["id"], ok=ok, fingerprint=fp,
+                 failures=[f[:500] for f in failures],
+                 results=[{k: r.get(k) for k in ("label", "cmd", "exit", "seconds", "output_sha256")}
+                          for r in results])
+    except Exception:  # noqa: BLE001 - logging must not decide the outcome
+        pass
+    if not ok:
+        try:
+            _report_failed_gate(ctx.proj, phase["id"], task_id, key, failures)
+        except Exception as exc:  # noqa: BLE001 - a failed gate blocks even if reporting breaks
+            try:
+                print(f"Blocked: {phase['id']} completion gate failed (strike counter unavailable: "
+                      f"{type(exc).__name__}):\n- " + "\n- ".join(failures), file=sys.stderr)
+            except Exception:  # noqa: BLE001
+                pass
+        return 2
+    _clear_strikes(ctx.proj, key)
+    core.log(ctx.proj, "gate_pass", phase_id=phase["id"], fingerprint=fp,
+             ledger_digest=core.ledger_digest(ledger), via="TaskCompleted")
+    return 0
+
+
+def _report_failed_gate(proj: Project, phase_id: str, task_id: str, key: str,
+                        failures: List[str]) -> None:
+    attempt = _bump_strikes(proj, key)
+    if attempt <= STRIKE_LIMIT:
+        head = f"Blocked: {phase_id} completion gate failed (attempt {attempt}/{STRIKE_LIMIT}):"
+    else:
+        head = (f"Blocked: {phase_id} completion gate failed (attempt {attempt}; the "
+                f"{STRIKE_LIMIT}-strike limit is reached). ESCALATION: stop retrying; end your turn "
+                "and ask the user how to proceed. The task stays open and the ledger will not "
+                "advance until the gate passes. Failures:")
+        try:
+            core.log(proj, "gate_strike_limit", phase_id=phase_id, task_id=task_id, attempts=attempt)
+        except Exception:  # noqa: BLE001 - logging must not decide the outcome
+            pass
+    print(head + "\n- " + "\n- ".join(failures), file=sys.stderr)
+
+
+def _count(value: Any) -> int:
+    """A strike count from .gate-retries.json. Anything that is not a finite non-negative number
+    (corrupt JSON values such as 1e999/Infinity/NaN, strings, lists, booleans) counts as 0."""
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return max(0, value)
+    if isinstance(value, float) and math.isfinite(value):
+        return max(0, int(value))
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return 0
+
+
+def _bump_strikes(proj: Project, key: str) -> int:
+    """Locked read-modify-write of the TaskCompleted strike counter, done after the gate result
+    (the gate can run for minutes). Returns the new attempt number. Persistence failures and
+    corrupt counter files are ignored: the caller blocks regardless."""
+    try:
+        with core.Lock(proj.state_dir, timeout=5):
+            counters = core.retries(proj)
+            attempt = _count(counters.get(key)) + 1
+            counters[key] = attempt
+            core.set_retries(proj, counters)
+            return attempt
+    except Exception:  # noqa: BLE001 - lock timeout, OSError, unparseable state, …
+        try:
+            return _count(core.retries(proj).get(key)) + 1
+        except Exception:  # noqa: BLE001
+            return 1
+
+
+def _clear_strikes(proj: Project, key: str) -> None:
+    try:
+        with core.Lock(proj.state_dir, timeout=5):
+            counters = core.retries(proj)
+            if counters.pop(key, None) is not None:
+                core.set_retries(proj, counters)
+    except Exception:  # noqa: BLE001 - clearing is best effort; the gate already passed
+        pass
+
+
+def _sentences(msg: str) -> List[str]:
+    text = msg.strip()
+    if not text:
+        return []
+    return [s.strip() for s in _SENTENCE_SPLIT_RE.split(text) if s.strip()]
+
+
+def claims_completion(msg: str) -> bool:
+    if not msg or not msg.strip():
+        return False
+    if ONGOING_WORK_RE.search(msg):
+        return False
+    for sent in _sentences(msg):
+        if sent.endswith("?"):
+            if not _FOLLOWUP_CLAIM_Q_RE.search(sent):
+                continue
+            sent = _FOLLOWUP_Q_SPLIT_RE.split(sent, maxsplit=1)[0]
+        for m in CLAIM_RE.finditer(sent):
+            prefix = sent[max(0, m.start() - 50): m.end()]
+            suffix = sent[m.end(): m.end() + 25]
+            if not NEGATION_RE.search(prefix) and not _CLAIM_SUFFIX_DISQUALIFY_RE.search(suffix):
+                return True
+    return False
+
+
+def is_question(msg: str) -> bool:
+    sents = _sentences(msg)
+    if not sents:
+        return False
+    last = sents[-1]
+    return last.endswith("?") and _FOLLOWUP_CLAIM_Q_RE.search(last) is None
+
+
+def _read_cv_state(path: str) -> Optional[Dict[str, Any]]:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = json.load(fh)
+        return raw if isinstance(raw, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _git_out(root: str, args: List[str]) -> Tuple[int, str]:
+    try:
+        proc = subprocess.run(
+            ["git", *args], cwd=root, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, errors="replace", timeout=3.0, check=False,
+        )
+        return proc.returncode, proc.stdout
+    except (OSError, subprocess.SubprocessError):
+        return 1, ""
+
+
+def _cv_last_stop_matches(state: Optional[Dict[str, Any]], cur_key: str, session_id: str) -> Optional[bool]:
+    if not isinstance(state, dict):
+        return None
+    ls = state.get("last_stop")
+    if not isinstance(ls, dict):
+        return None
+    ls_sid = str(ls.get("session_id") or "")
+    if session_id and ls_sid and ls_sid != session_id:
+        return None
+    if ls.get("state_key") in (cur_key, "containment", "timeout"):
+        return ls.get("blocked") is True
+    return None
+
+
+def _cv_stop_blocked(proj: Project, session_id: str) -> bool:
+    """Coordinate with claude-verification's verify_on_stop.py (contract commit 96eeaf88eaac).
+    Returns True when verify_on_stop.py blocked this Stop state, so NPD defers silently (F-094)."""
+    if not proj.is_git:
+        return False
+    cv_hook = os.path.join(core.home(), ".claude", "hooks", "verify_on_stop.py")
+    if not os.path.exists(cv_hook):
+        return False
+    state_file = os.path.join(
+        core.home(), ".claude", "verify-state",
+        f"{core.sha256_text(os.path.realpath(proj.root))[:16]}.json",
+    )
+    state = _read_cv_state(state_file)
+    rc_st, status = _git_out(proj.root, ["status", "--porcelain", "-z", "--untracked-files=normal"])
+    if rc_st != 0:
+        return False
+    dirty = bool(status.strip("\0\n "))
+    if state is None and not dirty:
+        return False
+    rc_h, head_out = _git_out(proj.root, ["rev-parse", "--verify", "-q", "HEAD"])
+    head = head_out.strip() if rc_h == 0 else ""
+    stash = ""
+    rc_sr, _ = _git_out(proj.root, ["rev-parse", "--verify", "-q", "refs/stash"])
+    if rc_sr == 0:
+        rc_sl, stash_out = _git_out(proj.root, ["stash", "list", "--format=%H"])
+        stash = stash_out.strip() if rc_sl == 0 else ""
+    cur_key = f"{head}:{core.sha256_text(status)}:{stash}"
+
+    matched = _cv_last_stop_matches(state, cur_key, session_id)
+    if matched is not None:
+        return matched
+    start_head = str(state.get("start_head") or "") if isinstance(state, dict) else head
+    start_stash = str(state.get("start_stash") or "") if isinstance(state, dict) else stash
+    cv_active = dirty or (head != start_head) or (stash != start_stash)
+    if not cv_active:
+        return False
+    deadline = time.monotonic() + 0.5
+    while time.monotonic() < deadline:
+        time.sleep(0.025)
+        matched = _cv_last_stop_matches(_read_cv_state(state_file), cur_key, session_id)
+        if matched is not None:
+            return matched
+    return False
+
+
+def on_stop(data: Dict[str, Any]) -> int:
+    if data.get("background_tasks"):
+        return 0
+    msg = data.get("last_assistant_message") or ""
+    if not claims_completion(msg) or is_question(msg):
+        return 0
+    ctx = context(data)
+    if ctx is None:
+        return 0
+    if ctx.corrupt:
+        return block(ctx, "stop", (
+            f"Blocked: plan-ledger.json and .ledger.last-good.json are both unreadable in {ctx.proj.state_dir}; "
+            "recover plan state before claiming completion."))
+    phase = ctx.phase
+    if phase is None or phase.get("status") not in ("in_progress", "awaiting_verification"):
+        return 0
+    open_ids = [a["id"] for a in unpassed(phase)]
+    if not open_ids and not ctx.reanchor:
+        return 0
+    key = f"stop:{data.get('session_id')}"
+    if _count(core.retries(ctx.proj).get(key)) >= STOP_STRIKE_LIMIT:
+        print(
+            f"plan-engine: Stop gate letting turn end after {STOP_STRIKE_LIMIT} failed retries; "
+            f"{phase['id']} still has unpassed criteria {open_ids or 'none'}.",
+            file=sys.stderr,
+        )
+        return 0
+    sid = str(data.get("session_id") or "")
+    if _cv_stop_blocked(ctx.proj, sid):
+        try:
+            core.log(ctx.proj, "stop_deferred_to_cv", phase_id=phase["id"], session_id=data.get("session_id"))
+        except OSError:
+            pass
+        return 0
+    attempt = _bump_strikes(ctx.proj, key)
+    if attempt > STOP_STRIKE_LIMIT:
+        try:
+            core.log(ctx.proj, "stop_strike_limit", phase_id=phase["id"],
+                     session_id=data.get("session_id"), attempts=attempt)
+        except OSError:
+            pass
+        print(
+            f"plan-engine: Stop gate letting turn end after {STOP_STRIKE_LIMIT} failed retries; "
+            f"{phase['id']} still has unpassed criteria {open_ids or 'none'}.",
+            file=sys.stderr,
+        )
+        return 0
+    problems = []
+    if open_ids:
+        problems.append(f"{phase['id']} still has unpassed criteria {open_ids}")
+    if ctx.reanchor:
+        problems.append("a re-anchor is pending")
+    from . import render
+
+    if attempt == STOP_STRIKE_LIMIT:
+        retry_note = f" (Stop gate attempt {attempt}/{STOP_STRIKE_LIMIT}: end your turn and ask the user how to proceed.)"
+        tail = ""
+    else:
+        retry_note = f" (Stop gate attempt {attempt}/{STOP_STRIKE_LIMIT})"
+        tail = " If you are genuinely blocked, ask the user a direct question instead."
+    return block(ctx, "stop", (
+        "Blocked: your last message claims completion, but " + " and ".join(problems) + "."
+        + retry_note + " Do not claim completion until the ledger says so. Next: "
+        + render.next_step(ctx.proj, ctx.ledger, ctx.tampered, ctx.reanchor) + tail))
+
+
+# ---------------------------------------------------------------- dispatch
+
+HANDLERS: Dict[str, Callable[[Dict[str, Any]], int]] = {
+    "pre-compact": on_pre_compact,
+    "post-compact": on_post_compact,
+    "session-start": on_session_start,
+    "prompt-submit": on_prompt_submit,
+    "capture-answers": on_capture_answers,
+    "pre-tool": on_pre_tool,
+    "post-bash": on_post_bash,
+    "verifier-bash": on_verifier_bash,
+    "task-completed": on_task_completed,
+    "stop": on_stop,
+}
+FAIL_CLOSED = {"pre-tool", "verifier-bash"}
+
+
+def main(event: str) -> int:
+    raw = sys.stdin.read()
+    try:
+        data = json.loads(raw) if raw.strip() else {}
+        if not isinstance(data, dict):
+            raise ValueError("hook input is not a JSON object")
+    except ValueError as exc:
+        if event in FAIL_CLOSED:
+            print(f"plan-engine: unparseable hook input ({exc}); refusing an unchecked tool call.",
+                  file=sys.stderr)
+            return 2
+        return 0
+    handler = HANDLERS.get(event)
+    if handler is None:
+        print(f"plan-engine: unknown hook event {event!r}", file=sys.stderr)
+        return 0
+    try:
+        return handler(data)
+    except Exception as exc:  # noqa: BLE001 - hooks must never crash with a traceback
+        msg = f"plan-engine internal error in {event}: {type(exc).__name__}: {exc}"
+        if event in FAIL_CLOSED:
+            # Recovery commands (ledger-cli / ack-reanchor) still pass, but only when the lexed
+            # command is nothing but strictly sanctioned calls; never by a substring of the text
+            # (`rm -rf x #ledger-cli.py`). If that check fails too, nothing is exempted.
+            try:
+                from . import guards
+
+                ti = data.get("tool_input")
+                cmd = ti.get("command") if isinstance(ti, dict) else None
+                agent = "phase-verifier" if event == "verifier-bash" else data.get("agent_type")
+                exempt = isinstance(cmd, str) and guards.sanctioned_command(
+                    cmd, agent if isinstance(agent, str) else "")
+            except Exception:  # noqa: BLE001 - a failing exemption check exempts nothing
+                exempt = False
+            if exempt:
+                return 0
+            print(msg + " — blocking (fail-closed for an active plan). The user can relaunch with "
+                  "CLAUDE_PLAN_HOOKS=off to bypass.", file=sys.stderr)
+            return 2
+        print(msg, file=sys.stderr)
+        return 0

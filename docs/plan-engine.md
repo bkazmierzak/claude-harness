@@ -1,0 +1,103 @@
+# Plan Engine
+
+The `plan-engine` module (`modules/plan-engine/`) provides a disk-backed multi-phase execution ledger, verbatim decision/prompt logs, compaction recovery, and deterministic completion barriers for complex tasks (`> 1` phase or `> 3` files). Where no active plan matches the current repository, `plan-engine` exits in pure Bash in a few milliseconds without launching Python.
+
+---
+
+## 1. State Layout & Repo-Shipped State Rule
+
+By default, all runtime plan state is stored outside the repository under `~/.claude/plan-state/` (overridable via `CLAUDE_PLAN_STATE_HOME`):
+
+```text
+~/.claude/plan-state/
+├── plan-ledger.schema.json
+├── active/
+│   └── <project_key>.root           # Canonical git root + state_dir path
+└── projects/
+    └── <project_key>/               # <sanitized_basename[:40]>-<sha256(root)[:10]>
+        ├── plan-ledger.json         # Active plan phases, criteria, allowed_paths, verifier_verdict
+        ├── .ledger-digest           # Unkeyed SHA-256 of canonical plan-ledger.json (corruption detection)
+        ├── .ledger.last-good.json   # Atomic backup of last valid ledger
+        ├── decisions-adr.jsonl      # Append-only architecture/triage decisions
+        ├── progress-log.jsonl       # Lifecycle event log
+        ├── prompts.jsonl            # Recorded user prompts & AskUserQuestion answers
+        ├── reconcile-checkpoint.md  # Compact 5500-byte state snapshot for compaction recovery
+        ├── project-meta.json        # Baseline commit/worktree metadata
+        ├── .needs-reanchor          # Random 16-byte nonce requiring explicit ack-reanchor.sh
+        ├── .gate-retries.json       # TaskCompleted & Stop strike counters
+        ├── .allow-dirty-compact     # One-shot dirty auto-compaction valve
+        ├── .lock                    # File lock for concurrent ledger/reanchor operations
+        └── archive/<plan_id>-<ts>/  # Archived state after `deactivate`
+```
+
+- **Root resolution (`find_root`)**: Walks up from `realpath(cwd)` to `.git` (handling both `.git` directories and worktree `.git` files).
+- **Repo-shipped state ignored (`F-014`)**: If a cloned repository contains `.claude/plan-state/plan-ledger.json`, `plan-engine` flags `shipped_state`, prints a warning to `stderr`, and never loads or executes it.
+- **Emergency bypass**: Export `CLAUDE_PLAN_HOOKS=off` to short-circuit `fastpath.sh` immediately (exit `0`).
+
+---
+
+## 2. Fast Path & Hook Architecture
+
+`modules/plan-engine/module.json` registers **9 settings hooks across 8 Claude Code lifecycle events**, plus **1 agent-frontmatter hook** (`verifier-readonly-bash.sh`) on `@agent-phase-verifier` and the helper script `ack-reanchor.sh`.
+
+### Fast Path (`hooks/lib/fastpath.sh`)
+
+Every settings-registered wrapper script invokes `plan_fastpath <event>` before touching Python:
+
+1. Checks `CLAUDE_PLAN_HOOKS=off`.
+2. Scans `$CLAUDE_PLAN_STATE_HOME/active/*.root` (default `~/.claude/plan-state/active/*.root`). If none exist, exits `0` immediately.
+3. Extracts `cwd` in pure Bash (using `jq` as fallback if multiple `"cwd"` keys appear in JSON). For `pre-tool` and `post-bash`, also checks `file_path`, `notebook_path`, `CLAUDE_PROJECT_DIR`, and registered root substrings so sessions launched outside a repository still catch edits targeting an active plan.
+4. Only when an active plan matches does it `exec python3 -I -S "$PLAN_HOOKS_DIR/ledger-cli.py" hook "$1"`.
+
+### Complete Hook Table
+
+| Script | Event (`Matcher`) | Timeout / Failure Mode | Responsibility |
+|---|---|---|---|
+| `pre-tool-scope-and-integrity.sh` | `PreToolUse` (`Edit\|Write\|MultiEdit\|NotebookEdit\|Bash`) | `20s`, `onFailure: "block"` (**fail-closed**) | Blocks edits outside active phase `allowed_paths`, blocks edits while `.needs-reanchor` or ledger corruption is unresolved, blocks direct tampering with `plan-state`, hooks, or settings, and checks known Bash write commands/redirections/git mutating subcommands and shell expansions (`sh -c`, `eval`). |
+| `capture-user-answers.sh` | `PostToolUse` (`AskUserQuestion`) | `10s` (fail-open) | Captures verified non-empty user answers into `prompts.jsonl` for `/plan-triage` authorization. |
+| `post-bash-scope-audit.sh` | `PostToolUse` (`Bash`) | `15s` (fail-open on hook crash; blocks exit `2` on violation) | In git repos, inspects `git status` and `git diff <base_commit>` after Bash execution; exits `2` if any file outside `allowed_paths` was modified (`DETECTED-LATER`). |
+| `pre-compact-snapshot.sh` | `PreCompact` | `30s` | Refreshes `reconcile-checkpoint.md` (5500-byte budget), defers `auto` compaction **once** (`exit 2` via `.allow-dirty-compact`) if a phase is `in_progress` with a dirty tree, else prints the `PLAN-ENGINE PRESERVATION` block. |
+| `post-compact-audit.sh` | `PostCompact` | `30s` | Clears `.allow-dirty-compact`, audits `compact_summary` for `[plan_id, active_phase_id, last 2 ADR IDs]`, writes a 16-byte nonce to `.needs-reanchor` (no plaintext token), logs `post_compact_audit`, and refreshes the checkpoint. |
+| `session-reinject.sh` | `SessionStart` (`startup\|resume\|clear\|compact`) | `20s` | Clears `Stop` strikes for `session_id`, prints `reconcile-checkpoint.md`, and prints an 8-hex `REANCHOR-TOKEN` derived from `sha256(nonce + ":" + canonical_checkpoint)[:8]`. |
+| `user-prompt-steering-guard.sh` | `UserPromptSubmit` | `10s` | Logs genuine user prompts to `prompts.jsonl` (filtering synthetic `<task-notification>` / `<agent-message>` blocks) and resets per-session `Stop` strikes. |
+| `task-completed-gate.sh` | `TaskCompleted` | `1800s` (total check budget `1700s`) | Hard barrier matching `[<plan_id>:<Pn>]` or linked `task_id` when `CLAUDE_CODE_TASK_LIST_ID == plan_id`. Always exits `2` on failure; escalates wording after `STRIKE_LIMIT = 3`. |
+| `stop-completion-gate.sh` | `Stop` | `20s` | Detects premature completion claims (`claims_completion()` minus `is_question()`, ignoring `background_tasks`) when a phase has unpassed criteria or pending re-anchor. Defers silently if `verify_on_stop.py` already blocked (`F-094`), otherwise blocks up to `STOP_STRIKE_LIMIT = 3`. |
+| `verifier-readonly-bash.sh` | `phase-verifier` frontmatter `PreToolUse` (`Bash`) | **fail-closed** (bypasses fastpath) | Enforces `READONLY_CMDS` + `VERIFIER_ARG_POLICY`, inspects git config (`core.fsmonitor`, `diff.external`, `textconv`, `filter.*`, `core.pager`, hooks), restricts `ledger-cli.py` to `status`/`record-verdict`/`resolve-dir`/`run-checks`, and permits writes only inside `$TMPDIR`/`/tmp`. |
+| `ack-reanchor.sh` | *(CLI helper)* | — | Validates `<REANCHOR-TOKEN>` against `.needs-reanchor` nonce + `reconcile-checkpoint.md` hash and clears `.needs-reanchor` so the agent must read the checkpoint before resuming edits. |
+
+---
+
+## 3. Multi-Phase Lifecycle & Skills
+
+The `CLAUDE.md` marker block (`<!-- plan-engine:begin v1 -->`) establishes the thin-orchestrator workflow whenever multi-phase work (`> 1` phase or `> 3` files) is approved:
+
+### `/plan-init` (`modules/plan-engine/payload/skills/plan-init/SKILL.md`)
+
+1. Runs `ledger-cli.py resolve-dir` and `detect-baseline`.
+2. Drafts a JSON spec with phases, `allowed_paths`, `criteria`, and verification commands.
+3. Validates with `ledger-cli.py init --spec ... --dry-run`, then initializes the ledger (`init`).
+4. Instructs the user to relaunch with `CLAUDE_CODE_TASK_LIST_ID=<plan_id> claude --settings '{"idleCompaction":false}'` so Tasks bind to the plan ID.
+5. Creates topological Tasks (`TaskCreate` with subject `[<plan_id>:<Pn>] <title>`, `link-task`, `addBlockedBy`) and starts Phase 1 (`transition-phase P1 --status in_progress`).
+
+### Thin-Orchestrator Execution Loop
+
+For each phase:
+
+1. **Implement (`@agent-phase-implementer`)**: Runs with `tools: Read, Edit, Write, Grep, Glob, Bash`, `maxTurns: 80`, `model: inherit`. Works strictly within `allowed_paths`, marks criteria via `ledger-cli.py mark-criterion`, runs checks (`run-checks`), logs events (`log-event`), returns a JSON-only receipt, and never commits or transitions phases.
+2. **Verify (`@agent-phase-verifier`)**: Spawned with **only the phase ID** (no implementation summary). Runs with `disallowedTools: Edit, Write, NotebookEdit`, `maxTurns: 40`, and `verifier-readonly-bash.sh`. Performs blind backward reconstruction (`status --json`, `git diff <base_commit>`), ADR reconciliation, `run-checks` + anti-gaming diff audit, and records `PASS` or `FAIL` via `ledger-cli.py record-verdict` (quoted heredoc).
+3. **Hard Barrier (`TaskUpdate` → `TaskCompleted`)**: `gate.py` verifies untampered ledger, all criteria `passes=true`, matching working-tree `fingerprint` (including **in-scope gitignored files** via `git ls-files -o -i --exclude-standard`, capped at 2,000 files / 5 MB), valid `verifier_verdict == PASS`, `tamper_scan` (blocking skip/only/xfail markers and net $\ge 3$ assertion removals unless allowlisted), scope audit, and uncached verification command execution (`cached_cmd_pass`).
+4. **Phase Transition (`transition-phase <Pn> --status completed`)**: Auto-commits the phase checkpoint (rolling back if pre-commit hooks rewrite files) and advances to the next phase, followed by `ledger-cli.py deactivate` (archiving state) once all phases complete.
+
+### `/plan-triage` (`modules/plan-engine/payload/skills/plan-triage/SKILL.md`)
+
+When requirements or constraints change mid-execution:
+
+1. Captures the verbatim directive (`--prompt latest|<seq>` or `--excerpt-stdin`, excluding synthetic task notifications).
+2. Classifies into `ABSORB_INTO_CURRENT_PHASE`, `DEFER_NEW_PHASE`, or `REJECT_OUT_OF_SCOPE` and writes an immutable ADR to `decisions-adr.jsonl`.
+3. Any criterion-weakening operation or `--abandon` requires a verified non-empty `AskUserQuestion` answer recorded in `prompts.jsonl`. Optionally triggers `--requires-context-reset` when architecture changes invalidate prior context.
+
+---
+
+## 4. Threat Model Boundary (ADR-008)
+
+Inside `plan-engine`, write-capable `PreToolUse(Bash)` (`guards.py check_bash`) and `PostToolUse(Bash)` (`post-bash-scope-audit.sh`) act as **accident and drift guardrails** for the orchestrator and `@agent-phase-implementer`. The adversarial security boundary is the combination of `@agent-phase-verifier` (`verifier-readonly-bash.sh`), the `TaskCompleted` hard barrier (`gate.py`), and `git diff` auditing against the baseline commit. See [`SECURITY.md`](../SECURITY.md) for documented limits (`F-009`, `F-004`, `F-001`).
