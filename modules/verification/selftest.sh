@@ -940,7 +940,7 @@ if command -v just >/dev/null 2>&1; then
       echo "skip Darwin sandbox-exec containment probes (a)-(e) on $(uname -s)"
     fi
 
-    printf 'check-fast:\n    true\n' >"$crepo/justfile"
+    printf 'check-fast:\n    true # nosb\n' >"$crepo/justfile"
     mkdir -p "$work/nosb"
     "$pyabs" -c '
 import pathlib, sys
