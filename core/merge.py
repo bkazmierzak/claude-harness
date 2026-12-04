@@ -154,7 +154,7 @@ def load_protected_paths(harness_dir: str) -> dict[str, list[str]]:
     if data.get("schema") != 2:
         raise UsageError(f"core/protected-paths.json must have schema == 2 (got {data.get('schema')!r})")
     out: dict[str, list[str]] = {}
-    for key in ("edit_write_deny", "sandbox_deny_write"):
+    for key in ("edit_write_deny", "sandbox_deny_write", "sandbox_deny_read"):
         val = data.get(key, [])
         if not isinstance(val, list) or not all(isinstance(item, str) for item in val):
             raise UsageError(f"core/protected-paths.json '{key}' must be a list of strings")
@@ -321,15 +321,19 @@ def build_module_settings(
     if uses_prot:
         deny_list = merged.setdefault("permissions", {}).setdefault("deny", [])
         for pat in protected_paths.get("edit_write_deny", []):
-            for op in ("Edit", "Write"):
-                rule = f"{op}({pat})"
+            rule = f"Edit({pat})"
+            if rule not in deny_list:
+                deny_list.append(rule)
+        fs = merged.setdefault("sandbox", {}).setdefault("filesystem", {})
+        sb_deny_read = fs.setdefault("denyRead", [])
+        for pat in protected_paths.get("sandbox_deny_read", []):
+            if pat not in sb_deny_read:
+                sb_deny_read.append(pat)
+            clean = pat.rstrip("/")
+            for rule in (f"Read({clean})", f"Read({clean}/**)"):
                 if rule not in deny_list:
                     deny_list.append(rule)
-        sb_deny = (
-            merged.setdefault("sandbox", {})
-            .setdefault("filesystem", {})
-            .setdefault("denyWrite", [])
-        )
+        sb_deny = fs.setdefault("denyWrite", [])
         for pat in protected_paths.get("sandbox_deny_write", []):
             if pat not in sb_deny:
                 sb_deny.append(pat)

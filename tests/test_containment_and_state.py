@@ -28,6 +28,7 @@ for _p in (RUNTIME_HOOKS_DIR, VERIFICATION_HOOKS_DIR, PYTHON_HOOKS_DIR, PLAN_ENG
 
 import _verify_state  # noqa: E402
 import guard_bash  # noqa: E402
+import guard_files  # noqa: E402
 import ruff_on_edit  # noqa: E402
 import verify_on_stop  # noqa: E402
 import verify_session  # noqa: E402
@@ -883,13 +884,15 @@ class TestMergeRuntimeHooks(unittest.TestCase):
                         timeout=60,
                     )
                     self.assertEqual(res.returncode, 0, res.stderr)
-                    staged_path = cdir / "hooks" / "_harness_contain.py"
-                    self.assertEqual(staged_path.is_file(), expect_staged, label)
+                    for hook_name in ("_harness_contain.py", "_harness_state.py"):
+                        staged_path = cdir / "hooks" / hook_name
+                        self.assertEqual(staged_path.is_file(), expect_staged, f"{label} {hook_name}")
+                        if expect_staged:
+                            self.assertEqual(
+                                stat.S_IMODE(staged_path.stat().st_mode),
+                                0o644,
+                            )
                     if expect_staged:
-                        self.assertEqual(
-                            stat.S_IMODE(staged_path.stat().st_mode),
-                            0o644,
-                        )
                         chk = subprocess.run(
                             [sys.executable, str(MERGE_PY), "check", "--claude-dir", str(cdir)],
                             cwd=str(REPO_ROOT),
@@ -899,6 +902,198 @@ class TestMergeRuntimeHooks(unittest.TestCase):
                             timeout=60,
                         )
                         self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+
+
+class TestHarnessState(unittest.TestCase):
+    def setUp(self) -> None:
+        import _harness_state
+
+        self.hs = _harness_state
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp_root = Path(self._tmp.name)
+        self.home = self.tmp_root / "home"
+        self.home.mkdir(parents=True, exist_ok=True)
+        self.state_dir = self.tmp_root / "plan-state" / "projects" / "demo-123"
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.repo = self.tmp_root / "repo"
+        self.repo.mkdir(parents=True, exist_ok=True)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_key_permissions_and_hmac_ledger_tickets_verdict_and_checks(self) -> None:
+        vdir = self.hs.verify_state_dir(str(self.home))
+        self.assertEqual(vdir, self.home / ".claude" / "verify-state")
+
+        key1 = self.hs.ensure_hmac_key(str(self.home))
+        self.assertEqual(len(key1), 32)
+        self.assertEqual(stat.S_IMODE(vdir.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE((vdir / "hmac.key").stat().st_mode), 0o600)
+        key2 = self.hs.ensure_hmac_key(str(self.home))
+        self.assertEqual(key1, key2)
+
+        sig = self.hs.compute_hmac(key1, b"abc")
+        self.assertEqual(len(sig), 64)
+        self.assertEqual(sig, self.hs.compute_hmac(key1, b"abc"))
+
+        orig_bytes = b'{"plan_id":"p1","step":1}\n'
+        self.assertFalse(self.hs.has_state(str(self.home), str(self.state_dir)))
+        self.assertTrue(self.hs.verify_ledger_hmac(str(self.home), str(self.state_dir), orig_bytes))
+
+        self.hs.sign_ledger_host(str(self.home), str(self.state_dir), orig_bytes)
+        self.assertTrue(self.hs.has_state(str(self.home), str(self.state_dir)))
+        self.assertTrue(self.hs.verify_ledger_hmac(str(self.home), str(self.state_dir), orig_bytes))
+        self.assertFalse(self.hs.verify_ledger_hmac(str(self.home), str(self.state_dir), b'{"plan_id":"p1","step":9}\n'))
+
+        # Unknown ticket fails closed
+        self.assertFalse(
+            self.hs.consume_cli_ticket_and_sign(str(self.home), str(self.state_dir), "missing", b'{"step":2}')
+        )
+
+        # Valid ticket succeeds once, then cannot be replayed
+        import hashlib
+
+        pre_sha = hashlib.sha256(orig_bytes).hexdigest()
+        self.hs.issue_cli_ticket(str(self.home), str(self.state_dir), "tuid:1", "mark-criterion", pre_sha)
+        updated_bytes = b'{"plan_id":"p1","step":2}\n'
+        self.assertTrue(
+            self.hs.consume_cli_ticket_and_sign(str(self.home), str(self.state_dir), "tuid:1", updated_bytes)
+        )
+        self.assertTrue(self.hs.verify_ledger_hmac(str(self.home), str(self.state_dir), updated_bytes))
+        self.assertFalse(
+            self.hs.consume_cli_ticket_and_sign(str(self.home), str(self.state_dir), "tuid:1", b'{"step":3}')
+        )
+
+        # Anti-laundering on restore-ledger: known host-signed bytes succeed, forged bytes fail
+        self.hs.issue_cli_ticket(
+            str(self.home),
+            str(self.state_dir),
+            "tuid:restore-good",
+            "restore-ledger",
+            hashlib.sha256(updated_bytes).hexdigest(),
+        )
+        self.assertTrue(
+            self.hs.consume_cli_ticket_and_sign(str(self.home), str(self.state_dir), "tuid:restore-good", orig_bytes)
+        )
+        self.hs.issue_cli_ticket(
+            str(self.home),
+            str(self.state_dir),
+            "tuid:restore-forged",
+            "restore-ledger",
+            hashlib.sha256(orig_bytes).hexdigest(),
+        )
+        self.assertFalse(
+            self.hs.consume_cli_ticket_and_sign(
+                str(self.home), str(self.state_dir), "tuid:restore-forged", b'{"forged":true}\n'
+            )
+        )
+
+        # Verdict HMAC requires phase-verifier ticket and rejects altered fields
+        verdict = {"phase_id": "P1", "verdict": "PASS", "discrepancy_type": "NONE", "tree_fingerprint": "fp1"}
+        self.assertFalse(self.hs.verify_verdict_hmac(str(self.home), str(self.state_dir), verdict))
+        self.hs.issue_cli_ticket(
+            str(self.home),
+            str(self.state_dir),
+            "tuid:v-main",
+            "record-verdict",
+            hashlib.sha256(orig_bytes).hexdigest(),
+            agent_type="",
+        )
+        self.assertFalse(
+            self.hs.consume_cli_ticket_and_sign(
+                str(self.home), str(self.state_dir), "tuid:v-main", orig_bytes, verdict_record=verdict
+            )
+        )
+        self.assertFalse(self.hs.verify_verdict_hmac(str(self.home), str(self.state_dir), verdict))
+
+        self.hs.issue_cli_ticket(
+            str(self.home),
+            str(self.state_dir),
+            "tuid:v-ok",
+            "record-verdict",
+            hashlib.sha256(orig_bytes).hexdigest(),
+            agent_type="phase-verifier",
+        )
+        self.assertTrue(
+            self.hs.consume_cli_ticket_and_sign(
+                str(self.home), str(self.state_dir), "tuid:v-ok", orig_bytes, verdict_record=verdict
+            )
+        )
+        self.assertTrue(self.hs.verify_verdict_hmac(str(self.home), str(self.state_dir), verdict))
+        forged_verdict = dict(verdict, tree_fingerprint="fp2")
+        self.assertFalse(self.hs.verify_verdict_hmac(str(self.home), str(self.state_dir), forged_verdict))
+
+        # Check pass cache + tamper detection + OSError resilience
+        self.hs.record_check_pass(str(self.home), str(self.repo), "pytest -q", "fp1", "cf1", "out1")
+        hit = self.hs.lookup_check_pass(str(self.home), str(self.repo), "pytest -q", "fp1", "cf1")
+        self.assertIsNotNone(hit)
+        assert hit is not None
+        self.assertTrue(hit["cached"])
+        self.assertEqual(hit["output_sha256"], "out1")
+        self.assertIsNone(self.hs.lookup_check_pass(str(self.home), str(self.repo), "pytest -q", "fp2", "cf1"))
+        self.assertIsNone(self.hs.lookup_check_pass(str(self.home), str(self.repo), "pytest -q", "fp1", "cf2"))
+
+        ro_home = self.tmp_root / "ro-home"
+        ro_home.mkdir()
+        (ro_home / ".claude").mkdir()
+        (ro_home / ".claude").chmod(0o555)
+        try:
+            self.hs.record_check_pass(str(ro_home), str(self.repo), "true", "fp1", "cf1", "out")
+            self.assertIsNone(self.hs.lookup_check_pass(str(ro_home), str(self.repo), "true", "fp1", "cf1"))
+            self.assertFalse(self.hs.has_state(str(ro_home), str(self.state_dir)))
+        finally:
+            (ro_home / ".claude").chmod(0o755)
+
+
+class TestPhase2GuardsNoActivePlan(unittest.TestCase):
+    def test_guard_files_and_bash_block_plan_state_and_harness_install_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            home = Path(td) / "home"
+            alt_plan_home = Path(td) / "custom-plan-state"
+            root.mkdir()
+            home.mkdir()
+            alt_plan_home.mkdir()
+
+            blocked_paths = [
+                str(home / ".claude" / "plan-state" / "projects" / "x" / "plan-ledger.json"),
+                "~/.claude/plan-state/projects/x/plan-ledger.json",
+                str(alt_plan_home / "projects" / "x" / "plan-ledger.json"),
+                str(home / ".claude" / ".claude-harness-manifest.json"),
+                str(home / ".local" / "share" / "claude-harness" / "core" / "merge.py"),
+                str(home / ".local" / "bin" / "claude-harness"),
+            ]
+            with mock.patch.dict(os.environ, {"CLAUDE_PLAN_STATE_HOME": str(alt_plan_home)}, clear=False):
+                for target in blocked_paths:
+                    with self.subTest(tool="guard_files", target=target):
+                        with (
+                            self.assertRaises(SystemExit) as ctx,
+                            mock.patch.object(sys, "stderr", io.StringIO()),
+                        ):
+                            guard_files.check(target, str(root), str(home), opted=False)
+                        self.assertEqual(ctx.exception.code, 2, target)
+
+                # Non-protected path stays allowed
+                guard_files.check(str(root / "src" / "app.py"), str(root), str(home), opted=False)
+
+            blocked_cmds = [
+                "echo '{}' > ~/.claude/.claude-harness-manifest.json",
+                "rm -rf ~/.local/share/claude-harness",
+                "cp evil ~/.local/bin/claude-harness",
+                "cat ~/.claude/verify-state/hmac.key",
+                "python3 -c \"open('.claude/verify-state/hmac.key').read()\"",
+                "python3 -c \"open('.local/share/claude-harness/core/merge.py','w')\"",
+            ]
+            for cmd in blocked_cmds:
+                with self.subTest(tool="guard_bash", cmd=cmd):
+                    with (
+                        self.assertRaises(SystemExit) as ctx,
+                        mock.patch.object(sys, "stderr", io.StringIO()),
+                    ):
+                        guard_bash._check_command(cmd, optin=False, history_blocked=False)
+                    self.assertEqual(ctx.exception.code, 2, cmd)
+
+            guard_bash._check_command("git commit -m 'docs about verify-state'", optin=False, history_blocked=False)
 
 
 if __name__ == "__main__":

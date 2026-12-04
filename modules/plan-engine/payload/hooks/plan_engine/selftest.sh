@@ -13,10 +13,14 @@ export PYTHONDONTWRITEBYTECODE=1
 unset CLAUDE_CODE_TASK_LIST_ID CLAUDE_PLAN_HOOKS GIT_PAGER PAGER
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 REAL=0
+ORIG_HOME="$HOME"
+SELFTEST_HOME=""
 [ "${1:-}" = "--real-state" ] && REAL=1
 if [ "$REAL" = 0 ]; then
   export CLAUDE_PLAN_STATE_HOME
   CLAUDE_PLAN_STATE_HOME=$(cd "$(mktemp -d "$T/plan-selftest-state.XXXXXX")" && pwd -P)
+  SELFTEST_HOME=$(cd "$(mktemp -d "$T/plan-selftest-home.XXXXXX")" && pwd -P)
+  export HOME="$SELFTEST_HOME"
 else
   unset CLAUDE_PLAN_STATE_HOME
 fi
@@ -40,7 +44,7 @@ cleanup() {
     for k in ${PC_KEYS[@]+"${PC_KEYS[@]}"}; do rm -rf "$PLAN_HOME/projects/$k" "$PLAN_HOME/active/$k.root"; done
   fi
   rm -rf "$A" "$B" "$EMPTY_HOME" "$ERRF" ${PC_REPOS[@]+"${PC_REPOS[@]}"}
-  [ "$REAL" = 0 ] && rm -rf "$CLAUDE_PLAN_STATE_HOME"
+  [ "$REAL" = 0 ] && rm -rf "$CLAUDE_PLAN_STATE_HOME" "${SELFTEST_HOME:-}"
 }
 trap cleanup EXIT
 
@@ -58,6 +62,76 @@ run_hook() {
 expect() { # id want script json [description]
   run_hook "$3" "$4"
   if [ "$RC" = "$2" ]; then ok "$1" "${5:-$3} -> $RC"; else bad "$1" "${5:-$3} -> got $RC want $2 :: ${ERR:0:300}"; fi
+}
+# cli_hooked <cwd> <agent_type_or_-> <cli-args...>
+cli_hooked() {
+  local repo=$1 agent=$2
+  shift 2
+  local cmd pre_json post_json rc=0 out_file
+  cmd=$($PY -c 'import shlex, sys; print("python3 " + shlex.quote(sys.argv[1]) + " " + " ".join(shlex.quote(a) for a in sys.argv[2:]))' "$H/ledger-cli.py" "$@")
+  if [ "$agent" = "-" ]; then
+    pre_json=$(bash_json "$repo" "$cmd")
+  else
+    pre_json=$(bash_json "$repo" "$cmd" "$agent")
+  fi
+  run_hook pre-tool-scope-and-integrity.sh "$pre_json"
+  if [ "$RC" != 0 ]; then
+    return "$RC"
+  fi
+  out_file=$(mktemp "$T/plan-selftest-cli.XXXXXX")
+  (cd "$repo" && $CLI "$@") >"$out_file" 2>"$ERRF"
+  rc=$?
+  local cli_out
+  cli_out=$(cat "$out_file")
+  rm -f "$out_file"
+  ERR=$(cat "$ERRF")
+  post_json=$($PY -c '
+import json, sys
+d = {"cwd": sys.argv[1], "tool_name": "Bash", "tool_input": {"command": sys.argv[2]}, "tool_response": {"exitCode": int(sys.argv[3])}}
+if sys.argv[4] != "-":
+    d["agent_type"] = sys.argv[4]
+print(json.dumps(d))' "$repo" "$cmd" "$rc" "$agent")
+  run_hook post-bash-scope-audit.sh "$post_json"
+  OUT=$cli_out
+  if [ "$RC" != 0 ]; then
+    return "$RC"
+  fi
+  return "$rc"
+}
+cli_hooked_stdin() {
+  local repo=$1 agent=$2 stdin_txt=$3
+  shift 3
+  local cmd pre_json post_json rc=0 out_file
+  cmd=$($PY -c 'import shlex, sys; print("printf %s " + shlex.quote(sys.argv[1]) + " | python3 " + shlex.quote(sys.argv[2]) + " " + " ".join(shlex.quote(a) for a in sys.argv[3:]))' "$stdin_txt" "$H/ledger-cli.py" "$@")
+  if [ "$agent" = "-" ]; then
+    pre_json=$(bash_json "$repo" "$cmd")
+  else
+    pre_json=$(bash_json "$repo" "$cmd" "$agent")
+  fi
+  run_hook pre-tool-scope-and-integrity.sh "$pre_json"
+  if [ "$RC" != 0 ]; then
+    return "$RC"
+  fi
+  out_file=$(mktemp "$T/plan-selftest-cli.XXXXXX")
+  printf '%s' "$stdin_txt" | (cd "$repo" && $CLI "$@") >"$out_file" 2>"$ERRF"
+  rc=$?
+  OUT=$(cat "$out_file")
+  rm -f "$out_file"
+  ERR=$(cat "$ERRF")
+  post_json=$($PY -c '
+import json, sys
+d = {"cwd": sys.argv[1], "tool_name": "Bash", "tool_input": {"command": sys.argv[2]}, "tool_response": {"exitCode": int(sys.argv[3])}}
+if sys.argv[4] != "-":
+    d["agent_type"] = sys.argv[4]
+print(json.dumps(d))' "$repo" "$cmd" "$rc" "$agent")
+  run_hook post-bash-scope-audit.sh "$post_json"
+  if [ "$RC" != 0 ]; then
+    return "$RC"
+  fi
+  return "$rc"
+}
+cli_hooked_verdict() {
+  cli_hooked_stdin "$1" phase-verifier "$2" record-verdict
 }
 # mk key=string key:=json ... -> JSON object
 mk() {
@@ -178,8 +252,8 @@ ops = [{"op": "add_invariant", "rule": f"Invariant {i}: " + "the system must kee
        for i in range(40)]
 json.dump(ops, open(sys.argv[1], "w"))
 EOF
-(cd "$A" && $CLI log-adr --trigger invariant_amendment --disposition ABSORB_INTO_CURRENT_PHASE \
-   --summary "stress invariants" --prompt latest --patch "$T/plan-selftest-ops.$$.json" >/dev/null)
+cli_hooked "$A" - log-adr --trigger invariant_amendment --disposition ABSORB_INTO_CURRENT_PHASE \
+   --summary "stress invariants" --prompt latest --patch "$T/plan-selftest-ops.$$.json" >/dev/null
 check 2.2a "log-adr with 40 add_invariant ops (verbatim from captured prompt)" $?
 rm -f "$T/plan-selftest-ops.$$.json"
 (cd "$A" && $CLI status >/dev/null)
@@ -242,7 +316,7 @@ p = sys.argv[1]; d = json.load(open(p)); d["phases"][0]["acceptance_criteria"][0
 json.dump(d, open(p, "w"), indent=2)
 EOF
 expect 3.9a 2 pre-tool-scope-and-integrity.sh "$(edit_json "$A" "$A/src/x.py")" "Edit after out-of-band ledger edit (tamper)"
-(cd "$A" && $CLI restore-ledger >/dev/null); check 3.9b "restore-ledger" $?
+cli_hooked "$A" - restore-ledger >/dev/null; check 3.9b "restore-ledger" $?
 expect 3.9c 0 pre-tool-scope-and-integrity.sh "$(edit_json "$A" "$A/src/x.py")" "Edit after restore"
 expect 3.10a 2 pre-tool-scope-and-integrity.sh "$(bash_json "$A" "python3 \"$H/ledger-cli.py\" record-verdict")" "record-verdict from main session"
 expect 3.10b 0 pre-tool-scope-and-integrity.sh "$(bash_json "$A" "python3 \"$H/ledger-cli.py\" record-verdict" phase-verifier)" "record-verdict from phase-verifier"
@@ -255,11 +329,11 @@ expect 3.10c 2 pre-tool-scope-and-integrity.sh "$(bash_json "$A" 'python3 "$PLAN
 expect 3.10d 0 verifier-readonly-bash.sh "$(bash_json "$A" 'python3 "$PLAN_ENGINE_CLI" record-verdict' phase-verifier)" "\$PLAN_ENGINE_CLI record-verdict from verifier"
 expect 3.10g 2 pre-tool-scope-and-integrity.sh "$(bash_json "$A" 'python3 -u "$PLAN_ENGINE_CLI" record-verdict')" "python3 -u \$PLAN_ENGINE_CLI record-verdict from main session"
 expect 3.10h 2 pre-tool-scope-and-integrity.sh "$(bash_json "$A" 'python3 "${PLAN_ENGINE_CLI}" rec')" "\${PLAN_ENGINE_CLI} rec (abbreviation) from main session"
-if [ -f "$HOME/.claude/hooks/guard_bash.py" ]; then
+if [ -f "$ORIG_HOME/.claude/hooks/guard_bash.py" ]; then
   FREE='python3 "$PLAN_ENGINE_CLI" log-event --type outcome --text "removed the rm call; install step now uses cp"'
-  bash_json "$A" "$FREE" | python3 "$HOME/.claude/hooks/guard_bash.py" >/dev/null 2>&1
+  bash_json "$A" "$FREE" | python3 "$ORIG_HOME/.claude/hooks/guard_bash.py" >/dev/null 2>&1
   check 3.11a "existing guard_bash.py allows \$PLAN_ENGINE_CLI with free text (rm/cp/install words)" $?
-  bash_json "$A" "${FREE//\$PLAN_ENGINE_CLI/$H/ledger-cli.py}" | python3 "$HOME/.claude/hooks/guard_bash.py" >/dev/null 2>&1
+  bash_json "$A" "${FREE//\$PLAN_ENGINE_CLI/$H/ledger-cli.py}" | python3 "$ORIG_HOME/.claude/hooks/guard_bash.py" >/dev/null 2>&1
   [ $? = 2 ] || [[ $H != */.claude/hooks ]]; check 3.11b "(literal hooks path + free text is what guard_bash would block)" $?
 fi
 unset PLAN_ENGINE_CLI
@@ -445,13 +519,12 @@ for i in 5 6 7 8; do run_hook task-completed-gate.sh "$TC"; EXITS="$EXITS$RC"; d
 [ "$EXITS" = 2222 ] && [ "$(jget "$STATE_A/.gate-retries.json" task:1)" = 8 ]
 check 5.2e "attempts 5-8 all exit 2 (got $EXITS); counter task:1 = 8" $?
 printf 'feature\n' > "$A/src/feature.txt"
-(cd "$A" && $CLI mark-criterion P1-AC1 >/dev/null); check 5.3a "mark-criterion P1-AC1 (verify_cmd exit 0)" $?
-(cd "$A" && $CLI mark-criterion P1-AC2 --evidence "naming reviewed" >/dev/null); check 5.3b "mark-criterion P1-AC2 --evidence" $?
-(cd "$A" && $CLI transition-phase P1 --status awaiting_verification >/dev/null); check 5.3c "P1 -> awaiting_verification" $?
+cli_hooked "$A" - mark-criterion P1-AC1 >/dev/null; check 5.3a "mark-criterion P1-AC1 (verify_cmd exit 0)" $?
+cli_hooked "$A" - mark-criterion P1-AC2 --evidence "naming reviewed" >/dev/null; check 5.3b "mark-criterion P1-AC2 --evidence" $?
+cli_hooked "$A" - transition-phase P1 --status awaiting_verification >/dev/null; check 5.3c "P1 -> awaiting_verification" $?
 expect 5.3 2 task-completed-gate.sh "$TC" "TaskCompleted without verifier verdict"
 [[ $ERR == *verifier* ]]; check 5.3d "gate asks for the verifier verdict" $?
-(cd "$A" && printf '%s' '{"phase_id":"P1","verdict":"PASS","discrepancy_type":"NONE","counterexamples":[],"manual_criteria_confirmed":["P1-AC2"],"reconstruction":"adds src/feature.txt"}' \
-  | $CLI record-verdict >/dev/null); check 5.4a "record-verdict PASS" $?
+cli_hooked_verdict "$A" '{"phase_id":"P1","verdict":"PASS","discrepancy_type":"NONE","counterexamples":[],"manual_criteria_confirmed":["P1-AC2"],"reconstruction":"adds src/feature.txt"}'; check 5.4a "record-verdict PASS" $?
 expect 5.4 0 task-completed-gate.sh "$TC" "TaskCompleted with PASS verdict"
 [ -n "$(last_rec gate_pass)" ]; check 5.4b "gate_pass logged" $?
 $PY -c 'import json,sys; sys.exit(1 if "task:1" in json.load(open(sys.argv[1])) else 0)' "$STATE_A/.gate-retries.json"
@@ -477,7 +550,7 @@ expect 5.8 0 task-completed-gate.sh "$(mk cwd="$A" task_id=99 task_subject=rando
 # checkpoint: `git add` exits 1 if an exclude pathspec names an ignored file.
 mkdir -p "$A/.claude" && printf '{}\n' > "$A/.claude/settings.local.json"
 printf '.claude/settings.local.json\n.claude/plan-state/\n' >> "$A/.git/info/exclude"
-(cd "$A" && $CLI transition-phase P1 --status completed >/dev/null); check 5.9b "P1 -> completed (auto-commit, settings.local.json gitignored)" $?
+cli_hooked "$A" - transition-phase P1 --status completed >/dev/null; check 5.9b "P1 -> completed (auto-commit, settings.local.json gitignored)" $?
 ! git -C "$A" ls-files --error-unmatch .claude/settings.local.json >/dev/null 2>&1
 check 5.9b2 "ignored settings.local.json stayed out of the checkpoint commit" $?
 HEAD_A=$(git -C "$A" rev-parse HEAD)
@@ -486,7 +559,7 @@ HEAD_A=$(git -C "$A" rev-parse HEAD)
   && [ -z "$(git -C "$A" status --porcelain)" ]
 check 5.9c "checkpoint_commit = new HEAD, commit message, clean tree" $?
 (cd "$A" && $CLI run-checks --phase P1 --gate >/dev/null 2>&1); check 5.9d "verdict still valid after the commit (gate PASS)" $?
-(cd "$A" && $CLI transition-phase P2 --status in_progress >/dev/null); check 5.9e "P2 -> in_progress" $?
+cli_hooked "$A" - transition-phase P2 --status in_progress >/dev/null; check 5.9e "P2 -> in_progress" $?
 CLAIM="$(mk cwd="$A" stop_hook_active:=false 'last_assistant_message=Phase P2 is complete. All done.' session_id=s1)"
 CLAIM_ACTIVE="$(mk cwd="$A" stop_hook_active:=true 'last_assistant_message=P2 is complete!' session_id=s1)"
 expect 5.10 2 stop-completion-gate.sh "$CLAIM_ACTIVE" "stop_hook_active attempt 1/3 blocks"
@@ -501,9 +574,10 @@ expect 5.12b 2 stop-completion-gate.sh "$CLAIM" "counter reset by new prompt -> 
 expect 5.12c 0 stop-completion-gate.sh "$(mk cwd="$A" stop_hook_active:=false 'last_assistant_message=P2 looks done — should I proceed to P3?' session_id=s1)" "legitimate question"
 expect 5.12d 0 stop-completion-gate.sh "$(mk cwd="$A" stop_hook_active:=false 'last_assistant_message=Running tests now.' session_id=s1)" "no claim"
 printf '%s' '[{"op":"add_phase","phase":{"title":"Changelog","blocked_by":["P2"],"allowed_paths":["CHANGELOG.md"],"acceptance_criteria":[{"id":"P3-AC1","description":"changelog entry","verify_cmd":"test -f CHANGELOG.md"}]}}]' >"$T/plan-selftest-defer.$$.json"
-OUTJ=$(cd "$A" && $CLI log-adr --trigger emergent_requirement --disposition DEFER_NEW_PHASE --summary "changelog deferred" \
-       --affected P3 --prompt latest --patch "$T/plan-selftest-defer.$$.json")
+cli_hooked "$A" - log-adr --trigger emergent_requirement --disposition DEFER_NEW_PHASE --summary "changelog deferred" \
+       --affected P3 --prompt latest --patch "$T/plan-selftest-defer.$$.json"
 RC=$?
+OUTJ="$OUT"
 rm -f "$T/plan-selftest-defer.$$.json"
 [ "$RC" = 0 ] && [[ $OUTJ == *"[selftest-A:P3]"* ]] && [ "$(jget "$STATE_A/plan-ledger.json" phases 2 id)" = P3 ] \
   && grep -q '"verbatim_user_input": *"Also add a CHANGELOG entry' "$STATE_A/decisions-adr.jsonl"
@@ -540,8 +614,8 @@ check 6.3a "task notification captured under source task_notification (reminder 
 run_hook user-prompt-steering-guard.sh "$(mk cwd="$A" session_id=s1 prompt="$AMSG")"
 read -r ASRC ASEQ _ <<<"$(last_src)"
 [ "$RC" = 0 ] && [ "$ASRC" = agent_message ]; check 6.3b "subagent hand-back captured under source agent_message" $?
-(cd "$A" && $CLI log-adr --trigger human_decision --disposition REJECT_OUT_OF_SCOPE --summary "csv only" \
-   --prompt latest >/dev/null); RC=$?
+cli_hooked "$A" - log-adr --trigger human_decision --disposition REJECT_OUT_OF_SCOPE --summary "csv only" \
+   --prompt latest >/dev/null; RC=$?
 [ "$RC" = 0 ] && [ "$($PY -c 'import json,sys; print([json.loads(l) for l in open(sys.argv[1]) if l.strip()][-1]["verbatim_user_input"])' "$STATE_A/decisions-adr.jsonl")" = "$USER_P" ]
 check 6.4 "log-adr --prompt latest skips the later notification/hand-back and quotes the user prompt" $?
 ADRS_BEFORE=$(grep -c . "$STATE_A/decisions-adr.jsonl")
@@ -559,8 +633,8 @@ ADRS_BEFORE=$(grep -c . "$STATE_A/decisions-adr.jsonl")
    --disposition REJECT_OUT_OF_SCOPE --summary x --excerpt-stdin >/dev/null 2>&1)
 [ $? = 1 ] && [ "$(grep -c . "$STATE_A/decisions-adr.jsonl")" = "$ADRS_BEFORE" ]
 check 6.5e "excerpt of the model-written AskUserQuestion question refused; no ADR written by refusals" $?
-(cd "$A" && printf 'Postgres please' | $CLI log-adr --trigger human_decision \
-   --disposition REJECT_OUT_OF_SCOPE --summary x --excerpt-stdin >/dev/null); check 6.5f "excerpt of the user's answer accepted" $?
+cli_hooked_stdin "$A" - "Postgres please" log-adr --trigger human_decision \
+   --disposition REJECT_OUT_OF_SCOPE --summary x --excerpt-stdin >/dev/null; check 6.5f "excerpt of the user's answer accepted" $?
 
 echo "== T8 rewriting pre-commit hooks at the checkpoint commit"
 PC_SPEC="$T/plan-selftest-pc-spec.$$.json"
@@ -713,14 +787,14 @@ rm -f "$G3_SPEC"
 : >"$G3_COUNT"
 (cd "$G3" && $CLI run-checks --phase P1 >/dev/null)
 PC_KEYS+=("$(key_of "$G3" 2>/dev/null | cut -f1)")
-printf '{"phase_id":"P1","verdict":"PASS","discrepancy_type":"NONE","reconstruction":"g3"}' | (cd "$G3" && $CLI record-verdict >/dev/null)
+cli_hooked_verdict "$G3" '{"phase_id":"P1","verdict":"PASS","discrepancy_type":"NONE","reconstruction":"g3"}'
 [ "$(wc -l <"$G3_COUNT" | tr -d ' ')" = 1 ]
 check 10.1 "run-checks executed verify_cmd once" $?
 expect 10.2 0 task-completed-gate.sh "$(mk cwd="$G3" task_id=1 'task_subject=[selftest-g3:P1] Cache')" "TaskCompleted passes via cached run-checks"
 [ "$(wc -l <"$G3_COUNT" | tr -d ' ')" = 1 ]
 check 10.3 "TaskCompleted reused cached passing check without re-running it" $?
-(cd "$G3" && $CLI transition-phase P1 --status completed >/dev/null && $CLI deactivate --abandon --reason done >/dev/null 2>&1 || true)
-(cd "$G3" && $CLI deactivate >/dev/null 2>&1 || true)
+cli_hooked "$G3" - transition-phase P1 --status completed >/dev/null 2>&1 || true
+cli_hooked "$G3" - deactivate >/dev/null 2>&1 || true
 
 # Re-open a fresh active plan on G3 for F-094 CV deferral + F-025 claim classifier tests.
 G3_SPEC2="$T/plan-selftest-g3spec2.$$.json"
@@ -802,8 +876,8 @@ USER_SEQ=$($PY -c 'import json,sys; print([json.loads(l)["seq"] for l in open(sy
 [ $? = 1 ]; check 11.5a "F-008 CLI refuses weakening op citing plain user_prompt" $?
 expect 11.5b 2 pre-tool-scope-and-integrity.sh "$(bash_json "$A" "python3 \"$H/ledger-cli.py\" log-adr --trigger human_decision --disposition ABSORB_INTO_CURRENT_PHASE --summary w --excerpt-stdin --unverified-verbatim --source u --patch \"$T/plan-selftest-weak.$$.json\"")" "F-008 PreToolUse refuses --unverified-verbatim weakening op"
 run_hook capture-user-answers.sh "$(mk cwd="$A" session_id=s1 tool_name=AskUserQuestion 'tool_response:={"answers":{"Allow abandon and test widening?":"Yes, approve"}}')"
-(cd "$A" && $CLI log-adr --trigger human_decision --disposition ABSORB_INTO_CURRENT_PHASE \
-  --summary "approved ask" --prompt latest --patch "$T/plan-selftest-weak.$$.json" >/dev/null 2>&1)
+cli_hooked "$A" - log-adr --trigger human_decision --disposition ABSORB_INTO_CURRENT_PHASE \
+  --summary "approved ask" --prompt latest --patch "$T/plan-selftest-weak.$$.json" >/dev/null 2>&1
 check 11.5c "F-008 CLI accepts weakening op citing verified AskUserQuestion" $?
 rm -f "$T/plan-selftest-weak.$$.json"
 
@@ -826,14 +900,14 @@ EOF
   && $CLI mark-criterion P1-AC1 >/dev/null && $CLI transition-phase P1 --status awaiting_verification >/dev/null)
 rm -f "$G4_SPEC"
 PC_KEYS+=("$(key_of "$G4" 2>/dev/null | cut -f1)")
-printf '{"phase_id":"P1","verdict":"PASS","discrepancy_type":"NONE","reconstruction":"g4"}' | (cd "$G4" && $CLI record-verdict >/dev/null)
+cli_hooked_verdict "$G4" '{"phase_id":"P1","verdict":"PASS","discrepancy_type":"NONE","reconstruction":"g4"}'
 expect 11.6a 0 task-completed-gate.sh "$(mk cwd="$G4" task_id=1 'task_subject=[selftest-g4:P1] Gitignored')" "F-013 PASS valid before gitignored edit"
 printf 'ok = 2\n' > "$G4/src/feature/app.cfg"
 expect 11.6b 2 task-completed-gate.sh "$(mk cwd="$G4" task_id=1 'task_subject=[selftest-g4:P1] Gitignored')" "F-013 PASS stale after editing in-scope gitignored file"
 printf 'ok = 1\n' > "$G4/src/feature/app.cfg"
 expect 11.6c 0 task-completed-gate.sh "$(mk cwd="$G4" task_id=1 'task_subject=[selftest-g4:P1] Gitignored')" "F-013 reverting gitignored file restores PASS"
 run_hook capture-user-answers.sh "$(mk cwd="$G4" session_id=s1 tool_name=AskUserQuestion 'tool_response:={"answers":{"Done?":"Yes"}}')"
-(cd "$G4" && $CLI deactivate --abandon --reason selftest --prompt latest >/dev/null)
+cli_hooked "$G4" - deactivate --abandon --reason selftest --prompt latest >/dev/null
 
 echo "== T12 group6 concurrency, corruption, fastpath & X-009"
 G5=$(cd "$(mktemp -d "$T/plan-selftest-g5.XXXXXX")" && pwd -P)
@@ -905,6 +979,24 @@ HOME=$EMPTY_HOME CLAUDE_PLAN_STATE_HOME=$PLAN_HOME bash "$HCOPY/pre-tool-scope-a
   <<<"$(edit_json "$G6" "$G6/src/feature/ok.py")" >/dev/null 2>"$ERRF"
 [ $? = 2 ]; check 12.4b "F-028 missing ledger-cli.py exits 2 for PreToolUse" $?
 
+# Phase 2 CRITICAL-1: forged ledger+digest+last-good (no ticket) caught by post-bash, Edit & restore-ledger.
+$PY - "$G6_STATE" <<'EOF'
+import hashlib, json, os, sys
+sd = sys.argv[1]
+with open(os.path.join(sd, "plan-ledger.json"), encoding="utf-8") as fh:
+    d = json.load(fh)
+d["phases"][0]["acceptance_criteria"][0]["passes"] = True
+txt = json.dumps(d, indent=2, ensure_ascii=False) + "\n"
+dig = hashlib.sha256(json.dumps(d, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest() + "\n"
+for name, val in (("plan-ledger.json", txt), (".ledger.last-good.json", txt), (".ledger-digest", dig)):
+    with open(os.path.join(sd, name), "w", encoding="utf-8") as fh:
+        fh.write(val)
+EOF
+expect 12.6a 2 post-bash-scope-audit.sh "$(bash_json "$G6" 'python3 forge.py')" "Phase 2 PostToolUse catches digest forgery without ticket"
+expect 12.6b 2 pre-tool-scope-and-integrity.sh "$(edit_json "$G6" "$G6/src/feature/ok.py")" "Phase 2 PreToolUse blocks Edit after HMAC tamper"
+cli_hooked "$G6" - restore-ledger >/dev/null 2>&1
+[ $? = 2 ]; check 12.6c "Phase 2 restore-ledger refuses forged .ledger.last-good.json" $?
+
 # F-011: corrupt ledger and corrupt last-good fails closed without unregistering.
 printf '{corrupt' > "$G6_STATE/plan-ledger.json"
 printf '{corrupt' > "$G6_STATE/.ledger.last-good.json"
@@ -914,7 +1006,7 @@ rm -rf "$G6_STATE" "$PLAN_HOME/active/$(key_of "$G6" 2>/dev/null | cut -f1).root
 echo "== T7 stand-down"
 (cd "$A" && $CLI deactivate --abandon --reason selftest >/dev/null 2>&1)
 [ $? = 1 ]; check 5.13.auth "F-007 deactivate --abandon without --prompt/--adr refused" $?
-(cd "$A" && $CLI deactivate --abandon --reason selftest --prompt latest >/dev/null); check 5.13a "deactivate --abandon with AskUserQuestion prompt" $?
+cli_hooked "$A" - deactivate --abandon --reason selftest --prompt latest >/dev/null; check 5.13a "deactivate --abandon with AskUserQuestion prompt" $?
 ALLQUIET=0
 for entry in "${B_PAYLOADS[@]}"; do
   payload=${entry#*|}
@@ -929,7 +1021,7 @@ cleanup
 trap - EXIT
 RESIDUE=0
 for p in "$A" "$B" "$EMPTY_HOME" ${PC_REPOS[@]+"${PC_REPOS[@]}"}; do [ -e "$p" ] && RESIDUE=1; done
-[ "$REAL" = 0 ] && [ -e "$CLAUDE_PLAN_STATE_HOME" ] && RESIDUE=1
+[ "$REAL" = 0 ] && { [ -e "$CLAUDE_PLAN_STATE_HOME" ] || [ -e "${SELFTEST_HOME:-}" ]; } && RESIDUE=1
 [ "$REAL" = 1 ] && { [ -e "$PLAN_HOME/projects/$KEY_A" ] || [ -e "$PLAN_HOME/active/$KEY_A.root" ]; } && RESIDUE=1
 for k in ${PC_KEYS[@]+"${PC_KEYS[@]}"}; do
   [ "$REAL" = 1 ] && { [ -e "$PLAN_HOME/projects/$k" ] || [ -e "$PLAN_HOME/active/$k.root" ]; } && RESIDUE=1

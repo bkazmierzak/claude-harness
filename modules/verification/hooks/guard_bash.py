@@ -115,8 +115,12 @@ PROT_ALWAYS_PATTERN = (
     r"|\.claude/skills(?:/|$|[^A-Za-z0-9_.-])"
     r"|\.claude/verification-kit(?:/|$|[^A-Za-z0-9_.-])"
     r"|\.claude/verify-state(?:/|$|[^A-Za-z0-9_.-])"
+    r"|\.claude/\.claude-harness-manifest\.json(?=$|[^A-Za-z0-9_.-])"
+    r"|\.local/share/claude-harness(?:/|$|[^A-Za-z0-9_.-])"
+    r"|\.local/bin/claude-harness(?=$|[^A-Za-z0-9_.-])"
     r"|\.git/hooks(?:/|$|[^A-Za-z0-9_.-])"
 )
+VERIFY_STATE_RE = re.compile(r"(?:^|/)\.claude/verify-state(?:/|$|[^A-Za-z0-9_.-])", re.IGNORECASE)
 PROT_OPTIN_PATTERN = (
     r"(?:justfile|lefthook\.yml|sgconfig\.yml|ruff\.toml|pyrightconfig\.json|pytest\.ini"
     r"|\.basedpyright(?:/|$|[^A-Za-z0-9_.-])|scripts/hooks(?:/|$|[^A-Za-z0-9_.-])"
@@ -586,15 +590,19 @@ def _check_segment(tokens: list[str], optin: bool, history_blocked: bool, depth:
 
     if base == "git":
         _check_git(argv, optin, history_blocked)
-    elif base in WRITE_VERBS:
-        if any(_is_protected_token(a, optin) for a in args if not a.startswith("-")):
-            deny(OWNED)
-    elif (
-        base in ("sed", "perl")
-        and any(INPLACE_OPT_RE.match(a) for a in args)
-        and any(_is_protected_token(a, optin) for a in args if not a.startswith("-"))
-    ):
-        deny(f"{base} -i: " + OWNED)
+    else:
+        for tok in args:
+            if VERIFY_STATE_RE.search(tok.replace("\\", "/")):
+                deny("~/.claude/verify-state is host-only verification state and cannot be accessed.")
+        if base in WRITE_VERBS:
+            if any(_is_protected_token(a, optin) for a in args if not a.startswith("-")):
+                deny(OWNED)
+        elif (
+            base in ("sed", "perl")
+            and any(INPLACE_OPT_RE.match(a) for a in args)
+            and any(_is_protected_token(a, optin) for a in args if not a.startswith("-"))
+        ):
+            deny(f"{base} -i: " + OWNED)
 
     if stem in INTERPRETERS:
         for code in _inline_scripts(argv):

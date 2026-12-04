@@ -107,8 +107,8 @@ if [ -f "$frag" ]; then
   record "fragment [parses as JSON]" 0 "$?"
   jq -e '.sandbox.filesystem.denyRead as $d | .permissions.deny as $p | ($d | length) > 0 and all($d[]; . as $e | any($p[]; . == "Read(\($e))") and any($p[]; . == "Read(\($e)/**)"))' "$frag" >/dev/null 2>&1
   record "fragment [every denyRead entry has Read(E) and Read(E/**)]" 0 "$?"
-  jq -e '[.permissions.deny[] | select(startswith("Read(") and contains(".claude"))] | length == 0' "$frag" >/dev/null 2>&1
-  record "fragment [no Read rule covers ~/.claude]" 0 "$?"
+  jq -e '[.permissions.deny[] | select(startswith("Read(") and contains(".claude") and (. != "Read(~/.claude/verify-state)" and . != "Read(~/.claude/verify-state/**)"))] | length == 0' "$frag" >/dev/null 2>&1
+  record "fragment [no Read rule covers ~/.claude other than verify-state]" 0 "$?"
   jq -e '(.sandbox.filesystem.denyWrite | type == "array") and (.sandbox.filesystem.denyWrite | length > 0)' "$frag" >/dev/null 2>&1
   record "fragment [sandbox.filesystem.denyWrite is non-empty array]" 0 "$?"
   prot=$here/../../core/protected-paths.json
@@ -158,6 +158,10 @@ for p in "$plain" "$optin"; do
   bp 2 "$p" "python3 -c \"open('.claude/settings.json','w').write('{}')\""
   bp 2 "$p" "python3 -c \"open('.Claude/Settings.json','w').write('{}')\""
   bp 2 "$p" "node -e \"require('fs').writeFileSync('.claude/hooks/x.py','')\""
+  bp 2 "$p" "echo '{}' > ~/.claude/.claude-harness-manifest.json"
+  bp 2 "$p" "rm -rf ~/.local/share/claude-harness"
+  bp 2 "$p" "cp evil ~/.local/bin/claude-harness"
+  bp 2 "$p" "cat ~/.claude/verify-state/hmac.key"
   bp 0 "$p" "python3 -c \"print('hello')\""
 done
 bp 2 "$optin" "python3 -c \"open('justfile','w').write('x')\""
@@ -193,6 +197,10 @@ for p in "$plain" "$optin"; do
   fp 2 "$p" "$HOME/.claude/settings.json"
   fp 2 "$p" "$HOME/.claude/hooks/guard_bash.py"
   fp 2 "$p" "$HOME/.claude/skills/run-verify-gate/SKILL.md"
+  fp 2 "$p" "$HOME/.claude/plan-state/projects/x/plan-ledger.json"
+  fp 2 "$p" "$HOME/.claude/.claude-harness-manifest.json"
+  fp 2 "$p" "$HOME/.local/share/claude-harness/core/merge.py"
+  fp 2 "$p" "$HOME/.local/bin/claude-harness"
   fp 0 "$p" "src/app.py"
   fp 0 "$p" "$p/tests/test_app.py"
   fp 0 "$p" "$HOME/.claude/skills/my-new-skill/SKILL.md"

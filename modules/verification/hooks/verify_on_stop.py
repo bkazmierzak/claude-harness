@@ -75,16 +75,8 @@ import _verify_state  # noqa: E402
 DEFAULT_TIMEOUT_SECONDS = 110  # below the hook's 120 s timeout in settings.json
 TAIL_LINES = 40
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
-DENY_READ = (
-    "~/.ssh",
-    "~/.aws",
-    "~/.gnupg",
-    "~/.config/gh",
-    "~/.kube",
-    "~/.npmrc",
-    "~/.netrc",
-)
-ALLOW_WRITE = ("~/.cache/uv", "~/.npm", "~/.cache/huggingface")
+DENY_READ = _harness_contain.DENY_READ
+ALLOW_WRITE = _harness_contain.ALLOW_WRITE_DEFAULT
 INHERIT_NOTE = _harness_contain.INHERIT_NOTE
 OPT_OUT_VALUES = {"0", "false", "no", "off"}
 PYTHON_MARKERS = ("pyproject.toml", "uv.lock", "setup.py", "setup.cfg")

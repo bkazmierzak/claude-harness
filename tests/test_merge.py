@@ -184,14 +184,37 @@ class TestModuleCountsAndProtectedPaths(BaseMergeTest):
 
         deny = settings["permissions"]["deny"]
         self.assertEqual(len(deny), len(set(deny)))
+        self.assertEqual([r for r in deny if r.startswith("Write(")], [])
+        self.assertNotIn("Edit(~/.claude/plan-state/**)", deny)
         for pat in prot["edit_write_deny"]:
             self.assertIn(f"Edit({pat})", deny)
-            self.assertIn(f"Write({pat})", deny)
+        for pat in (
+            "~/.claude/.claude-harness-manifest.json",
+            "~/.local/share/claude-harness/**",
+            "~/.local/bin/claude-harness",
+        ):
+            self.assertIn(f"Edit({pat})", deny)
+
+        deny_read = settings["sandbox"]["filesystem"]["denyRead"]
+        for pat in prot.get("sandbox_deny_read", []):
+            self.assertIn(pat, deny_read)
+            clean = pat.rstrip("/")
+            self.assertIn(f"Read({clean})", deny)
+            self.assertIn(f"Read({clean}/**)", deny)
+        self.assertIn("~/.claude/verify-state", deny_read)
+        self.assertIn("Read(~/.claude/verify-state)", deny)
+        self.assertIn("Read(~/.claude/verify-state/**)", deny)
 
         self.assertEqual(
             settings["sandbox"]["filesystem"]["denyWrite"],
             prot["sandbox_deny_write"],
         )
+        for pat in (
+            "~/.claude/.claude-harness-manifest.json",
+            "~/.local/share/claude-harness",
+            "~/.local/bin/claude-harness",
+        ):
+            self.assertIn(pat, settings["sandbox"]["filesystem"]["denyWrite"])
         self.assertIn("~/.claude/plan-state", settings["sandbox"]["filesystem"]["allowWrite"])
 
 

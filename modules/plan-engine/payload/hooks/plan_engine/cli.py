@@ -91,11 +91,14 @@ def cmd_status(args: argparse.Namespace) -> int:
             print(f"plan-engine: warning: {bad} corrupt/unparseable JSONL line(s) skipped in {name}",
                   file=sys.stderr)
     if core.reanchor_corrupt(proj):
-        with Lock(proj.state_dir):
-            if core.reanchor_corrupt(proj):
-                core.set_reanchor(proj, ledger.get("active_phase_id"), "repaired corrupt .needs-reanchor")
-                print("plan-engine: warning: corrupt .needs-reanchor repaired with a fresh nonce; "
-                      "read checkpoint and run ack-reanchor", file=sys.stderr)
+        try:
+            with Lock(proj.state_dir):
+                if core.reanchor_corrupt(proj):
+                    core.set_reanchor(proj, ledger.get("active_phase_id"), "repaired corrupt .needs-reanchor")
+                    print("plan-engine: warning: corrupt .needs-reanchor repaired with a fresh nonce; "
+                          "read checkpoint and run ack-reanchor", file=sys.stderr)
+        except (OSError, EngineError) as exc:
+            print(f"plan-engine: warning: could not repair corrupt .needs-reanchor ({exc})", file=sys.stderr)
     phase = find_phase(ledger, ledger.get("active_phase_id"))
     fp = None
     if phase and phase.get("status") == "awaiting_verification":
@@ -104,8 +107,15 @@ def cmd_status(args: argparse.Namespace) -> int:
         except Exception:  # noqa: BLE001
             fp = None
     if ledger.get("active_phase_id") and not tampered and not os.path.exists(proj.registry_file):
-        core.register(proj)  # e.g. the registry entry was removed
-    text = render.write_checkpoint(proj, ledger, tampered, fp)
+        try:
+            core.register(proj)  # e.g. the registry entry was removed
+        except OSError as exc:
+            print(f"plan-engine: warning: could not refresh registry ({exc})", file=sys.stderr)
+    try:
+        text = render.write_checkpoint(proj, ledger, tampered, fp)
+    except OSError as exc:
+        print(f"plan-engine: warning: could not write checkpoint ({exc})", file=sys.stderr)
+        text = render.checkpoint(proj, ledger, tampered, fp)
     if args.json:
         out({
             "plan_id": ledger["plan_id"], "active_phase_id": ledger.get("active_phase_id"),
@@ -130,9 +140,11 @@ def cmd_detect_baseline(args: argparse.Namespace) -> int:
         runner = ("pnpm" if has("pnpm-lock.yaml") else "yarn" if has("yarn.lock")
                   else "bun" if has("bun.lockb", "bun.lock") else "npm")
         found.append(f"{runner} test")
-    if has("pytest.ini", "conftest.py", "tox.ini") or (
-            has("pyproject.toml") and "pytest" in open(os.path.join(root, "pyproject.toml"),
-                                                       errors="ignore").read()) or has("tests"):
+    pyproject_has_pytest = False
+    if has("pyproject.toml"):
+        with open(os.path.join(root, "pyproject.toml"), errors="ignore") as fh:
+            pyproject_has_pytest = "pytest" in fh.read()
+    if has("pytest.ini", "conftest.py", "tox.ini") or pyproject_has_pytest or has("tests"):
         if has("pyproject.toml", "setup.py", "setup.cfg", "pytest.ini", "requirements.txt"):
             found.append("python -m pytest -q")
     if has("Cargo.toml"):
@@ -141,12 +153,15 @@ def cmd_detect_baseline(args: argparse.Namespace) -> int:
         found.append("go test ./...")
     for mk in ("Makefile", "makefile", "GNUmakefile"):
         p = os.path.join(root, mk)
-        if os.path.exists(p) and re.search(r"^test\s*:", open(p, errors="ignore").read(), re.M):
-            found.append("make test")
+        if os.path.exists(p):
+            with open(p, errors="ignore") as fh:
+                if re.search(r"^test\s*:", fh.read(), re.M):
+                    found.append("make test")
     for jf in ("justfile", "Justfile", ".justfile"):
         p = os.path.join(root, jf)
         if os.path.exists(p):
-            text = open(p, errors="ignore").read()
+            with open(p, errors="ignore") as fh:
+                text = fh.read()
             for recipe in ("check-fast", "check", "test"):
                 if re.search(rf"^{re.escape(recipe)}\b[^\n]*:", text, re.M):
                     found.append(f"just {recipe}")
@@ -171,7 +186,11 @@ def cmd_detect_baseline(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------- init / deactivate
 
 def cmd_init(args: argparse.Namespace) -> int:
-    raw = sys.stdin.read() if args.spec == "-" else open(args.spec, encoding="utf-8").read()
+    if args.spec == "-":
+        raw = sys.stdin.read()
+    else:
+        with open(args.spec, encoding="utf-8") as fh:
+            raw = fh.read()
     try:
         spec = json.loads(raw)
     except ValueError as exc:
@@ -217,7 +236,8 @@ def cmd_init(args: argparse.Namespace) -> int:
             "is_git": proj.is_git, "engine_version": ENGINE_VERSION,
         })
         for name in (core.ADR_LOG, core.PROGRESS_LOG, core.PROMPTS_LOG):
-            open(proj.path(name), "a").close()
+            with open(proj.path(name), "a", encoding="utf-8"):
+                pass
         core.log(proj, "init", plan_id=ledger["plan_id"], phases=[p["id"] for p in ledger["phases"]])
         core.register(proj)
     render.write_checkpoint(proj, ledger)
@@ -344,7 +364,11 @@ def cmd_log_adr(args: argparse.Namespace) -> int:
         raise EngineError("pass --prompt latest|<seq> or --excerpt-stdin")
     ops: List[Dict[str, Any]] = []
     if args.patch:
-        ops = json.load(open(args.patch, encoding="utf-8")) if args.patch != "-" else json.load(sys.stdin)
+        if args.patch == "-":
+            ops = json.load(sys.stdin)
+        else:
+            with open(args.patch, encoding="utf-8") as fh:
+                ops = json.load(fh)
     weak = sorted({o.get("op") for o in ops if isinstance(o, dict) and o.get("op") in WEAKENING_OPS})
     if weak:
         has_auq = (
@@ -711,11 +735,14 @@ def cmd_run_checks(args: argparse.Namespace) -> int:
     dig = core.ledger_digest(ledger)
     failed = 0
     summary = []
+    passed_cmds: List[Tuple[str, str]] = []
     for label, cmd in checks:
         res = gate.run_cmd(cmd, proj.root, timeout)
         ok = res["exit"] == 0
         failed += not ok
         summary.append({"label": label, "cmd": cmd, "exit": res["exit"], "output_sha256": res["output_sha256"]})
+        if ok:
+            passed_cmds.append((cmd, res["output_sha256"]))
         print(f"[{'PASS' if ok else 'FAIL'}] {label}: `{cmd}` (exit {res['exit']}, {res['seconds']}s)")
         if not ok:
             print("    " + "\n    ".join(res["tail"].strip().splitlines()[-15:]))
@@ -723,6 +750,8 @@ def cmd_run_checks(args: argparse.Namespace) -> int:
     if gate.fingerprint(proj, phase.get("allowed_paths")) == fp_before:
         extra["tree_fingerprint"] = fp_before
         extra["ledger_digest"] = dig
+        for pcmd, psha in passed_cmds:
+            gate.record_cmd_pass(proj, pcmd, fp_before, psha)
     core.log(proj, "checks_run", phase_id=phase["id"], results=summary, **extra)
     return 1 if failed else 0
 

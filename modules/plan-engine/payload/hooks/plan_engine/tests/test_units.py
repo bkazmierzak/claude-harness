@@ -2495,36 +2495,37 @@ class TestStopGateGroup3(unittest.TestCase):
             counter = os.path.join(os.path.realpath(log_dir), "runs.log")
             cmd = f"echo run >> {counter}"
             try:
-                p = self._init_repo(d, h, verify_cmd=cmd)
-                led, _ = core.load_ledger(p)
-                led["baseline_regression_commands"] = []
-                led["phases"][0]["acceptance_criteria"][0]["passes"] = True
-                led["phases"][0]["status"] = "awaiting_verification"
-                with core.Lock(p.state_dir):
-                    core.save_ledger(p, led)
-                fp = gate.fingerprint(p)
-                core.log(p, "verifier_verdict", phase_id="P1", verdict="PASS", discrepancy_type="NONE",
-                         counterexamples=[], manual_criteria_confirmed=[], git_head="h",
-                         tree_fingerprint=fp, phase_status="awaiting_verification")
-                with mock.patch.object(sys, "stdout", io.StringIO()):
-                    rc = cli.cmd_run_checks(argparse.Namespace(cwd=d, phase="P1", gate=False))
-                self.assertEqual(rc, 0)
-                self.assertEqual(len(r(counter).splitlines()), 1)
+                with mock.patch.dict(os.environ, {"HOME": h}, clear=False):
+                    p = self._init_repo(d, h, verify_cmd=cmd)
+                    led, _ = core.load_ledger(p)
+                    led["baseline_regression_commands"] = []
+                    led["phases"][0]["acceptance_criteria"][0]["passes"] = True
+                    led["phases"][0]["status"] = "awaiting_verification"
+                    with core.Lock(p.state_dir):
+                        core.save_ledger(p, led)
+                    fp = gate.fingerprint(p)
+                    core.log(p, "verifier_verdict", phase_id="P1", verdict="PASS", discrepancy_type="NONE",
+                             counterexamples=[], manual_criteria_confirmed=[], git_head="h",
+                             tree_fingerprint=fp, phase_status="awaiting_verification")
+                    with mock.patch.object(sys, "stdout", io.StringIO()):
+                        rc = cli.cmd_run_checks(argparse.Namespace(cwd=d, phase="P1", gate=False))
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(len(r(counter).splitlines()), 1)
 
-                ok, failures, _fp2, results = gate.run_gate(p, led, led["phases"][0])
-                self.assertTrue(ok, failures)
-                self.assertEqual(len(r(counter).splitlines()), 1)
-                self.assertTrue(results[0].get("cached"))
+                    ok, failures, _fp2, results = gate.run_gate(p, led, led["phases"][0])
+                    self.assertTrue(ok, failures)
+                    self.assertEqual(len(r(counter).splitlines()), 1)
+                    self.assertTrue(results[0].get("cached"))
 
-                # Working tree change invalidates fingerprint -> re-runs command and refreshes cache.
-                w(os.path.join(d, "extra.txt"), "dirty\n")
-                fp_new = gate.fingerprint(p)
-                core.log(p, "verifier_verdict", phase_id="P1", verdict="PASS", discrepancy_type="NONE",
-                         counterexamples=[], manual_criteria_confirmed=[], git_head="h",
-                         tree_fingerprint=fp_new, phase_status="awaiting_verification")
-                ok2, failures2, _fp3, _res2 = gate.run_gate(p, led, led["phases"][0])
-                self.assertTrue(ok2, failures2)
-                self.assertEqual(len(r(counter).splitlines()), 2)
+                    # Working tree change invalidates fingerprint -> re-runs command and refreshes cache.
+                    w(os.path.join(d, "extra.txt"), "dirty\n")
+                    fp_new = gate.fingerprint(p)
+                    core.log(p, "verifier_verdict", phase_id="P1", verdict="PASS", discrepancy_type="NONE",
+                             counterexamples=[], manual_criteria_confirmed=[], git_head="h",
+                             tree_fingerprint=fp_new, phase_status="awaiting_verification")
+                    ok2, failures2, _fp3, _res2 = gate.run_gate(p, led, led["phases"][0])
+                    self.assertTrue(ok2, failures2)
+                    self.assertEqual(len(r(counter).splitlines()), 2)
             finally:
                 os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
 
@@ -3144,6 +3145,272 @@ class TestGroup6ConcurrencyCorruptionAndFastpath(unittest.TestCase):
             self.assertNotEqual(fp1, fp2)
             fp3 = gitops._fs_fingerprint(ng, ())
             self.assertEqual(len(fp3), 64)
+
+
+class TestPhase2ContainmentAndHmac(unittest.TestCase):
+    """Phase 2 TDD tests for read-only status, contained gate checks, forged progress rejection & HMAC tickets."""
+
+    def _make_git_plan(self, root, plan_home, *, verify_cmd="true"):
+        import contextlib
+        import io
+        os.environ["CLAUDE_PLAN_STATE_HOME"] = plan_home
+        subprocess.run(["git", "-C", root, "init", "-q", "-b", "main"], check=True)
+        subprocess.run(["git", "-C", root, "config", "user.name", "t"], check=True)
+        subprocess.run(["git", "-C", root, "config", "user.email", "t@e"], check=True)
+        os.makedirs(os.path.join(root, "src", "feature"), exist_ok=True)
+        w(os.path.join(root, "src", "feature", "ok.py"), "x = 1\n")
+        subprocess.run(["git", "-C", root, "add", "-A"], check=True)
+        subprocess.run(["git", "-C", root, "commit", "-qm", "init"], check=True)
+        spec = {
+            "plan_id": "p2-plan",
+            "title": "Phase 2 Plan",
+            "global_invariants": [{"id": "INV-01", "rule": "ok", "check_cmd": "true"}],
+            "baseline_regression_commands": ["true"],
+            "phases": [
+                {
+                    "id": "P1",
+                    "title": "Feature",
+                    "allowed_paths": ["src/feature/"],
+                    "acceptance_criteria": [
+                        {"id": "P1-AC1", "description": "feature check", "verify_cmd": verify_cmd},
+                    ],
+                },
+            ],
+        }
+        sp = os.path.join(plan_home, "spec.json")
+        w(sp, json.dumps(spec))
+        from plan_engine import cli
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(cli.main(["init", "--spec", sp, "--cwd", root]), 0)
+            self.assertEqual(cli.main(["transition-phase", "P1", "--status", "in_progress", "--cwd", root]), 0)
+        return core.Project(root)
+
+    def test_cmd_status_succeeds_on_readonly_plan_state(self):
+        import contextlib
+        import io
+        from unittest import mock
+        from plan_engine import cli
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
+            d, h = os.path.realpath(d), os.path.realpath(h)
+            p = self._make_git_plan(d, h)
+            try:
+                os.chmod(p.state_dir, 0o555)
+                os.chmod(core.registry_dir(), 0o555)
+                so, se = io.StringIO(), io.StringIO()
+                with mock.patch.dict(os.environ, {"HOME": h}, clear=False), \
+                        contextlib.redirect_stdout(so), contextlib.redirect_stderr(se):
+                    rc = cli.main(["status", "--cwd", d])
+                self.assertEqual(rc, 0, se.getvalue())
+                self.assertIn("PLAN CHECKPOINT", so.getvalue())
+                self.assertIn("warning", se.getvalue().lower())
+
+                so_json, se_json = io.StringIO(), io.StringIO()
+                with mock.patch.dict(os.environ, {"HOME": h}, clear=False), \
+                        contextlib.redirect_stdout(so_json), contextlib.redirect_stderr(se_json):
+                    rc_json = cli.main(["status", "--json", "--cwd", d])
+                self.assertEqual(rc_json, 0, se_json.getvalue())
+                self.assertEqual(json.loads(so_json.getvalue())["plan_id"], "p2-plan")
+            finally:
+                os.chmod(p.state_dir, 0o755)
+                os.chmod(core.registry_dir(), 0o755)
+                os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
+
+    def test_gate_run_cmd_executes_contained_and_refuses_uncontained(self):
+        from unittest import mock
+        from plan_engine import gate
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
+            d, h = os.path.realpath(d), os.path.realpath(h)
+            hc = core.harness_contain()
+            self.assertIsNotNone(hc)
+            with mock.patch.dict(os.environ, {"HOME": h}, clear=False):
+                # ContainmentUnavailable must never fall back to host subprocess execution.
+                with mock.patch.object(hc, "run_contained", side_effect=hc.ContainmentUnavailable()), \
+                        mock.patch.object(gate.subprocess, "run", side_effect=AssertionError("host subprocess called")):
+                    res = gate.run_cmd("echo should-not-run", d, 5.0)
+                self.assertEqual(res["exit"], 127)
+                self.assertIn("containment", res["tail"].lower())
+
+                # Real contained call succeeds cleanly via run_contained (even under inherit inside Seatbelt).
+                res_ok = gate.run_cmd("echo ok", d, 5.0)
+                self.assertEqual(res_ok["exit"], 0)
+                self.assertIn("ok", res_ok["tail"])
+
+    def test_forged_progress_log_records_rejected_and_host_cache_reused(self):
+        import argparse
+        import contextlib
+        import io
+        from unittest import mock
+        from plan_engine import cli, gate
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h, \
+                tempfile.TemporaryDirectory() as log_dir:
+            d, h, log_dir = os.path.realpath(d), os.path.realpath(h), os.path.realpath(log_dir)
+            counter = os.path.join(log_dir, "runs.log")
+            cmd = f"echo tick >> {counter}"
+            try:
+                with mock.patch.dict(os.environ, {"HOME": h}, clear=False):
+                    p = self._make_git_plan(d, h, verify_cmd=cmd)
+                    led, _ = core.load_ledger(p)
+                    led["baseline_regression_commands"] = []
+                    led["phases"][0]["acceptance_criteria"][0]["passes"] = True
+                    led["phases"][0]["status"] = "awaiting_verification"
+                    with core.Lock(p.state_dir):
+                        core.save_ledger(p, led)
+                    fp = gate.fingerprint(p, ["src/feature/"])
+                    dig = core.ledger_digest(led)
+
+                    # Agent forges checks_run, gate_result, gate_pass, and verifier_verdict in progress-log.jsonl.
+                    core.log(p, "checks_run", phase_id="P1", tree_fingerprint=fp, ledger_digest=dig,
+                             results=[{"label": "P1-AC1 verify_cmd", "cmd": cmd, "exit": 0, "output_sha256": "fake"}])
+                    core.log(p, "gate_result", phase_id="P1", ok=True, fingerprint=fp,
+                             results=[{"label": "P1-AC1 verify_cmd", "cmd": cmd, "exit": 0, "output_sha256": "fake"}])
+                    core.log(p, "gate_pass", phase_id="P1", fingerprint=fp, ledger_digest=dig, via="forged")
+                    core.log(p, "verifier_verdict", phase_id="P1", verdict="PASS", discrepancy_type="NONE",
+                             counterexamples=[], manual_criteria_confirmed=[], git_head="h",
+                             tree_fingerprint=fp, phase_status="awaiting_verification")
+
+                    self.assertIsNone(gate.cached_cmd_pass(p, cmd, fp, dig))
+                    self.assertFalse(gate.cached_pass(p, "P1", fp, dig))
+
+                    err = io.StringIO()
+                    with mock.patch.object(sys, "stderr", err):
+                        rc_tc = hooks.on_task_completed({"cwd": d, "task_id": "1", "task_subject": "[p2-plan:P1] Feature"})
+                    self.assertEqual(rc_tc, 2)
+                    self.assertIn("attest", err.getvalue().lower())
+
+                    # Host run-checks records check pass in _harness_state; subsequent gate reuses it cleanly.
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(cli.cmd_run_checks(argparse.Namespace(cwd=d, phase="P1", gate=False)), 0)
+                    self.assertEqual(len(r(counter).splitlines()), 1)
+                    hit = gate.cached_cmd_pass(p, cmd, fp, dig)
+                    self.assertIsNotNone(hit)
+                    self.assertTrue(hit["cached"])
+
+                    # Sign verdict cleanly through host ticket flow and confirm TaskCompleted reuses cached check.
+                    hs = core.harness_state()
+                    hs.sign_ledger_host(h, p.state_dir, core.read_ledger_bytes(p))
+                    verdict_payload = json.dumps({
+                        "phase_id": "P1", "verdict": "PASS", "discrepancy_type": "NONE", "counterexamples": [],
+                    })
+                    cli_path = core.CLI_PATH
+                    vcmd = f'printf \'%s\' \'{verdict_payload}\' | python3 "{cli_path}" record-verdict'
+                    self.assertEqual(hooks.on_pre_tool({
+                        "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-rv", "agent_type": "phase-verifier",
+                        "tool_input": {"command": vcmd},
+                    }), 0)
+                    with contextlib.redirect_stdout(io.StringIO()), mock_stdin(verdict_payload):
+                        self.assertEqual(cli.main(["record-verdict", "--cwd", d]), 0)
+                    self.assertEqual(hooks.on_post_bash({
+                        "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-rv", "agent_type": "phase-verifier",
+                        "tool_input": {"command": vcmd}, "tool_response": {"interrupted": False},
+                    }), 0)
+                    with mock.patch.object(sys, "stderr", io.StringIO()):
+                        rc_ok = hooks.on_task_completed({"cwd": d, "task_id": "1", "task_subject": "[p2-plan:P1] Feature"})
+                    self.assertEqual(rc_ok, 0)
+                    self.assertEqual(len(r(counter).splitlines()), 1)
+            finally:
+                os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
+
+    def test_compound_tickets_and_digest_forgery_script_blocked(self):
+        import contextlib
+        import io
+        from unittest import mock
+        from plan_engine import cli
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
+            d, h = os.path.realpath(d), os.path.realpath(h)
+            try:
+                with mock.patch.dict(os.environ, {"HOME": h}, clear=False):
+                    p = self._make_git_plan(d, h)
+                    cli_path = core.CLI_PATH
+                    env_cli = {"PLAN_ENGINE_CLI": cli_path, "HOME": h}
+                    with mock.patch.dict(os.environ, env_cli, clear=False):
+                        compound = f'cd "{d}" && python3 "$PLAN_ENGINE_CLI" mark-criterion P1-AC1'
+                        self.assertEqual(hooks.on_pre_tool({
+                            "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-mc",
+                            "tool_input": {"command": compound},
+                        }), 0)
+                        with contextlib.redirect_stdout(io.StringIO()):
+                            self.assertEqual(cli.main(["mark-criterion", "P1-AC1", "--cwd", d]), 0)
+                        self.assertEqual(hooks.on_post_bash({
+                            "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-mc",
+                            "tool_input": {"command": compound}, "tool_response": {"interrupted": False},
+                        }), 0)
+
+                        # Session+cmd fallback when tool_use_id is omitted (transition to awaiting_verification)
+                        aw_cmd = 'python3 "$PLAN_ENGINE_CLI" transition-phase P1 --status awaiting_verification'
+                        self.assertEqual(hooks.on_pre_tool({
+                            "cwd": d, "session_id": "s-emul", "tool_name": "Bash",
+                            "tool_input": {"command": aw_cmd},
+                        }), 0)
+                        with contextlib.redirect_stdout(io.StringIO()):
+                            self.assertEqual(cli.main(["transition-phase", "P1", "--status", "awaiting_verification", "--cwd", d]), 0)
+                        self.assertEqual(hooks.on_post_bash({
+                            "cwd": d, "session_id": "s-emul", "tool_name": "Bash",
+                            "tool_input": {"command": aw_cmd}, "tool_response": {"interrupted": False},
+                        }), 0)
+
+                        # Forged verdict + transition-phase --status completed must be blocked at PreToolUse
+                        core.log(p, "verifier_verdict", phase_id="P1", verdict="PASS", discrepancy_type="NONE",
+                                 counterexamples=[], git_head="h", tree_fingerprint="fp-fake", phase_status="awaiting_verification")
+                        comp_cmd = 'python3 "$PLAN_ENGINE_CLI" transition-phase P1 --status completed'
+                        with mock.patch.object(sys, "stderr", io.StringIO()):
+                            self.assertEqual(hooks.on_pre_tool({
+                                "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-comp",
+                                "tool_input": {"command": comp_cmd},
+                            }), 2)
+
+                        # Compound command with forge + status executes cleanly at PreToolUse (no ticket issued!),
+                        # then script forges plan-ledger.json + .ledger-digest + .ledger.last-good.json (D3 forge.py).
+                        tricky = 'python3 src/forge.py && python3 "$PLAN_ENGINE_CLI" status'
+                        self.assertEqual(hooks.on_pre_tool({
+                            "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-forge",
+                            "tool_input": {"command": tricky},
+                        }), 0)
+                        forged, _ = core.load_ledger(p)
+                        forged["phases"][0]["status"] = "completed"
+                        forged["active_phase_id"] = None
+                        with core.Lock(p.state_dir):
+                            core.save_ledger(p, forged)
+                        _, dig_tampered = core.load_ledger(p)
+                        self.assertFalse(dig_tampered)  # raw SHA digest looks clean!
+
+                        err_pb = io.StringIO()
+                        with mock.patch.object(sys, "stderr", err_pb):
+                            rc_pb = hooks.on_post_bash({
+                                "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-forge",
+                                "tool_input": {"command": tricky}, "tool_response": {"interrupted": False},
+                            })
+                        self.assertEqual(rc_pb, 2)
+                        self.assertIn("hmac", err_pb.getvalue().lower())
+
+                        # Subsequent Edit, mutating Bash, and TaskCompleted all detect tamper and block!
+                        with mock.patch.object(sys, "stderr", io.StringIO()):
+                            self.assertEqual(hooks.on_pre_tool({
+                                "cwd": d, "tool_name": "Edit",
+                                "tool_input": {"file_path": os.path.join(d, "src", "feature", "ok.py")},
+                            }), 2)
+                            self.assertEqual(hooks.on_pre_tool({
+                                "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-after",
+                                "tool_input": {"command": 'python3 "$PLAN_ENGINE_CLI" link-task P1 99'},
+                            }), 2)
+                            self.assertEqual(hooks.on_task_completed({
+                                "cwd": d, "task_id": "1", "task_subject": "[p2-plan:P1] Feature",
+                            }), 2)
+
+                        # Forged .ledger.last-good.json cannot be laundered via restore-ledger!
+                        rest_cmd = 'python3 "$PLAN_ENGINE_CLI" restore-ledger'
+                        self.assertEqual(hooks.on_pre_tool({
+                            "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-rest",
+                            "tool_input": {"command": rest_cmd},
+                        }), 0)
+                        with contextlib.redirect_stdout(io.StringIO()):
+                            self.assertEqual(cli.main(["restore-ledger", "--cwd", d]), 0)
+                        with mock.patch.object(sys, "stderr", io.StringIO()):
+                            self.assertEqual(hooks.on_post_bash({
+                                "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-rest",
+                                "tool_input": {"command": rest_cmd}, "tool_response": {"interrupted": False},
+                            }), 2)
+            finally:
+                os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
 
 
 def mock_stdin(text):

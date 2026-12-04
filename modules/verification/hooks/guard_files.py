@@ -40,16 +40,27 @@ OPTIN_FILES = {
 }
 OPTIN_DIRS = ("rules/", "scripts/hooks/", ".claude/agents/", ".claude/skills/", ".basedpyright/")
 HOME_PROTECTED = (
-    ".claude/hooks/",
-    ".claude/verify-state/",
+    ".claude/hooks",
+    ".claude/verify-state",
+    ".claude/plan-state",
+    ".claude/.claude-harness-manifest.json",
     ".claude/agents/blind-reviewer.md",
-    ".claude/skills/run-verify-gate/",
-    ".claude/skills/verify-bootstrap/",
-    ".claude/verification-kit/",
+    ".claude/skills/run-verify-gate",
+    ".claude/skills/verify-bootstrap",
+    ".claude/verification-kit",
+    ".local/share/claude-harness",
+    ".local/bin/claude-harness",
 )
 OPTIN_FILES_CF = frozenset(p.casefold() for p in OPTIN_FILES)
 OPTIN_DIRS_CF = tuple(p.casefold() for p in OPTIN_DIRS)
-HOME_PROTECTED_CF = tuple(p.casefold() for p in HOME_PROTECTED)
+
+
+def _expand_home_tilde(path: str, home: str) -> str:
+    if path == "~":
+        return home.rstrip("/") or "/"
+    if path.startswith("~/"):
+        return (home.rstrip("/") or "") + "/" + path[2:]
+    return path
 
 
 def deny(message: str) -> NoReturn:
@@ -87,7 +98,7 @@ def relative_to(path: str, root: str) -> str | None:
 
 
 def check(path: str, root: str, home: str, opted: bool) -> None:
-    p = path.replace("\\", "/")
+    p = _expand_home_tilde(path.replace("\\", "/"), home)
     if "/../" in f"/{p}/":
         deny(f"'{path}' contains '..'. Use a normalized path.")
     rel = relative_to(p, root)
@@ -111,10 +122,18 @@ def check(path: str, root: str, home: str, opted: bool) -> None:
         deny(f"{shown} is inside .git/. Use git commands instead of editing git internals.")
     if anywhere_cf.endswith(("/.claude/settings.json", "/.claude/settings.local.json")):
         deny(f"{shown} is a Claude Code settings file and is human-owned.")
-    home_rel = relative_to(p, home.rstrip("/"))
-    home_rel_cf = home_rel.casefold() if home_rel is not None else None
-    if home_rel_cf is not None and home_rel_cf.startswith(HOME_PROTECTED_CF):
-        deny(f"{shown} {OWNED}")
+    home_clean = home.rstrip("/")
+    home_rel = relative_to(p, home_clean)
+    if home_rel is not None:
+        for prot in HOME_PROTECTED:
+            if relative_to(home_rel, prot) is not None:
+                deny(f"{shown} {OWNED}")
+    plan_state_env = os.environ.get("CLAUDE_PLAN_STATE_HOME", "")
+    if plan_state_env:
+        psh_exp = _expand_home_tilde(plan_state_env.replace("\\", "/"), home_clean)
+        for psh_base in (os.path.abspath(psh_exp), os.path.realpath(psh_exp)):
+            if relative_to(p, psh_base) is not None:
+                deny(f"{shown} is plan-engine state and may only be modified via ledger-cli.py.")
 
     if rel_cf is None:
         return
@@ -138,7 +157,8 @@ def main() -> int:
     check(path, root, home, opted)
 
     # Re-check the symlink-resolved target (or its resolved parent for a new file).
-    absolute = path if os.path.isabs(path) else os.path.join(root, path)
+    expanded = os.path.expanduser(path)
+    absolute = expanded if os.path.isabs(expanded) else os.path.join(root, expanded)
     real_root = os.path.realpath(root)
     real_home = os.path.realpath(home)
     if os.path.lexists(absolute):

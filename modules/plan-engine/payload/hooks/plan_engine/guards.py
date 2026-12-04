@@ -970,6 +970,213 @@ _INPUT_REDIRECTS = frozenset({"<", "<<", "<<-", "<<<"})
 _OUTPUT_REDIRECTS = frozenset({">", ">>", "&>", "&>>", ">|"})
 
 
+SAFE_TICKET_PLUMBING = frozenset({
+    "cd", "pwd", "true", "false", "echo", "printf", "cat", "head", "tail", "wc", "jq", "test", "[", "ls",
+})
+_CLI_SUBCOMMANDS = (
+    "resolve-dir",
+    "status",
+    "detect-baseline",
+    "init",
+    "log-adr",
+    "mark-criterion",
+    "record-verdict",
+    "transition-phase",
+    "deactivate",
+    "ack-reanchor",
+    "link-task",
+    "log-event",
+    "run-checks",
+    "restore-ledger",
+    "hook",
+)
+_READONLY_TICKET_SUBS = frozenset({
+    "resolve-dir", "status", "detect-baseline", "run-checks", "log-event", "ack-reanchor",
+})
+
+
+def _canonical_cli_subcmd(sub: Optional[str]) -> Optional[str]:
+    if not sub:
+        return None
+    if sub in _CLI_SUBCOMMANDS:
+        return sub
+    matches = [name for name in _CLI_SUBCOMMANDS if name.startswith(sub)]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _parse_transition_args(argv: Sequence[str]) -> Tuple[Optional[str], Optional[str]]:
+    """Return (phase_id, target_status) from a sanctioned transition-phase argv."""
+    idx = 1 if argv else 0
+    if argv and _PYTHON_RE.fullmatch(argv[0]):
+        idx = 2
+    # Skip --cwd before subcommand and the subcommand word itself.
+    while idx < len(argv):
+        tok = argv[idx]
+        if not tok.startswith("-"):
+            idx += 1
+            break
+        name, eq, _ = tok.partition("=")
+        if len(name) >= 3 and "--cwd".startswith(name):
+            idx += 1 if eq else 2
+            continue
+        idx += 1
+    phase_id: Optional[str] = None
+    target_status: Optional[str] = None
+    while idx < len(argv):
+        tok = argv[idx]
+        if not tok.startswith("-"):
+            if phase_id is None:
+                phase_id = tok
+            idx += 1
+            continue
+        name, eq, val = tok.partition("=")
+        if len(name) >= 4 and "--status".startswith(name):
+            if eq:
+                target_status = val
+                idx += 1
+            elif idx + 1 < len(argv):
+                target_status = argv[idx + 1]
+                idx += 2
+            else:
+                target_status = "completed"  # fail closed if ambiguous trailing flag
+                idx += 1
+            continue
+        if (len(name) >= 3 and "--cwd".startswith(name)) or (len(name) >= 3 and "--reason".startswith(name)):
+            idx += 1 if eq else 2
+            continue
+        idx += 1
+    return phase_id, target_status
+
+
+def ledger_cli_ticket_info(
+    cmd: str,
+    cwd: str,
+    state_dir: Optional[str],
+    agent_type: str = "",
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """Return (subcmd, transition_target_status, transition_phase) if `cmd` is eligible for a host HMAC ticket.
+
+    Only approves commands containing at least one sanctioned ledger-cli.py / ack-reanchor.sh call
+    and at most harmless plumbing commands (cd/pwd/echo/printf/cat/head/tail/wc/jq/test/[/ls).
+    Rejects substitutions, subshells, assignments/wrappers, non-/dev/null output redirects,
+    mixed mutating+restore/init/deactivate commands, and arbitrary scripts or interpreters.
+    """
+    if not isinstance(cmd, str) or not cmd.strip() or "\0" in cmd:
+        return None, None, None
+    if any(m in cmd for m in ("$(", "`", "<(", ">(")):
+        try:
+            _t, inners = substitutions(cmd, 0, lenient=False)
+        except ValueError:
+            return None, None, None
+        if inners:
+            return None, None, None
+
+    readings: List[Tuple[str, Optional[str], Optional[str]]] = []
+    for comments in (True, False):
+        lexed = lex(cmd, comments=comments)
+        if lexed is None or lexed.ansi_ambiguous:
+            return None, None, None
+        if any(not quoted and ("$" in body or "`" in body) for _d, quoted, body in lexed.heredocs):
+            return None, None, None
+        if any(t.punct and t.value in ("(", ")") for t in lexed.toks):
+            return None, None, None
+        segs = segments(lexed.toks)
+        if not segs:
+            return None, None, None
+
+        cli_calls: List[Tuple[str, List[str]]] = []
+        for seg in segs:
+            if seg.assignments or seg.wrappers or not seg.argv:
+                return None, None, None
+            for (op, target), k in zip(seg.redirects, seg.redirect_kinds):
+                if not target or any(c in "$`" and q in "udl" for c, q in zip(target, k)):
+                    return None, None, None
+                if op in _INPUT_REDIRECTS:
+                    if ".claude/verify-state" in target.lower() or _mentions_protected(target, cwd, state_dir):
+                        return None, None, None
+                    continue
+                if op in (">&", "<&") and (target.isdigit() or target == "-"):
+                    continue
+                if op in _OUTPUT_REDIRECTS and target == "/dev/null":
+                    continue
+                return None, None, None
+
+            kind = sanctioned(seg.argv)
+            if kind is not None:
+                script = 1 if (_PYTHON_RE.fullmatch(seg.argv[0])
+                               or seg.argv[0] in ("bash", "sh", "zsh")) else 0
+                for i, (w, k) in enumerate(zip(seg.argv, seg.argv_kinds)):
+                    if i != script and any(c in "$`" and q in "udl" for c, q in zip(w, k)):
+                        return None, None, None
+                    if ".claude/verify-state" in w.lower():
+                        return None, None, None
+                if kind[0] == "cli":
+                    sub = _canonical_cli_subcmd(kind[1])
+                    if sub is None or sub == "hook":
+                        return None, None, None
+                    if sub == "record-verdict" and agent_type != "phase-verifier":
+                        return None, None, None
+                    cli_calls.append((sub, seg.argv))
+                else:
+                    cli_calls.append(("ack-reanchor", seg.argv))
+                continue
+
+            cmd_word = seg.argv[0]
+            cmd_kind = seg.argv_kinds[0] if seg.argv_kinds else ""
+            if any(c in "$`" and q in "udl" for c, q in zip(cmd_word, cmd_kind)):
+                return None, None, None
+            if "/" in cmd_word or cmd_word not in SAFE_TICKET_PLUMBING:
+                return None, None, None
+            if cmd_word == "cd":
+                if len(seg.argv) > 2:
+                    return None, None, None
+                if len(seg.argv) == 2:
+                    arg = seg.argv[1]
+                    if "`" in arg or "[" in arg:
+                        return None, None, None
+                    if ".claude/verify-state" in arg.lower():
+                        return None, None, None
+                    # Allow literal path or simple "$VAR" / "${VAR}" only
+                    if "$" in arg and not re.fullmatch(r"\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})", arg):
+                        return None, None, None
+            else:
+                for w, k in zip(seg.argv[1:], seg.argv_kinds[1:]):
+                    if any(c in "$`" and q in "udl" for c, q in zip(w, k)):
+                        return None, None, None
+                    if ".claude/verify-state" in w.lower() or _mentions_protected(w, cwd, state_dir):
+                        return None, None, None
+
+        if not cli_calls:
+            return None, None, None
+        mutating = [(s, argv) for s, argv in cli_calls if s not in _READONLY_TICKET_SUBS]
+        if len(mutating) > 1:
+            return None, None, None
+        chosen_sub, chosen_argv = mutating[0] if mutating else cli_calls[-1]
+        if chosen_sub in ("init", "deactivate", "restore-ledger", "record-verdict"):
+            # Do not combine lifecycle/verdict operations with other CLI calls.
+            if len(cli_calls) > 1:
+                return None, None, None
+        t_phase: Optional[str] = None
+        t_status: Optional[str] = None
+        if chosen_sub == "transition-phase":
+            t_phase, t_status = _parse_transition_args(chosen_argv)
+        readings.append((chosen_sub, t_status, t_phase))
+
+    if readings[0] != readings[1]:
+        return None, None, None
+    return readings[0]
+
+
+def ledger_cli_ticket_subcmd(
+    cmd: str,
+    cwd: str,
+    state_dir: Optional[str],
+    agent_type: str = "",
+) -> Optional[str]:
+    sub, _target, _phase = ledger_cli_ticket_info(cmd, cwd, state_dir, agent_type)
+    return sub
+
+
 def sanctioned_command(cmd: str, agent_type: str = "") -> bool:
     """STRICT, for hooks.py's fail-closed path on an internal guard error: True only if EVERY simple
     command of cmd, in both '#' readings, is a sanctioned() ledger-cli / ack-reanchor call, with no
@@ -2804,7 +3011,8 @@ def _check_cli_authority(argv: List[str], cwds: Sequence[Optional[str]]) -> Opti
                 from .ledger import WEAKENING_OPS
                 pfile = resolve(patch_arg, cwd)
                 try:
-                    ops = json.load(open(pfile, encoding="utf-8"))
+                    with open(pfile, encoding="utf-8") as fh:
+                        ops = json.load(fh)
                 except (OSError, ValueError):
                     return ("log-adr with --patch could not be verified at PreToolUse; weakening "
                             "ops require a verified AskUserQuestion answer (do not pass --unverified-verbatim).")
