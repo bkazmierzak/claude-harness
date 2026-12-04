@@ -6,6 +6,7 @@ a root containing the hook's cwd (verifier-bash is always reached).
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib
 import json
@@ -314,7 +315,10 @@ def on_post_compact(data: Dict[str, Any]) -> int:
     summary = data.get("compact_summary") or ""
     anchors = [ctx.ledger["plan_id"], ctx.ledger.get("active_phase_id")]
     anchors += [r.get("id") for r in core.adrs(ctx.proj)[-2:]]
-    missing = [a for a in anchors if a and a not in summary]
+    if ctx.phase is not None:
+        anchors += [p for p in (ctx.phase.get("allowed_paths") or [])[:4] if p]
+        anchors += [a["id"] for a in unpassed(ctx.phase)[:4] if a.get("id")]
+    missing = [a for a in dict.fromkeys(anchors) if a and a not in summary]
     trigger = data.get("trigger") or "auto"
     reason = f"compaction:{trigger}"
     try:
@@ -356,6 +360,12 @@ def on_session_start(data: Dict[str, Any]) -> int:
               f"{core.ack_cmd()} {tok}")
     else:
         print("Re-anchor: not required.")
+    if data.get("source") == "clear" and os.environ.get("CLAUDE_CODE_TASK_LIST_ID") != ctx.ledger.get("plan_id"):
+        print(
+            f"Note: CLAUDE_CODE_TASK_LIST_ID != {ctx.ledger.get('plan_id')}; if /clear reset native Tasks, "
+            f"re-mirror remaining phases (TaskCreate '[{ctx.ledger.get('plan_id')}:<Pn>] <title>', "
+            f"`{core.cli_cmd()} link-task`, addBlockedBy)."
+        )
     return 0
 
 
@@ -428,6 +438,32 @@ def on_capture_answers(data: Dict[str, Any]) -> int:
 
 
 # ---------------------------------------------------------------- tool guard
+
+def _is_readonly_bash(cmd: str, cwd: str) -> bool:
+    """True only for strictly read-only inspection commands (no $TMPDIR writes, no CLI calls)."""
+    from . import guards
+
+    if guards.verifier_check(cmd, [], cwd, None) is not None:
+        return False
+
+    def _contains_sanctioned_cli(text: str, depth: int) -> bool:
+        try:
+            _clean, inners = guards.substitutions(text, depth, lenient=False)
+        except ValueError:
+            return True
+        for body in inners:
+            if _contains_sanctioned_cli(body, depth + 1):
+                return True
+        lexed = guards.lex(text, comments=False)
+        if lexed is None:
+            return True
+        for seg in guards.segments(lexed.toks):
+            if guards.sanctioned(seg.argv) is not None:
+                return True
+        return False
+
+    return not _contains_sanctioned_cli(cmd, 0)
+
 
 def _issue_cli_ticket_if_eligible(
     ctx: Ctx,
@@ -538,7 +574,8 @@ def on_pre_tool(data: Dict[str, Any]) -> int:
     if tool == "Bash":
         cmd = ti.get("command") or ""
         if agent == "phase-verifier":
-            reason = guards.verifier_check(cmd, declared_commands(ctx.ledger), cwd, plan_root)
+            declared = [] if ctx.tampered else declared_commands(ctx.ledger)
+            reason = guards.verifier_check(cmd, declared, cwd, plan_root)
             if reason:
                 return block(ctx, "pre-tool", f"Blocked (phase-verifier is read-only): {reason}")
         scope = (plan_root, ctx.phase.get("allowed_paths", []), data.get("scratchpad_dir")) if strict else None
@@ -549,13 +586,28 @@ def on_pre_tool(data: Dict[str, Any]) -> int:
         subcmd, target_status, target_phase = guards.ledger_cli_ticket_info(
             cmd, cwd, proj.state_dir, agent
         )
-        if ctx.tampered and subcmd not in ("restore-ledger", "status", "resolve-dir"):
-            return block(
-                ctx,
-                "pre-tool",
-                "Blocked: plan-ledger.json failed integrity/HMAC verification (modified outside "
-                f"ledger-cli.py). Run `{core.cli_cmd()} restore-ledger` before running commands.",
-            )
+        if ctx.tampered:
+            if subcmd not in ("restore-ledger", "status", "resolve-dir") and not (
+                subcmd is None and _is_readonly_bash(cmd, cwd)
+            ):
+                return block(
+                    ctx,
+                    "pre-tool",
+                    "Blocked: plan-ledger.json failed integrity/HMAC verification (modified outside "
+                    f"ledger-cli.py). Run `{core.cli_cmd()} restore-ledger` before running commands.",
+                )
+        elif ctx.reanchor:
+            if subcmd not in ("ack-reanchor", "status", "resolve-dir") and not (
+                subcmd is None and _is_readonly_bash(cmd, cwd)
+            ):
+                return block(
+                    ctx,
+                    "pre-tool",
+                    "Blocked: Context compaction or a major requirement shift occurred. Read "
+                    f"`{proj.path(core.CHECKPOINT)}` and run `{core.cli_cmd()} ack-reanchor --token <TOKEN>` "
+                    f"(or `{core.ack_cmd()} <TOKEN>`) before modifying code or running commands. "
+                    "The REANCHOR-TOKEN is in that file.",
+                )
         if subcmd is not None:
             blocked = _issue_cli_ticket_if_eligible(
                 ctx, data, cmd, cwd, agent, subcmd, target_status, target_phase
@@ -855,22 +907,18 @@ def on_task_completed(data: Dict[str, Any]) -> int:
         ok, fp, results = False, "unavailable", []
         failures = [f"the completion gate raised an internal error ({type(exc).__name__}: {exc}); "
                     "fix the plan state and retry"]
-    try:
+    with contextlib.suppress(Exception):
         core.log(ctx.proj, "gate_result", phase_id=phase["id"], ok=ok, fingerprint=fp,
                  failures=[f[:500] for f in failures],
                  results=[{k: r.get(k) for k in ("label", "cmd", "exit", "seconds", "output_sha256")}
                           for r in results])
-    except Exception:  # noqa: BLE001 - logging must not decide the outcome
-        pass
     if not ok:
         try:
             _report_failed_gate(ctx.proj, phase["id"], task_id, key, failures)
         except Exception as exc:  # noqa: BLE001 - a failed gate blocks even if reporting breaks
-            try:
+            with contextlib.suppress(Exception):
                 print(f"Blocked: {phase['id']} completion gate failed (strike counter unavailable: "
                       f"{type(exc).__name__}):\n- " + "\n- ".join(failures), file=sys.stderr)
-            except Exception:  # noqa: BLE001
-                pass
         return 2
     _clear_strikes(ctx.proj, key)
     core.log(ctx.proj, "gate_pass", phase_id=phase["id"], fingerprint=fp,
@@ -888,10 +936,8 @@ def _report_failed_gate(proj: Project, phase_id: str, task_id: str, key: str,
                 f"{STRIKE_LIMIT}-strike limit is reached). ESCALATION: stop retrying; end your turn "
                 "and ask the user how to proceed. The task stays open and the ledger will not "
                 "advance until the gate passes. Failures:")
-        try:
+        with contextlib.suppress(Exception):
             core.log(proj, "gate_strike_limit", phase_id=phase_id, task_id=task_id, attempts=attempt)
-        except Exception:  # noqa: BLE001 - logging must not decide the outcome
-            pass
     print(head + "\n- " + "\n- ".join(failures), file=sys.stderr)
 
 
@@ -928,13 +974,11 @@ def _bump_strikes(proj: Project, key: str) -> int:
 
 
 def _clear_strikes(proj: Project, key: str) -> None:
-    try:
+    with contextlib.suppress(Exception):
         with core.Lock(proj.state_dir, timeout=5):
             counters = core.retries(proj)
             if counters.pop(key, None) is not None:
                 core.set_retries(proj, counters)
-    except Exception:  # noqa: BLE001 - clearing is best effort; the gate already passed
-        pass
 
 
 def _sentences(msg: str) -> List[str]:

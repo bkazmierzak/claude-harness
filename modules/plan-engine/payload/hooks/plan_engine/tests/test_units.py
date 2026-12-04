@@ -2838,7 +2838,6 @@ class TestGroup4GuardsAndAuthority(unittest.TestCase):
                     {"op": "expand_allowed_paths", "phase": "P1", "paths": ["*"]},
                     {"op": "retire_invariant", "id": "INV-01"},
                     {"op": "amend_invariant", "id": "INV-01", "rule": "weakened"},
-                    {"op": "allow_test_changes", "phase": "P1", "paths": ["tests/"]},
                 ):
                     w(patch_file, json.dumps([op]))
                     rc, _, err = run_cli(
@@ -2859,6 +2858,27 @@ class TestGroup4GuardsAndAuthority(unittest.TestCase):
                                            f'--patch {patch_file}'
                             },
                         }), 2, op)
+
+                w(patch_file, json.dumps([{"op": "allow_test_changes", "phase": "P1", "paths": ["tests/"]}]))
+                rc, _, err = run_cli(
+                    "log-adr", "--trigger", "human_decision",
+                    "--disposition", "ABSORB_INTO_CURRENT_PHASE",
+                    "--summary", "unverified allow_test_changes", "--excerpt-stdin",
+                    "--unverified-verbatim", "--source", "u", "--patch", patch_file,
+                    stdin_text="some unverified note",
+                )
+                self.assertEqual(rc, 1)
+                self.assertIn("AskUserQuestion", err)
+                with mock.patch.object(sys, "stderr", io.StringIO()):
+                    self.assertEqual(hooks.on_pre_tool({
+                        "cwd": d, "tool_name": "Bash",
+                        "tool_input": {
+                            "command": f'python3 "$PLAN_ENGINE_CLI" log-adr --trigger human_decision '
+                                       f'--disposition ABSORB_INTO_CURRENT_PHASE --summary w '
+                                       f'--excerpt-stdin --unverified-verbatim --source u '
+                                       f'--patch {patch_file}'
+                        },
+                    }), 2)
 
                 # Gap (a): empty AskUserQuestion answer never exposes question text or authorizes.
                 hooks.on_capture_answers({
@@ -3567,6 +3587,464 @@ class TestPhase2ContainmentAndHmac(unittest.TestCase):
                 self.assertEqual(r_edit.returncode, 0, r_edit.stderr)
             finally:
                 os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
+
+
+class TestPhase3Features(unittest.TestCase):
+    """Phase 3 TDD tests: single-session next_step, tiered WEAKENING_OPS, Bash reanchor/tamper,
+    and rejected_hypothesis + expanded post_compact_audit."""
+
+    def setUp(self):
+        _isolate_git_config(self)
+
+    def _init_git_repo(self, root, plan_home, *, pre_prompts=None):
+        import contextlib
+        import io
+        subprocess.run(["git", "-C", root, "init", "-q", "-b", "main"], check=True)
+        subprocess.run(["git", "-C", root, "config", "user.name", "t"], check=True)
+        subprocess.run(["git", "-C", root, "config", "user.email", "t@e"], check=True)
+        os.makedirs(os.path.join(root, "src", "feature"), exist_ok=True)
+        os.makedirs(os.path.join(root, "tests"), exist_ok=True)
+        w(os.path.join(root, "src", "feature", "a.py"), "x = 1\n")
+        w(os.path.join(root, "tests", "test_slug.py"), "def test_ok():\n    assert 1 == 1\n")
+        subprocess.run(["git", "-C", root, "add", "-A"], check=True)
+        subprocess.run(["git", "-C", root, "commit", "-qm", "init"], check=True)
+
+        p = core.Project(root)
+        if pre_prompts:
+            for item in pre_prompts:
+                core.append_prompt(p.path(core.PROMPTS_LOG), item)
+
+        spec = {
+            "plan_id": "p3-plan",
+            "title": "Phase 3 Plan",
+            "global_invariants": [{"id": "INV-01", "rule": "API stays intact.", "check_cmd": "true"}],
+            "baseline_regression_commands": ["true"],
+            "phases": [
+                {
+                    "id": "P1",
+                    "title": "Feature",
+                    "allowed_paths": ["src/feature/", "tests/"],
+                    "acceptance_criteria": [
+                        {"id": "P1-AC1", "description": "feature test", "verify_cmd": "true"},
+                        {"id": "P1-AC2", "description": "second check", "verify_cmd": "true"},
+                    ],
+                },
+                {
+                    "id": "P2",
+                    "title": "Docs",
+                    "blocked_by": ["P1"],
+                    "allowed_paths": ["docs/"],
+                    "acceptance_criteria": [
+                        {"id": "P2-AC1", "description": "docs exist", "verify_cmd": None},
+                    ],
+                },
+            ],
+        }
+        sp = os.path.join(plan_home, "spec.json")
+        w(sp, json.dumps(spec))
+        from plan_engine import cli
+        so, se = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(so), contextlib.redirect_stderr(se):
+            self.assertEqual(cli.main(["init", "--spec", sp, "--cwd", root]), 0, se.getvalue())
+        init_out = json.loads(so.getvalue())
+        return p, init_out
+
+    def test_single_session_next_step_init_and_clear_session_start(self):
+        import contextlib
+        import io
+        from plan_engine import cli
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
+            d, h = os.path.realpath(d), os.path.realpath(h)
+            with mock.patch.dict(
+                os.environ,
+                {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h, "PLAN_ENGINE_CLI": core.CLI_PATH},
+                clear=False,
+            ):
+                os.environ.pop("CLAUDE_CODE_TASK_LIST_ID", None)
+                p, init_out = self._init_git_repo(d, h)
+                self.assertNotIn("Ask the user to relaunch", init_out.get("next", ""))
+                self.assertIn("Mirror phases", init_out.get("next", ""))
+
+                led, _ = core.load_ledger(p)
+                step_mirror = render.next_step(p, led, False, None)
+                self.assertIn("Mirror phases", step_mirror)
+                self.assertNotIn("Task list not bound", step_mirror)
+                self.assertIn("CLAUDE_CODE_TASK_LIST_ID", step_mirror)
+
+                # Once phases are linked, next_step advances to transition-phase P1 --status in_progress
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(cli.main(["link-task", "P1", "1", "--cwd", d]), 0)
+                    self.assertEqual(cli.main(["link-task", "P2", "2", "--cwd", d]), 0)
+                led, _ = core.load_ledger(p)
+                step_start = render.next_step(p, led, False, None)
+                self.assertIn("transition-phase P1 --status in_progress", step_start)
+                self.assertNotIn("Task list not bound", step_start)
+
+                # When CLAUDE_CODE_TASK_LIST_ID is set, optional unset note is omitted
+                with mock.patch.dict(os.environ, {"CLAUDE_CODE_TASK_LIST_ID": "p3-plan"}):
+                    self.assertNotIn("CLAUDE_CODE_TASK_LIST_ID", render.next_step(p, led, False, None))
+
+                # SessionStart on source="clear" with CLAUDE_CODE_TASK_LIST_ID != plan_id reminds to re-mirror
+                out_clear = io.StringIO()
+                with contextlib.redirect_stdout(out_clear):
+                    self.assertEqual(hooks.on_session_start({"cwd": d, "source": "clear", "session_id": "s1"}), 0)
+                self.assertIn("re-mirror", out_clear.getvalue().lower())
+
+                out_compact = io.StringIO()
+                with contextlib.redirect_stdout(out_compact):
+                    self.assertEqual(hooks.on_session_start({"cwd": d, "source": "compact", "session_id": "s1"}), 0)
+                self.assertNotIn("re-mirror", out_compact.getvalue().lower())
+
+    def test_tiered_weakening_ops_and_init_prompt_seq(self):
+        import contextlib
+        import io
+        from plan_engine import cli
+        self.assertEqual(
+            ledger.TIER1_USER_PROMPT_OPS,
+            frozenset({"expand_allowed_paths", "amend_criterion", "allow_test_changes"}),
+        )
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
+            d, h = os.path.realpath(d), os.path.realpath(h)
+            with mock.patch.dict(
+                os.environ,
+                {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h, "PLAN_ENGINE_CLI": core.CLI_PATH},
+                clear=False,
+            ):
+                p, _ = self._init_git_repo(
+                    d,
+                    h,
+                    pre_prompts=[
+                        {"ts": "2026-01-01T00:00:00Z", "source": "user_prompt", "text": "Build feature"},
+                        {"ts": "2026-01-01T00:01:00Z", "source": "user_prompt", "text": "Start /plan-init"},
+                    ],
+                )
+                led, _ = core.load_ledger(p)
+                self.assertEqual(led.get("init_prompt_seq"), 2)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(cli.main(["transition-phase", "P1", "--status", "in_progress", "--cwd", d]), 0)
+
+                def run_cli(*argv, stdin_text=""):
+                    so, se = io.StringIO(), io.StringIO()
+                    with mock.patch.object(sys, "stdin", io.StringIO(stdin_text)), \
+                            contextlib.redirect_stdout(so), contextlib.redirect_stderr(se):
+                        rc = cli.main(["--cwd", d, *argv])
+                    return rc, so.getvalue(), se.getvalue()
+
+                patch_file = os.path.join(h, "patch.json")
+
+                # Pre-init user_prompt (seq <= init_prompt_seq) MUST be rejected for Tier 1 ops
+                for op in (
+                    {"op": "expand_allowed_paths", "phase": "P1", "paths": ["src/extra/"]},
+                    {"op": "allow_test_changes", "phase": "P1", "paths": ["tests/"]},
+                    {"op": "amend_criterion", "phase": "P1", "id": "P1-AC1", "verify_cmd": "pytest tests/test_slug.py"},
+                ):
+                    w(patch_file, json.dumps([op]))
+                    rc, _, err = run_cli(
+                        "log-adr", "--trigger", "human_decision",
+                        "--disposition", "ABSORB_INTO_CURRENT_PHASE",
+                        "--summary", "pre-init", "--prompt", "2", "--patch", patch_file,
+                    )
+                    self.assertEqual(rc, 1, op)
+                    self.assertIn("AskUserQuestion", err)
+
+                # Capture a post-init user_prompt (seq == 3 > 2)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    hooks.on_prompt_submit({
+                        "cwd": d, "session_id": "s1",
+                        "prompt": "Also cover src/extra/, allow test updates, and run pytest tests/test_slug.py.",
+                    })
+
+                # Tier 1 valid ops authorized by post-init user_prompt
+                for op in (
+                    {"op": "expand_allowed_paths", "phase": "P1", "paths": ["src/extra/"]},
+                    {"op": "allow_test_changes", "phase": "P1", "paths": ["tests/test_slug.py"]},
+                    {"op": "amend_criterion", "phase": "P1", "id": "P1-AC1", "verify_cmd": "pytest tests/test_slug.py"},
+                    {"op": "amend_criterion", "phase": "P1", "id": "P1-AC2", "description": "clarified check"},
+                ):
+                    w(patch_file, json.dumps([op]))
+                    rc, _, err = run_cli(
+                        "log-adr", "--trigger", "human_decision",
+                        "--disposition", "ABSORB_INTO_CURRENT_PHASE",
+                        "--summary", "tier1 ok", "--prompt", "latest", "--patch", patch_file,
+                    )
+                    self.assertEqual(rc, 0, (op, err))
+
+                led_after, _ = core.load_ledger(p)
+                p1 = ledger.find_phase(led_after, "P1")
+                self.assertIn("src/extra/", p1["allowed_paths"])
+                self.assertIn("tests/test_slug.py", p1["test_change_allowlist"])
+                self.assertEqual(p1["acceptance_criteria"][0]["verify_cmd"], "pytest tests/test_slug.py")
+                self.assertEqual(p1["acceptance_criteria"][1]["description"], "clarified check")
+
+                # Rejected without AskUserQuestion even with post-init user_prompt:
+                # 1) Bare root wildcards in expand_allowed_paths
+                for bad_path in ("*", "**", "./*", "**/*", ".", "./", "/"):
+                    w(patch_file, json.dumps([{"op": "expand_allowed_paths", "phase": "P1", "paths": [bad_path]}]))
+                    rc, _, err = run_cli(
+                        "log-adr", "--trigger", "human_decision",
+                        "--disposition", "ABSORB_INTO_CURRENT_PHASE",
+                        "--summary", "wildcard", "--prompt", "latest", "--patch", patch_file,
+                    )
+                    self.assertEqual(rc, 1, bad_path)
+                    self.assertIn("AskUserQuestion", err)
+
+                # 2) Trivial / empty no-op verify_cmd in amend_criterion
+                for bad_vc in (
+                    None, "", "   ", "true", ":", "/bin/true", "/usr/bin/true",
+                    "echo ok", "printf ok", "pytest || true", "pytest; (true)",
+                    "bash -ec 'true'", "sh -c ':'",
+                ):
+                    w(patch_file, json.dumps([{"op": "amend_criterion", "phase": "P1", "id": "P1-AC1", "verify_cmd": bad_vc}]))
+                    rc, _, err = run_cli(
+                        "log-adr", "--trigger", "human_decision",
+                        "--disposition", "ABSORB_INTO_CURRENT_PHASE",
+                        "--summary", "trivial verify", "--prompt", "latest", "--patch", patch_file,
+                    )
+                    self.assertEqual(rc, 1, repr(bad_vc))
+                    self.assertIn("AskUserQuestion", err)
+
+                # 3) Tier 2 ops (retire_criterion, retire_invariant, amend_invariant) still require AskUserQuestion
+                for trigger, op in (
+                    ("scope_change", {"op": "retire_criterion", "phase": "P1", "id": "P1-AC1"}),
+                    ("invariant_amendment", {"op": "retire_invariant", "id": "INV-01"}),
+                    ("invariant_amendment", {"op": "amend_invariant", "id": "INV-01", "rule": "weakened"}),
+                ):
+                    w(patch_file, json.dumps([op]))
+                    rc, _, err = run_cli(
+                        "log-adr", "--trigger", trigger,
+                        "--disposition", "ABSORB_INTO_CURRENT_PHASE",
+                        "--summary", "tier2", "--prompt", "latest", "--patch", patch_file,
+                    )
+                    self.assertEqual(rc, 1, op)
+                    self.assertIn("AskUserQuestion", err)
+
+                # 4) --unverified-verbatim NEVER authorizes Tier 1 ops; deactivate --abandon still requires AUQ
+                w(patch_file, json.dumps([{"op": "expand_allowed_paths", "phase": "P1", "paths": ["src/extra2/"]}]))
+                rc, _, _ = run_cli(
+                    "log-adr", "--trigger", "human_decision",
+                    "--disposition", "ABSORB_INTO_CURRENT_PHASE",
+                    "--summary", "unverified", "--excerpt-stdin", "--unverified-verbatim",
+                    "--source", "chat", "--patch", patch_file, stdin_text="some text",
+                )
+                self.assertEqual(rc, 1)
+                rc, _, _ = run_cli("deactivate", "--abandon", "--reason", "stop", "--prompt", "latest")
+                self.assertEqual(rc, 1)
+
+    def test_bash_enforces_reanchor_and_tamper_with_hmac_tickets(self):
+        import contextlib
+        import io
+        import re
+        from plan_engine import cli
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
+            d, h = os.path.realpath(d), os.path.realpath(h)
+            with mock.patch.dict(
+                os.environ,
+                {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h, "PLAN_ENGINE_CLI": core.CLI_PATH},
+                clear=False,
+            ):
+                p, _ = self._init_git_repo(d, h)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(cli.main(["transition-phase", "P1", "--status", "in_progress", "--cwd", d]), 0)
+                hs = core.harness_state()
+                hs.sign_ledger_host(h, p.state_dir, core.read_ledger_bytes(p))
+
+                # 1) Trigger .needs-reanchor via PostCompact
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(hooks.on_post_compact({"cwd": d, "trigger": "auto", "compact_summary": ""}), 0)
+                cp_text = r(p.path(core.CHECKPOINT))
+                tok = re.search(r"REANCHOR-TOKEN:\s*([0-9a-f]{8})", cp_text).group(1)
+
+                # Mutating Bash & CLI writes & $TMPDIR writes & verdict/checks blocked during .needs-reanchor
+                for bad_cmd, agent in (
+                    ("echo x > src/feature/a.py", ""),
+                    ('echo x > "$TMPDIR/reanchor-out.txt"', ""),
+                    ('mkdir -p "$TMPDIR/reanchor-dir"', ""),
+                    ("python3 -c 'print(1)'", ""),
+                    ('python3 "$PLAN_ENGINE_CLI" mark-criterion P1-AC1', ""),
+                    ('python3 "$PLAN_ENGINE_CLI" transition-phase P1 --status awaiting_verification', ""),
+                    ('python3 "$PLAN_ENGINE_CLI" run-checks --phase P1', ""),
+                    ('python3 "$PLAN_ENGINE_CLI" record-verdict', "phase-verifier"),
+                ):
+                    err = io.StringIO()
+                    with mock.patch.object(sys, "stderr", err):
+                        rc = hooks.on_pre_tool({
+                            "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-bad-reanchor",
+                            "agent_type": agent, "tool_input": {"command": bad_cmd},
+                        })
+                    self.assertEqual(rc, 2, bad_cmd)
+                    self.assertIn("ack-reanchor", err.getvalue())
+
+                # Safe read-only inspection & status/resolve-dir allowed during .needs-reanchor
+                for ok_cmd in (
+                    'python3 "$PLAN_ENGINE_CLI" status',
+                    'python3 "$PLAN_ENGINE_CLI" resolve-dir',
+                    f"cat {p.path(core.CHECKPOINT)}",
+                    "cat reconcile-checkpoint.md",
+                    "git status",
+                    "git diff",
+                ):
+                    self.assertEqual(hooks.on_pre_tool({
+                        "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-ok-reanchor",
+                        "tool_input": {"command": ok_cmd},
+                    }), 0, ok_cmd)
+
+                # ack-reanchor.sh <TOKEN> allowed and gets HMAC ticket
+                ack_sh_cmd = f'bash "{core.ACK_PATH}" {tok}'
+                self.assertEqual(hooks.on_pre_tool({
+                    "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-ack-sh",
+                    "tool_input": {"command": ack_sh_cmd},
+                }), 0)
+                self.assertIsNotNone(hs.get_ticket(h, p.state_dir, "tuid:tu-ack-sh"))
+
+                # python3 "$PLAN_ENGINE_CLI" ack-reanchor --token <TOKEN> allowed, gets ticket, clears reanchor, passes post-bash
+                ack_cli_cmd = f'python3 "$PLAN_ENGINE_CLI" ack-reanchor --token {tok}'
+                self.assertEqual(hooks.on_pre_tool({
+                    "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-ack-cli",
+                    "tool_input": {"command": ack_cli_cmd},
+                }), 0)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(cli.main(["ack-reanchor", "--token", tok, "--cwd", d]), 0)
+                self.assertEqual(hooks.on_post_bash({
+                    "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-ack-cli",
+                    "tool_input": {"command": ack_cli_cmd}, "tool_response": {"exitCode": 0},
+                }), 0)
+                self.assertIsNone(core.reanchor_state(p))
+
+                # 2) Tamper plan-ledger.json out-of-band (ctx.tampered = True)
+                raw = core.read_json(p.path(core.LEDGER))
+                raw["phases"][0]["acceptance_criteria"][0]["passes"] = True
+                raw["phases"][0]["acceptance_criteria"][0]["verify_cmd"] = "python3 -c 'print(1)'"
+                w(p.path(core.LEDGER), json.dumps(raw, indent=2) + "\n")
+
+                # Mutating Bash, non-recovery CLI, ack-reanchor, and tampered declared commands blocked
+                for bad_cmd, agent in (
+                    ("echo x > src/feature/a.py", ""),
+                    ("cp src/feature/a.py src/feature/b.py", ""),
+                    ("rm -f src/feature/a.py", ""),
+                    ("python3 -c 'print(1)'", ""),
+                    ("python3 -c 'print(1)'", "phase-verifier"),
+                    ('python3 "$PLAN_ENGINE_CLI" mark-criterion P1-AC1', ""),
+                    ('python3 "$PLAN_ENGINE_CLI" transition-phase P1 --status awaiting_verification', ""),
+                    ('python3 "$PLAN_ENGINE_CLI" ack-reanchor --token deadbeef', ""),
+                ):
+                    err = io.StringIO()
+                    with mock.patch.object(sys, "stderr", err):
+                        rc = hooks.on_pre_tool({
+                            "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-bad-tamper",
+                            "agent_type": agent, "tool_input": {"command": bad_cmd},
+                        })
+                    self.assertEqual(rc, 2, (agent, bad_cmd))
+                    if agent != "phase-verifier":
+                        self.assertIn("restore-ledger", err.getvalue())
+
+                # Safe read-only inspection & status/resolve-dir allowed during ctx.tampered
+                for ok_cmd in (
+                    'python3 "$PLAN_ENGINE_CLI" status',
+                    'python3 "$PLAN_ENGINE_CLI" resolve-dir',
+                    "cat reconcile-checkpoint.md",
+                    "git status",
+                    "git diff",
+                ):
+                    self.assertEqual(hooks.on_pre_tool({
+                        "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-ok-tamper",
+                        "tool_input": {"command": ok_cmd},
+                    }), 0, ok_cmd)
+
+                # restore-ledger allowed, gets HMAC ticket, restores + re-seals cleanly on post-bash
+                rest_cmd = 'python3 "$PLAN_ENGINE_CLI" restore-ledger'
+                self.assertEqual(hooks.on_pre_tool({
+                    "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-restore",
+                    "tool_input": {"command": rest_cmd},
+                }), 0)
+                self.assertIsNotNone(hs.get_ticket(h, p.state_dir, "tuid:tu-restore"))
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(cli.main(["restore-ledger", "--cwd", d]), 0)
+                self.assertEqual(hooks.on_post_bash({
+                    "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-restore",
+                    "tool_input": {"command": rest_cmd}, "tool_response": {"exitCode": 0},
+                }), 0)
+                self.assertTrue(hs.verify_ledger_hmac(h, p.state_dir, core.read_ledger_bytes(p)))
+                # Subsequent write unblocked
+                self.assertEqual(hooks.on_pre_tool({
+                    "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-after",
+                    "tool_input": {"command": "echo x > src/feature/a.py"},
+                }), 0)
+
+    def test_checkpoint_rejected_hypotheses_and_expanded_post_compact_audit(self):
+        import io
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
+            d, h = os.path.realpath(d), os.path.realpath(h)
+            with mock.patch.dict(
+                os.environ,
+                {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h, "PLAN_ENGINE_CLI": core.CLI_PATH},
+                clear=False,
+            ):
+                p, _ = self._init_git_repo(d, h)
+                led, _ = core.load_ledger(p)
+                led["phases"][0]["status"] = "in_progress"
+                led["phases"][0]["allowed_paths"] = ["src/feature/", "tests/", "lib/", "cfg/", "extra/"]
+                led["phases"][0]["acceptance_criteria"] = [
+                    {"id": f"P1-AC{i}", "description": f"crit {i}", "verify_cmd": "true",
+                     "passes": False, "manual": False, "retired_by": None}
+                    for i in range(1, 6)
+                ]
+                with core.Lock(p.state_dir):
+                    core.save_ledger(p, led)
+
+                # Without rejected hypotheses, section is absent
+                cp0 = render.checkpoint(p, led)
+                self.assertNotIn("## Rejected hypotheses (do not repeat)", cp0)
+
+                # Log 7 rejected_hypothesis records; only last 5 appear, within CHECKPOINT_MAX = 5500
+                for idx in range(1, 8):
+                    core.log(p, "rejected_hypothesis", phase_id="P1", text=f"hyp-{idx}: tried wrong approach")
+                cp = render.checkpoint(p, led)
+                self.assertLessEqual(render.blen(cp), render.CHECKPOINT_MAX)
+                self.assertIn("## Rejected hypotheses (do not repeat)", cp)
+                self.assertNotIn("hyp-1:", cp)
+                self.assertNotIn("hyp-2:", cp)
+                for idx in range(3, 8):
+                    self.assertIn(f"hyp-{idx}:", cp)
+
+                # Stress budget with 40 long invariants: rejected section still fits and stays <= 5500
+                led_stress = copy.deepcopy(led)
+                led_stress["global_invariants"] = [
+                    {"id": f"INV-{i:02d}", "rule": "long invariant text " * 25, "check_cmd": None, "retired_by": None}
+                    for i in range(1, 41)
+                ]
+                cp_stress = render.checkpoint(p, led_stress)
+                self.assertLessEqual(render.blen(cp_stress), render.CHECKPOINT_MAX)
+                self.assertIn("## Rejected hypotheses (do not repeat)", cp_stress)
+
+                # preserve_block includes active allowed_paths (up to 4)
+                pb = render.preserve_block(p, led)
+                self.assertIn("src/feature/", pb)
+                self.assertIn("P1-AC1", pb)
+
+                # on_post_compact checks allowed_paths (up to 4) and unpassed AC IDs (up to 4)
+                with mock.patch.object(sys, "stdout", io.StringIO()):
+                    self.assertEqual(hooks.on_post_compact({
+                        "cwd": d, "trigger": "auto",
+                        "compact_summary": "Plan p3-plan active phase P1",
+                    }), 0)
+                audits = [rec for rec in core.progress(p) if rec.get("type") == "post_compact_audit"]
+                missing = audits[-1]["missing_anchors"]
+                for expected_missing in ("src/feature/", "tests/", "lib/", "cfg/", "P1-AC1", "P1-AC2", "P1-AC3", "P1-AC4"):
+                    self.assertIn(expected_missing, missing)
+                self.assertNotIn("extra/", missing)
+                self.assertNotIn("P1-AC5", missing)
+
+                # Faithful summary containing all anchors clears missing_anchors
+                with mock.patch.object(sys, "stdout", io.StringIO()):
+                    self.assertEqual(hooks.on_post_compact({
+                        "cwd": d, "trigger": "manual",
+                        "compact_summary": (
+                            "Plan p3-plan, phase P1, scope src/feature/ tests/ lib/ cfg/, "
+                            "criteria P1-AC1 P1-AC2 P1-AC3 P1-AC4"
+                        ),
+                    }), 0)
+                audits2 = [rec for rec in core.progress(p) if rec.get("type") == "post_compact_audit"]
+                self.assertEqual(audits2[-1]["missing_anchors"], [])
 
 
 def mock_stdin(text):

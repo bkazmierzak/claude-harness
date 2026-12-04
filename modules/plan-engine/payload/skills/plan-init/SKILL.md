@@ -35,33 +35,25 @@ examples: `~/.claude/plan-state/plan-ledger.schema.json`.
 4. Run `ledger-cli init --spec <file> --dry-run` and fix every validation error.
 5. Run `ledger-cli init --spec <file>`. The plan is now active and the hooks enforce it in this
    project.
-6. **Bind the task list.** Show the user the printed `launch_command`, for example:
-   `CLAUDE_CODE_TASK_LIST_ID=<plan_id> claude --settings '{"idleCompaction":false}'`.
-   - Ask them to exit and relaunch Claude Code in this project with it.
-   - Claude must not write `.claude/settings.local.json` (human-owned). If the user prefers that
-     file, they apply the printed snippet themselves.
-   - Stop here.
-
-## B. After the relaunch (the SessionStart checkpoint's "Next step" points here)
-
-7. Run `ledger-cli status` and confirm the next step no longer reports a task-list mismatch.
-8. **Mirror the phases** in topological order:
+   *(Optional: only if the user wants native Claude Tasks persisted across `/clear` or a new
+   terminal session, share the printed `CLAUDE_CODE_TASK_LIST_ID=<plan_id> claude --settings '{"idleCompaction":false}'` command; Claude must not write `.claude/settings.local.json`.)*
+6. **Mirror the phases** directly in the current session (topological order):
    1. `TaskCreate` with subject `[<plan_id>:<Pn>] <title>` and a description listing
       `allowed_paths` and the AC IDs.
    2. `ledger-cli link-task <Pn> <task_id>`.
    3. `TaskUpdate` with `addBlockedBy` set to the task IDs of the phase's `blocked_by`.
 
    The subject tag is how the TaskCompleted gate recognises a phase; keep it exact.
-9. **Start.** Run `ledger-cli transition-phase P1 --status in_progress`. It needs a clean tree;
-   ask the user to commit or stash unrelated work if it is dirty.
-10. **Orchestrate each phase.** The main session stays a thin orchestrator:
-    1. dispatch `@agent-phase-implementer` with "Implement <Pn>";
-    2. read its receipt; route `scope_requests` through /plan-triage;
-    3. `ledger-cli transition-phase <Pn> --status awaiting_verification`;
-    4. dispatch `@agent-phase-verifier` with **only** "Verify <Pn>";
-    5. on FAIL, send the counterexamples to a fresh implementer, then re-verify;
-    6. on PASS, `TaskUpdate <task_id> status=completed` (the gate re-runs every check);
-    7. `ledger-cli transition-phase <Pn> --status completed`, which auto-commits
-       `plan(<plan_id>): <Pn> <title>`; never push.
-11. When `active_phase_id` becomes null, run `ledger-cli deactivate` and tell the user they can
-    relaunch with plain `claude`.
+7. **Start.** Run `ledger-cli transition-phase P1 --status in_progress` immediately in this
+   session. It needs a clean tree; ask the user to commit or stash unrelated work if it is dirty.
+8. **Orchestrate each phase.** The main session stays a thin orchestrator:
+   1. dispatch `@agent-phase-implementer` with "Implement <Pn>";
+   2. read its receipt; route `scope_requests` through /plan-triage;
+   3. `ledger-cli transition-phase <Pn> --status awaiting_verification`;
+   4. dispatch `@agent-phase-verifier` with **only** "Verify <Pn>";
+   5. on FAIL, send the counterexamples to a fresh implementer, then re-verify;
+   6. on PASS, `TaskUpdate <task_id> status=completed` (the gate re-runs every check);
+   7. `ledger-cli transition-phase <Pn> --status completed`, which auto-commits
+      `plan(<plan_id>): <Pn> <title>`; never push.
+9. When `active_phase_id` becomes null, run `ledger-cli deactivate` (if the user launched with
+   `CLAUDE_CODE_TASK_LIST_ID`, tell them they can return to plain `claude`).

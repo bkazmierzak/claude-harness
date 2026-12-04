@@ -273,7 +273,7 @@ check 2.5b "missing_anchors ⊇ {selftest-A, P1, ADR-001}" $?
 [ ! -e "$STATE_A/.allow-dirty-compact" ] && [ -n "$(jget "$STATE_A/.needs-reanchor" nonce)" ] \
   && ! grep -q '"token"' "$STATE_A/.needs-reanchor"
 check 2.5c "valve removed, .needs-reanchor has a nonce and no plaintext token (F-012)" $?
-expect 2.6 0 post-compact-audit.sh "$(mk cwd="$A" trigger=manual compact_summary='Plan selftest-A, phase P1, decisions up to ADR-001.')" "faithful PostCompact"
+expect 2.6 0 post-compact-audit.sh "$(mk cwd="$A" trigger=manual compact_summary='Plan selftest-A, phase P1, allowed_paths src/ tests/, unpassed P1-AC1 P1-AC2, decisions up to ADR-001.')" "faithful PostCompact"
 [ "$(last_rec post_compact_audit | $PY -c 'import json,sys;print(json.load(sys.stdin)["missing_anchors"])')" = "[]" ]
 check 2.6b "faithful summary -> missing_anchors == []" $?
 expect 2.7 0 session-reinject.sh "$(mk cwd="$A" source=compact)" "SessionStart compact"

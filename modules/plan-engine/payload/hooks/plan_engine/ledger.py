@@ -186,7 +186,9 @@ def new_phase(ph: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def build_ledger(spec: Dict[str, Any], project_root: str) -> Dict[str, Any]:
+def build_ledger(
+    spec: Dict[str, Any], project_root: str, *, init_prompt_seq: int = 0
+) -> Dict[str, Any]:
     phases = [new_phase(p) for p in spec["phases"]]
     first = next((p["id"] for p in topo_order(phases) if not p["blocked_by"]), phases[0]["id"])
     return {
@@ -194,6 +196,7 @@ def build_ledger(spec: Dict[str, Any], project_root: str) -> Dict[str, Any]:
         "project_root": project_root,
         "title": spec["title"],
         "created_at": now_iso(),
+        "init_prompt_seq": int(init_prompt_seq),
         "active_phase_id": first,
         "strict_scope_lock": spec.get("strict_scope_lock", True),
         "checkpoint_policy": "auto_commit",
@@ -315,6 +318,9 @@ SCOPE_OPS = {"retire_criterion"}
 WEAKENING_OPS = frozenset({
     "retire_criterion", "amend_criterion", "expand_allowed_paths",
     "retire_invariant", "amend_invariant", "allow_test_changes",
+})
+TIER1_USER_PROMPT_OPS = frozenset({
+    "expand_allowed_paths", "amend_criterion", "allow_test_changes",
 })
 
 

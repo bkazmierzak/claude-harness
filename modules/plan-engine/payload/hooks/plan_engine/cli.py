@@ -13,9 +13,9 @@ from typing import Any, Dict, List, Optional, Tuple
 from . import ENGINE_VERSION, core, gate, gitops, render
 from .core import EngineError, Lock, Project
 from .ledger import (
-    DISCREPANCIES, DISPOSITIONS, TRIGGERS, WEAKENING_OPS, apply_patch, build_ledger, deps_done,
-    find_criterion, find_phase, live_criteria, live_invariants, next_ready_phase, require_phase,
-    unpassed, validate_spec,
+    DISCREPANCIES, DISPOSITIONS, TIER1_USER_PROMPT_OPS, TRIGGERS, WEAKENING_OPS, apply_patch,
+    build_ledger, deps_done, find_criterion, find_phase, live_criteria, live_invariants,
+    next_ready_phase, require_phase, unpassed, validate_spec,
 )
 
 
@@ -185,6 +185,15 @@ def cmd_detect_baseline(args: argparse.Namespace) -> int:
 
 # ---------------------------------------------------------------- init / deactivate
 
+def _max_prompt_seq(proj: Project) -> int:
+    try:
+        with open(proj.path(core.PROMPTS_LOG), "rb") as fh:
+            content = fh.read()
+    except OSError:
+        return 0
+    return max(0, core.next_prompt_seq(content) - 1)
+
+
 def cmd_init(args: argparse.Namespace) -> int:
     if args.spec == "-":
         raw = sys.stdin.read()
@@ -218,7 +227,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         for r in red:
             print(f"- `{r['cmd']}` exit {r['exit']}\n{r['tail']}", file=sys.stderr)
         return 1
-    ledger = build_ledger(spec, proj.root)
+    ledger = build_ledger(spec, proj.root, init_prompt_seq=_max_prompt_seq(proj))
     summary = {
         "plan_id": ledger["plan_id"], "project_root": proj.root, "state_dir": proj.state_dir,
         "phases": [f"{p['id']} {p['title']} (blocked_by {p['blocked_by']})" for p in ledger["phases"]],
@@ -241,8 +250,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         core.log(proj, "init", plan_id=ledger["plan_id"], phases=[p["id"] for p in ledger["phases"]])
         core.register(proj)
     render.write_checkpoint(proj, ledger)
-    summary["next"] = ("Ask the user to relaunch Claude Code with the launch_command in this project, "
-                       "then mirror phases into Tasks (see `status`).")
+    summary["next"] = render.next_step(proj, ledger, False, None)
     out(summary)
     return 0
 
@@ -329,6 +337,100 @@ def _prompt_entry(proj: Project, ref: str) -> Dict[str, Any]:
     return user[-1]
 
 
+_TRIVIAL_NOOP_CMDS = frozenset({"true", ":", "/bin/true", "/usr/bin/true", "echo", "printf"})
+
+
+def _is_bare_root_wildcard(raw: Any) -> bool:
+    if not isinstance(raw, str):
+        return True
+    p = raw.strip()
+    while p.startswith("./"):
+        p = p[2:]
+    p_noslash = p.rstrip("/")
+    return p in ("", ".", "*", "**", "**/*", "/") or p_noslash in ("", ".", "*", "**", "**/*")
+
+
+def _is_trivial_verify_cmd(vc: Any, depth: int = 0) -> bool:
+    if vc is None or not isinstance(vc, str) or not vc.strip():
+        return True
+    if depth >= 3:
+        return True
+    from . import guards
+
+    lexed = guards.lex(vc, comments=True)
+    if lexed is None:
+        return True
+    # Split tokens into (preceding_sep, seg_toks) at non-redirect command separators.
+    chunks: List[Tuple[Optional[str], List[Any]]] = []
+    cur_toks: List[Any] = []
+    pending_sep: Optional[str] = None
+    for tok in lexed.toks:
+        if tok.punct and "<" not in tok.value and ">" not in tok.value:
+            if tok.value in ("(", ")"):
+                continue
+            if cur_toks:
+                chunks.append((pending_sep, cur_toks))
+                cur_toks = []
+            pending_sep = tok.value
+        else:
+            cur_toks.append(tok)
+    if cur_toks:
+        chunks.append((pending_sep, cur_toks))
+
+    seg_pairs: List[Tuple[Optional[str], Any]] = []
+    for sep, ctoks in chunks:
+        for seg in guards.segments(ctoks):
+            if seg.argv or seg.redirects or seg.assignments:
+                seg_pairs.append((sep, seg))
+                sep = None
+    if not seg_pairs:
+        return True
+
+    def _seg_is_trivial(seg: Any) -> bool:
+        if not seg.argv:
+            return True
+        cmd0 = seg.argv[0]
+        b0 = os.path.basename(cmd0)
+        if cmd0 in _TRIVIAL_NOOP_CMDS or b0 in ("true", ":", "echo", "printf"):
+            return True
+        if b0 == "exit" and (len(seg.argv) == 1 or seg.argv[1] == "0"):
+            return True
+        if b0 in ("sh", "bash", "zsh"):
+            for idx, arg in enumerate(seg.argv[1:], 1):
+                if (arg == "-c" or (arg.startswith("-") and not arg.startswith("--") and "c" in arg[1:])) \
+                        and idx + 1 < len(seg.argv):
+                    return _is_trivial_verify_cmd(seg.argv[idx + 1], depth + 1)
+        return False
+
+    trivial_flags = [_seg_is_trivial(seg) for _sep, seg in seg_pairs]
+    if all(trivial_flags):
+        return True
+    if any(sep == "||" and is_triv for (sep, _seg), is_triv in zip(seg_pairs, trivial_flags)):
+        return True
+    last_sep, _last_seg = seg_pairs[-1]
+    if trivial_flags[-1] and last_sep in (";", "&"):
+        return True
+    return False
+
+
+def _tier1_rejection_reason(ops: List[Dict[str, Any]], weak: List[str]) -> Optional[str]:
+    if not set(weak).issubset(TIER1_USER_PROMPT_OPS):
+        disallowed = sorted(set(weak) - TIER1_USER_PROMPT_OPS)
+        return f"tier-2 weakening ops {disallowed} always require AskUserQuestion"
+    for op in ops:
+        if not isinstance(op, dict):
+            continue
+        name = op.get("op")
+        if name == "expand_allowed_paths":
+            paths = op.get("paths")
+            if not isinstance(paths, list) or any(_is_bare_root_wildcard(p) for p in paths):
+                return "expand_allowed_paths with bare root wildcards requires AskUserQuestion"
+        elif name == "amend_criterion" and "verify_cmd" in op:
+            if _is_trivial_verify_cmd(op.get("verify_cmd")):
+                return "amend_criterion with empty/trivial verify_cmd requires AskUserQuestion"
+    return None
+
+
 def cmd_log_adr(args: argparse.Namespace) -> int:
     proj, ledger, _ = load(args)
     prompt_source: Optional[str] = None
@@ -370,6 +472,8 @@ def cmd_log_adr(args: argparse.Namespace) -> int:
             with open(args.patch, encoding="utf-8") as fh:
                 ops = json.load(fh)
     weak = sorted({o.get("op") for o in ops if isinstance(o, dict) and o.get("op") in WEAKENING_OPS})
+    has_auq = False
+    prompt_seq = 0
     if weak:
         has_auq = (
             verified
@@ -378,14 +482,36 @@ def cmd_log_adr(args: argparse.Namespace) -> int:
             and bool(core.prompt_user_text(matched_entry).strip())
         )
         if not has_auq:
-            raise EngineError(
-                f"weakening ADR patch ops {weak} require a verified non-empty AskUserQuestion answer "
-                "from prompts.jsonl (pass --prompt <seq|latest> or --excerpt-stdin matching an "
-                "ask_user_question record)"
-            )
+            reason: Optional[str] = None
+            if (
+                verified
+                and prompt_source == "user_prompt"
+                and matched_entry is not None
+                and bool(core.prompt_user_text(matched_entry).strip())
+            ):
+                seq_val = matched_entry.get("seq")
+                prompt_seq = int(seq_val) if isinstance(seq_val, int) and not isinstance(seq_val, bool) else 0
+                init_seq = int(ledger.get("init_prompt_seq") or 0)
+                if prompt_seq <= init_seq:
+                    reason = f"prompt seq {prompt_seq} <= init_prompt_seq {init_seq} (must be post-init)"
+                else:
+                    reason = _tier1_rejection_reason(ops, weak)
+            else:
+                reason = "requires a verified AskUserQuestion answer or post-init user_prompt for Tier 1 ops"
+            if reason is not None:
+                raise EngineError(
+                    f"weakening ADR patch ops {weak} rejected ({reason}): requires a verified non-empty "
+                    "AskUserQuestion answer from prompts.jsonl (pass --prompt <seq|latest> or "
+                    "--excerpt-stdin matching an ask_user_question record)"
+                )
     affected = [a for a in (args.affected or "").split(",") if a]
     with Lock(proj.state_dir):
         current = fresh(proj)
+        if weak and not has_auq and prompt_seq <= int(current.get("init_prompt_seq") or 0):
+            raise EngineError(
+                f"weakening ADR patch ops {weak} require a post-init prompt or verified non-empty "
+                "AskUserQuestion answer from prompts.jsonl"
+            )
         adr_id = core.next_adr_id(proj)
         new, changes = apply_patch(current, ops, args.trigger, args.disposition, adr_id)
         st = gitops.status(proj.root, proj.is_git)
