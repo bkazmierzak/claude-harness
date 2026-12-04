@@ -16,7 +16,7 @@ import re
 import subprocess
 import sys
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Tuple
 
 from . import core
 from .core import Project
@@ -439,30 +439,93 @@ def on_capture_answers(data: Dict[str, Any]) -> int:
 
 # ---------------------------------------------------------------- tool guard
 
+_TAMPER_ALLOWED_SUBS = frozenset({"restore-ledger", "status", "resolve-dir"})
+_REANCHOR_ALLOWED_SUBS = frozenset({"ack-reanchor", "status", "resolve-dir"})
+
+
+def _all_cli_subcmds(cmd: str, depth: int = 0) -> Optional[List[str]]:
+    """Collect canonical subcommands for every sanctioned() ledger-cli / ack-reanchor call.
+
+    Evaluates both '#' comment readings (matching guards.ledger_cli_ticket_info) and any
+    command/process substitutions. Returns None if parsing fails, comment readings disagree,
+    a wrapper/assignment or unknown CLI subcommand appears, or substitution safety fails.
+    """
+    if not isinstance(cmd, str) or not cmd.strip() or "\0" in cmd or depth > 6:
+        return None
+    from . import guards
+
+    def _scan_one(src: str) -> Optional[List[str]]:
+        subcmds_by_mode: List[List[str]] = []
+        for comments in (True, False):
+            lexed = guards.lex(src, comments=comments)
+            if lexed is None or lexed.ansi_ambiguous:
+                return None
+            if any(not quoted and ("$" in body or "`" in body) for _d, quoted, body in lexed.heredocs):
+                return None
+            if lexed.heredocs and any(bad in lexed.exec_text for bad in ("$(", "`", "<(", ">(")):
+                return None
+            mode_subs: List[str] = []
+            for seg in guards.segments(lexed.toks):
+                kind = guards.sanctioned(seg.argv)
+                if kind is None:
+                    continue
+                if seg.assignments or seg.wrappers:
+                    return None
+                if kind[0] == "cli":
+                    sub = guards._canonical_cli_subcmd(kind[1])
+                    if sub is None:
+                        return None
+                    mode_subs.append(sub)
+                else:
+                    mode_subs.append("ack-reanchor")
+            subcmds_by_mode.append(mode_subs)
+        if subcmds_by_mode[0] != subcmds_by_mode[1]:
+            return None
+        return subcmds_by_mode[0]
+
+    lx0 = guards.lex(cmd, comments=True)
+    if lx0 is None or lx0.ansi_ambiguous:
+        return None
+    if lx0.heredocs:
+        return _scan_one(cmd)
+
+    found: List[str] = []
+    if any(m in cmd for m in ("$(", "`", "<(", ">(")):
+        try:
+            clean, inners = guards.substitutions(cmd, depth, lenient=False)
+        except ValueError:
+            return None
+        for body in inners:
+            inner_subs = _all_cli_subcmds(body, depth + 1)
+            if inner_subs is None:
+                return None
+            found.extend(inner_subs)
+        src = clean
+    else:
+        src = cmd
+
+    outer_subs = _scan_one(src)
+    if outer_subs is None:
+        return None
+    return found + outer_subs
+
+
+def _cli_only_in(cmd: str, subcmd: Optional[str], allowed: FrozenSet[str]) -> bool:
+    """True only when ticket subcmd and every sanctioned() call in cmd belong to allowed."""
+    if subcmd not in allowed:
+        return False
+    subcmds = _all_cli_subcmds(cmd)
+    return subcmds is not None and bool(subcmds) and all(s in allowed for s in subcmds)
+
+
 def _is_readonly_bash(cmd: str, cwd: str) -> bool:
     """True only for strictly read-only inspection commands (no $TMPDIR writes, no CLI calls)."""
     from . import guards
 
     if guards.verifier_check(cmd, [], cwd, None) is not None:
         return False
-
-    def _contains_sanctioned_cli(text: str, depth: int) -> bool:
-        try:
-            _clean, inners = guards.substitutions(text, depth, lenient=False)
-        except ValueError:
-            return True
-        for body in inners:
-            if _contains_sanctioned_cli(body, depth + 1):
-                return True
-        lexed = guards.lex(text, comments=False)
-        if lexed is None:
-            return True
-        for seg in guards.segments(lexed.toks):
-            if guards.sanctioned(seg.argv) is not None:
-                return True
-        return False
-
-    return not _contains_sanctioned_cli(cmd, 0)
+    subcmds = _all_cli_subcmds(cmd)
+    return subcmds is not None and not subcmds
 
 
 def _issue_cli_ticket_if_eligible(
@@ -549,7 +612,7 @@ def on_pre_tool(data: Dict[str, Any]) -> int:
             subcmd, target_status, target_phase = guards.ledger_cli_ticket_info(
                 cmd, cwd, proj.state_dir, agent
             )
-            if sealed and subcmd not in ("restore-ledger", "status", "resolve-dir"):
+            if sealed and not _cli_only_in(cmd, subcmd, _TAMPER_ALLOWED_SUBS):
                 return block(
                     ctx,
                     "pre-tool",
@@ -587,7 +650,7 @@ def on_pre_tool(data: Dict[str, Any]) -> int:
             cmd, cwd, proj.state_dir, agent
         )
         if ctx.tampered:
-            if subcmd not in ("restore-ledger", "status", "resolve-dir") and not (
+            if not _cli_only_in(cmd, subcmd, _TAMPER_ALLOWED_SUBS) and not (
                 subcmd is None and _is_readonly_bash(cmd, cwd)
             ):
                 return block(
@@ -597,7 +660,7 @@ def on_pre_tool(data: Dict[str, Any]) -> int:
                     f"ledger-cli.py). Run `{core.cli_cmd()} restore-ledger` before running commands.",
                 )
         elif ctx.reanchor:
-            if subcmd not in ("ack-reanchor", "status", "resolve-dir") and not (
+            if not _cli_only_in(cmd, subcmd, _REANCHOR_ALLOWED_SUBS) and not (
                 subcmd is None and _is_readonly_bash(cmd, cwd)
             ):
                 return block(

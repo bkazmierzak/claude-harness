@@ -8,7 +8,7 @@ import os
 import re
 import shutil
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 from . import ENGINE_VERSION, core, gate, gitops, render
 from .core import EngineError, Lock, Project
@@ -338,6 +338,8 @@ def _prompt_entry(proj: Project, ref: str) -> Dict[str, Any]:
 
 
 _TRIVIAL_NOOP_CMDS = frozenset({"true", ":", "/bin/true", "/usr/bin/true", "echo", "printf"})
+_FALSE_NOOP_CMDS = frozenset({"false", "/bin/false", "/usr/bin/false"})
+_SHELL_CONT_OPS = frozenset({";", "&", "&&", "||", "|", "|&", "("})
 
 
 def _is_bare_root_wildcard(raw: Any) -> bool:
@@ -350,6 +352,96 @@ def _is_bare_root_wildcard(raw: Any) -> bool:
     return p in ("", ".", "*", "**", "**/*", "/") or p_noslash in ("", ".", "*", "**", "**/*")
 
 
+def _strip_trailing_semis(toks: Sequence[Any]) -> List[Any]:
+    out = list(toks)
+    while out and out[-1].punct and out[-1].value == ";":
+        out.pop()
+    return out
+
+
+def _next_cmd_start(tok: Any, at_cmd_start: bool) -> bool:
+    if tok.punct and tok.value in _SHELL_CONT_OPS:
+        return True
+    return (not tok.punct) and tok.value == "!" and at_cmd_start and set(tok.kinds) <= {"u"}
+
+
+def _update_group_state(tok: Any, stack: List[str], at_cmd_start: bool) -> Optional[Tuple[bool, bool]]:
+    """Advance paren/brace stack on tok; returns (consumed_group_delim, next_at_cmd_start) or None."""
+    unquoted = (not tok.punct) and (set(tok.kinds) <= {"u"})
+    if tok.punct and tok.value == "(":
+        stack.append(")")
+        return True, True
+    if tok.punct and tok.value == ")":
+        if not stack or stack[-1] != ")":
+            return None
+        stack.pop()
+        return True, False
+    if unquoted and tok.value == "{" and at_cmd_start:
+        stack.append("}")
+        return True, True
+    if unquoted and tok.value == "}" and at_cmd_start and stack and stack[-1] == "}":
+        stack.pop()
+        return True, False
+    return False, _next_cmd_start(tok, at_cmd_start)
+
+
+def _normalize_shell_toks(toks: Sequence[Any]) -> List[Any]:
+    """Drop redundant ';' tokens (emitted by guards.lex for newlines) directly after continuing tokens."""
+    out: List[Any] = []
+    after_cont = True
+    for tok in toks:
+        if tok.punct and tok.value == ";" and after_cont:
+            continue
+        out.append(tok)
+        if tok.punct and tok.value in _SHELL_CONT_OPS:
+            after_cont = True
+        elif not tok.punct and tok.value == "{" and set(tok.kinds) <= {"u"} and after_cont:
+            after_cont = True
+        else:
+            after_cont = False
+    return _strip_trailing_semis(out)
+
+
+def _split_top_level(
+    toks: Sequence[Any], ops: FrozenSet[str]
+) -> Optional[Tuple[List[List[Any]], List[str]]]:
+    parts: List[List[Any]] = []
+    found_ops: List[str] = []
+    cur: List[Any] = []
+    stack: List[str] = []
+    at_cmd_start = True
+    for tok in toks:
+        state = _update_group_state(tok, stack, at_cmd_start)
+        if state is None:
+            return None
+        handled, next_start = state
+        if not handled and not stack and tok.punct and tok.value in ops:
+            parts.append(cur)
+            found_ops.append(tok.value)
+            cur = []
+            at_cmd_start = True
+        else:
+            cur.append(tok)
+            at_cmd_start = next_start
+    if stack:
+        return None
+    parts.append(cur)
+    return parts, found_ops
+
+
+def _find_group_end(toks: Sequence[Any]) -> Optional[int]:
+    stack: List[str] = []
+    at_cmd_start = True
+    for idx, tok in enumerate(toks):
+        state = _update_group_state(tok, stack, at_cmd_start)
+        if state is None:
+            return None
+        _handled, at_cmd_start = state
+        if not stack:
+            return idx
+    return None
+
+
 def _is_trivial_verify_cmd(vc: Any, depth: int = 0) -> bool:
     if vc is None or not isinstance(vc, str) or not vc.strip():
         return True
@@ -360,30 +452,8 @@ def _is_trivial_verify_cmd(vc: Any, depth: int = 0) -> bool:
     lexed = guards.lex(vc, comments=True)
     if lexed is None:
         return True
-    # Split tokens into (preceding_sep, seg_toks) at non-redirect command separators.
-    chunks: List[Tuple[Optional[str], List[Any]]] = []
-    cur_toks: List[Any] = []
-    pending_sep: Optional[str] = None
-    for tok in lexed.toks:
-        if tok.punct and "<" not in tok.value and ">" not in tok.value:
-            if tok.value in ("(", ")"):
-                continue
-            if cur_toks:
-                chunks.append((pending_sep, cur_toks))
-                cur_toks = []
-            pending_sep = tok.value
-        else:
-            cur_toks.append(tok)
-    if cur_toks:
-        chunks.append((pending_sep, cur_toks))
-
-    seg_pairs: List[Tuple[Optional[str], Any]] = []
-    for sep, ctoks in chunks:
-        for seg in guards.segments(ctoks):
-            if seg.argv or seg.redirects or seg.assignments:
-                seg_pairs.append((sep, seg))
-                sep = None
-    if not seg_pairs:
+    toks = _normalize_shell_toks(lexed.toks)
+    if not toks:
         return True
 
     def _seg_is_trivial(seg: Any) -> bool:
@@ -396,21 +466,99 @@ def _is_trivial_verify_cmd(vc: Any, depth: int = 0) -> bool:
         if b0 == "exit" and (len(seg.argv) == 1 or seg.argv[1] == "0"):
             return True
         if b0 in ("sh", "bash", "zsh"):
-            for idx, arg in enumerate(seg.argv[1:], 1):
-                if (arg == "-c" or (arg.startswith("-") and not arg.startswith("--") and "c" in arg[1:])) \
-                        and idx + 1 < len(seg.argv):
-                    return _is_trivial_verify_cmd(seg.argv[idx + 1], depth + 1)
+            has_c = False
+            j = 1
+            while j < len(seg.argv):
+                arg = seg.argv[j]
+                if arg == "--":
+                    j += 1
+                    break
+                if arg in ("-o", "+o", "--rcfile", "--init-file"):
+                    j += 2
+                    continue
+                if not arg.startswith(("-", "+")) or arg in ("-", "+"):
+                    break
+                if arg == "-c" or (not arg.startswith("--") and "c" in arg[1:]):
+                    has_c = True
+                j += 1
+            if has_c and j < len(seg.argv):
+                return _is_trivial_verify_cmd(seg.argv[j], depth + 1)
         return False
 
-    trivial_flags = [_seg_is_trivial(seg) for _sep, seg in seg_pairs]
-    if all(trivial_flags):
-        return True
-    if any(sep == "||" and is_triv for (sep, _seg), is_triv in zip(seg_pairs, trivial_flags)):
-        return True
-    last_sep, _last_seg = seg_pairs[-1]
-    if trivial_flags[-1] and last_sep in (";", "&"):
-        return True
-    return False
+    def _seg_always_nonzero(seg: Any) -> bool:
+        if not seg.argv:
+            return False
+        cmd0 = seg.argv[0]
+        b0 = os.path.basename(cmd0)
+        if cmd0 in _FALSE_NOOP_CMDS or b0 == "false":
+            return True
+        return b0 == "exit" and len(seg.argv) >= 2 and seg.argv[1] != "0"
+
+    def _eval_stage(ts: Sequence[Any]) -> bool:
+        if not ts:
+            return True
+        t0 = ts[0]
+        if (t0.punct and t0.value == "(") or (not t0.punct and t0.value == "{" and set(t0.kinds) <= {"u"}):
+            end = _find_group_end(ts)
+            if end is None:
+                return True
+            tail_segs = guards.segments(ts[end + 1:])
+            if any(s.argv or s.assignments for s in tail_segs):
+                return True
+            return _eval_list(_normalize_shell_toks(ts[1:end]))
+        segs = guards.segments(ts)
+        if not segs:
+            return True
+        return all(_seg_is_trivial(seg) for seg in segs)
+
+    def _eval_pipeline(ts: Sequence[Any]) -> bool:
+        negated = bool(ts and not ts[0].punct and ts[0].value == "!" and set(ts[0].kinds) <= {"u"})
+        if negated:
+            ts = ts[1:]
+        if not ts:
+            return True
+        split = _split_top_level(ts, frozenset({"|", "|&"}))
+        if split is None:
+            return True
+        stages, _ops = split
+        if any(not st for st in stages):
+            return True
+        if negated:
+            last = stages[-1]
+            # Parenthesized/braced negation falls back conservatively; check simple false/exit N stages.
+            segs = guards.segments(last)
+            return bool(segs) and all(_seg_always_nonzero(seg) for seg in segs)
+        return _eval_stage(stages[-1])
+
+    def _eval_and_or(ts: Sequence[Any]) -> bool:
+        split = _split_top_level(ts, frozenset({"&&", "||"}))
+        if split is None:
+            return True
+        parts, ops = split
+        if any(not p for p in parts):
+            return True
+        res = _eval_pipeline(parts[0])
+        for op, part in zip(ops, parts[1:]):
+            rhs = _eval_pipeline(part)
+            res = (res and rhs) if op == "&&" else (res or rhs)
+        return res
+
+    def _eval_list(ts: Sequence[Any]) -> bool:
+        clean = _strip_trailing_semis(ts)
+        if not clean:
+            return True
+        if clean[-1].punct and clean[-1].value == "&":
+            return True
+        split = _split_top_level(clean, frozenset({";", "&"}))
+        if split is None:
+            return True
+        parts, _ops = split
+        non_empty = [p for p in parts if p]
+        if not non_empty:
+            return True
+        return _eval_and_or(non_empty[-1])
+
+    return _eval_list(toks)
 
 
 def _tier1_rejection_reason(ops: List[Dict[str, Any]], weak: List[str]) -> Optional[str]:

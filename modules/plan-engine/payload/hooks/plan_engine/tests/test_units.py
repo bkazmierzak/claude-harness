@@ -3758,6 +3758,8 @@ class TestPhase3Features(unittest.TestCase):
                 for op in (
                     {"op": "expand_allowed_paths", "phase": "P1", "paths": ["src/extra/"]},
                     {"op": "allow_test_changes", "phase": "P1", "paths": ["tests/test_slug.py"]},
+                    {"op": "amend_criterion", "phase": "P1", "id": "P1-AC1", "verify_cmd": "pytest -q | tail -5"},
+                    {"op": "amend_criterion", "phase": "P1", "id": "P1-AC1", "verify_cmd": "cd tests && pytest -q"},
                     {"op": "amend_criterion", "phase": "P1", "id": "P1-AC1", "verify_cmd": "pytest tests/test_slug.py"},
                     {"op": "amend_criterion", "phase": "P1", "id": "P1-AC2", "description": "clarified check"},
                 ):
@@ -3793,6 +3795,10 @@ class TestPhase3Features(unittest.TestCase):
                     None, "", "   ", "true", ":", "/bin/true", "/usr/bin/true",
                     "echo ok", "printf ok", "pytest || true", "pytest; (true)",
                     "bash -ec 'true'", "sh -c ':'",
+                    "pytest | true", "pytest | echo ok", "pytest |& true",
+                    "pytest; true && echo ok", "pytest; true || false",
+                    "pytest &", "pytest &\n", "pytest | true && echo ok",
+                    "(true)", "{ true; }", "true ||\npytest",
                 ):
                     w(patch_file, json.dumps([{"op": "amend_criterion", "phase": "P1", "id": "P1-AC1", "verify_cmd": bad_vc}]))
                     rc, _, err = run_cli(
@@ -3863,6 +3869,8 @@ class TestPhase3Features(unittest.TestCase):
                     ('python3 "$PLAN_ENGINE_CLI" mark-criterion P1-AC1', ""),
                     ('python3 "$PLAN_ENGINE_CLI" transition-phase P1 --status awaiting_verification', ""),
                     ('python3 "$PLAN_ENGINE_CLI" run-checks --phase P1', ""),
+                    ('python3 "$PLAN_ENGINE_CLI" run-checks --gate && python3 "$PLAN_ENGINE_CLI" status', ""),
+                    ('python3 "$PLAN_ENGINE_CLI" log-event --type note --text hi && python3 "$PLAN_ENGINE_CLI" status', ""),
                     ('python3 "$PLAN_ENGINE_CLI" record-verdict', "phase-verifier"),
                 ):
                     err = io.StringIO()
@@ -3880,8 +3888,10 @@ class TestPhase3Features(unittest.TestCase):
                     'python3 "$PLAN_ENGINE_CLI" resolve-dir',
                     f"cat {p.path(core.CHECKPOINT)}",
                     "cat reconcile-checkpoint.md",
+                    "cat <<'EOF'\nhello\nEOF",
                     "git status",
                     "git diff",
+                    'python3 "$PLAN_ENGINE_CLI" status && python3 "$PLAN_ENGINE_CLI" resolve-dir',
                 ):
                     self.assertEqual(hooks.on_pre_tool({
                         "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-ok-reanchor",
@@ -3926,6 +3936,10 @@ class TestPhase3Features(unittest.TestCase):
                     ('python3 "$PLAN_ENGINE_CLI" mark-criterion P1-AC1', ""),
                     ('python3 "$PLAN_ENGINE_CLI" transition-phase P1 --status awaiting_verification', ""),
                     ('python3 "$PLAN_ENGINE_CLI" ack-reanchor --token deadbeef', ""),
+                    ('python3 "$PLAN_ENGINE_CLI" ack-reanchor --token deadbeef && python3 "$PLAN_ENGINE_CLI" status', ""),
+                    (f'bash "{core.ACK_PATH}" deadbeef && python3 "$PLAN_ENGINE_CLI" status', ""),
+                    ('python3 "$PLAN_ENGINE_CLI" run-checks --gate && python3 "$PLAN_ENGINE_CLI" status', ""),
+                    ('python3 "$PLAN_ENGINE_CLI" log-event --type note --text hi && python3 "$PLAN_ENGINE_CLI" status', ""),
                 ):
                     err = io.StringIO()
                     with mock.patch.object(sys, "stderr", err):
@@ -3944,6 +3958,7 @@ class TestPhase3Features(unittest.TestCase):
                     "cat reconcile-checkpoint.md",
                     "git status",
                     "git diff",
+                    'python3 "$PLAN_ENGINE_CLI" status && python3 "$PLAN_ENGINE_CLI" resolve-dir',
                 ):
                     self.assertEqual(hooks.on_pre_tool({
                         "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-ok-tamper",
