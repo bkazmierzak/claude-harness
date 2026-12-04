@@ -529,6 +529,157 @@ class TestMissingHookFileAndPythonIsolatedMode(unittest.TestCase):
                         res = self._run_shell_cmd(cmd, "{}")
                         self.assertEqual(res.returncode, 0, f"custom missing {script_name}: {res.stderr}")
 
+    def test_inline_bash_fastpaths_and_verify_on_stop_porcelain_v2_cache(self) -> None:
+        settings = self._apply(self.claude_dir)
+        cmds: dict[str, str] = {}
+        for _ev, groups in settings["hooks"].items():
+            for g in groups:
+                for h in g.get("hooks", []):
+                    c = h["command"]
+                    m = re.search(r"/\.claude/hooks/([^\"'\s]+)", c)
+                    if m:
+                        cmds[m.group(1)] = c
+
+        # Put a failing python3 stub first on PATH to prove skipped payloads start ZERO Python interpreters
+        stub_dir = self.tmp_root / "fail-py-bin"
+        stub_dir.mkdir(exist_ok=True)
+        py_hit = self.tmp_root / "py_called.log"
+        fail_py = stub_dir / "python3"
+        fail_py.write_text(
+            f"#!/bin/sh\necho called >> '{py_hit}'\nexit 99\n",
+            encoding="utf-8",
+        )
+        fail_py.chmod(0o755)
+        fast_env = {
+            "PATH": f"{stub_dir}:/usr/bin:/bin",
+            "HOME": str(self.home_dir),
+            "TMPDIR": str(self.tmp_root),
+            "LC_ALL": "C",
+            "LANG": "C",
+        }
+
+        for non_py in (
+            '{"tool_input":{"file_path":"README.md"}}',
+            '{"tool_input":{"file_path":"src/app.py.bak"}}',
+        ):
+            r_ruff_skip = subprocess.run(
+                ["bash", "-c", cmds["ruff_on_edit.py"]],
+                cwd=str(self.tmp_root),
+                env=fast_env,
+                input=non_py,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(r_ruff_skip.returncode, 0, r_ruff_skip.stderr)
+
+        for benign_bash in (
+            '{"tool_input":{"command":"git status"}}',
+            '{"tool_input":{"command":"ls -la"}}',
+            '{"tool_input":{"command":"just check-fast"}}',
+        ):
+            r_pip_skip = subprocess.run(
+                ["bash", "-c", cmds["pip_guard.py"]],
+                cwd=str(self.tmp_root),
+                env=fast_env,
+                input=benign_bash,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(r_pip_skip.returncode, 0, r_pip_skip.stderr)
+
+        self.assertFalse(py_hit.exists(), "inline bash fastpath spawned python3 on skipped inputs")
+
+        # Real python3 MUST still block dangerous commands including backslash-escaped JSON
+        for payload in (
+            json.dumps({"tool_input": {"command": "pip install requests"}}),
+            json.dumps({"tool_input": {"command": "uv pip install --system x"}}),
+            '{"tool_input":{"command":"\\u0070ip install x"}}',
+        ):
+            res = self._run_shell_cmd(cmds["pip_guard.py"], payload)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(
+                json.loads(res.stdout)["hookSpecificOutput"]["permissionDecision"],
+                "deny",
+                payload,
+            )
+
+    def test_verify_on_stop_porcelain_v2_parser_and_shared_check_cache(self) -> None:
+        ver_hooks = REPO_ROOT / "modules" / "verification" / "hooks"
+        runtime_hooks = REPO_ROOT / "core" / "runtime" / "hooks"
+        for p in (str(ver_hooks), str(runtime_hooks)):
+            if p not in sys.path:
+                sys.path.insert(0, p)
+        import _harness_state
+        import _verify_state
+        import verify_on_stop
+
+        self.assertTrue(hasattr(_verify_state, "git_status_and_meta"))
+        repo = self.tmp_root / "v2-repo"
+        repo.mkdir()
+        _git(repo, "init", "-q")
+        _git(repo, "config", "user.name", "Tester")
+        _git(repo, "config", "user.email", "t@t.dev")
+        (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+        counter = self.tmp_root / "cf.count"
+        (repo / "justfile").write_text(f"check-fast:\n\techo run >> '{counter}'\n", encoding="utf-8")
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-qm", "init", "--no-verify")
+
+        head0, sc0, dirty0, paths0, fp0 = _verify_state.git_status_and_meta(str(repo))
+        self.assertTrue(len(head0) >= 7)
+        self.assertEqual(sc0, 0)
+        self.assertFalse(dirty0)
+        self.assertEqual(paths0, [])
+        self.assertEqual(fp0, _verify_state.sha256_text(""))
+
+        (repo / "a.py").write_text("x = 2\n", encoding="utf-8")
+        (repo / "untracked.py").write_text("u = 1\n", encoding="utf-8")
+        _git(repo, "add", "untracked.py")
+        (repo / "u2.py").write_text("u = 2\n", encoding="utf-8")
+        head1, sc1, dirty1, paths1, fp1 = _verify_state.git_status_and_meta(str(repo))
+        self.assertEqual(head1, head0)
+        self.assertEqual(sc1, 0)
+        self.assertTrue(dirty1)
+        self.assertEqual(sorted(paths1), ["a.py", "u2.py", "untracked.py"])
+        self.assertNotEqual(fp1, fp0)
+
+        _git(repo, "stash", "push", "-uq", "-m", "s1")
+        _head2, sc2, dirty2, _paths2, _fp2 = _verify_state.git_status_and_meta(str(repo))
+        self.assertEqual(sc2, 1)
+        self.assertFalse(dirty2)
+        _git(repo, "stash", "pop", "-q")
+
+        # Host _harness_state cache hit skips running `just check-fast` on Stop
+        tree_fp = _verify_state.compute_tree_fingerprint(str(repo))
+        cf_hash = _verify_state.compute_check_fast_hash(str(repo))
+        _harness_state.record_check_pass(str(self.home_dir), str(repo), "just check-fast", tree_fp, cf_hash, "sha-pre")
+        orig_cwd = os.getcwd()
+        try:
+            os.chdir(str(repo))
+            rc = subprocess.run(
+                [sys.executable, "-I", str(ver_hooks / "verify_on_stop.py")],
+                cwd=str(repo),
+                env={
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                    "HOME": str(self.home_dir),
+                    "TMPDIR": str(self.tmp_root),
+                    "CLAUDE_PROJECT_DIR": str(repo),
+                    "LC_ALL": "C",
+                    "LANG": "C",
+                },
+                input='{"session_id":"v2s1","stop_hook_active":false}',
+                capture_output=True,
+                text=True,
+                timeout=30,
+            ).returncode
+            self.assertEqual(rc, 0)
+            self.assertFalse(counter.exists(), "verify_on_stop should reuse _harness_state cache hit")
+        finally:
+            os.chdir(orig_cwd)
+            _ = verify_on_stop
+
 
 if __name__ == "__main__":
     unittest.main()

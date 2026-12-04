@@ -72,6 +72,11 @@ if _HOOK_DIR not in sys.path:
 import _harness_contain  # noqa: E402
 import _verify_state  # noqa: E402
 
+try:
+    import _harness_state
+except ImportError:
+    _harness_state = None  # type: ignore[assignment]
+
 DEFAULT_TIMEOUT_SECONDS = 110  # below the hook's 120 s timeout in settings.json
 TAIL_LINES = 40
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
@@ -593,12 +598,27 @@ def _run_checks(
     paths: list[str],
     budget: int,
     deadline: float,
+    *,
+    home: str = "",
+    current_cf: str | None = None,
 ) -> tuple[int, str]:
     just = check_fast_runner(root, deadline=deadline, budget=budget)
     if just is None:
         if auto_verify_disabled(root, deadline=deadline, budget=budget):
             return 0, ""
         return run_fallback(root, budget, paths, deadline=deadline)
+
+    tree_fp = ""
+    cf_hash = current_cf or ""
+    if _harness_state is not None and home:
+        if not cf_hash:
+            cf_hash = _verify_state.compute_check_fast_hash(root)
+        tree_fp = _verify_state.compute_tree_fingerprint(root)
+        if tree_fp and tree_fp != "unavailable":
+            hit = _harness_state.lookup_check_pass(home, root, "just check-fast", tree_fp, cf_hash)
+            if hit is not None:
+                return 0, ""
+
     result = contained(
         [just, "check-fast"],
         root,
@@ -608,6 +628,13 @@ def _run_checks(
         budget=budget,
     )
     if result.returncode == 0:
+        if _harness_state is not None and home and tree_fp and tree_fp != "unavailable":
+            tree_fp_after = _verify_state.compute_tree_fingerprint(root)
+            if tree_fp_after == tree_fp:
+                out_sha = _verify_state.sha256_text((result.stdout or "") + (result.stderr or ""))
+                _harness_state.record_check_pass(
+                    home, root, "just check-fast", tree_fp, cf_hash, out_sha
+                )
         return 0, ""
     msg = f"Blocked completion: deterministic checks failed. Fix before finishing:\n{tail(result)}"
     return 2, msg
@@ -739,41 +766,40 @@ def main() -> int:
         return run(args, cwd, timeout=remaining_budget(deadline, args, budget))
 
     try:
-        top = d_run(["git", *_harness_contain.SAFE_GIT_ARGS, "rev-parse", "--show-toplevel"], start)
-        if top.returncode != 0:
+        if os.path.isdir(start) and os.path.lexists(os.path.join(start, ".git")):
+            root = os.path.realpath(start)
+        else:
+            top = d_run(["git", *_harness_contain.SAFE_GIT_ARGS, "rev-parse", "--show-toplevel"], start)
+            if top.returncode != 0:
+                return 0
+            root = top.stdout.strip()
+        if not root:
             return 0
-        root = top.stdout.strip()
         repo_root = root
-        status = d_run(
-            [
-                "git",
-                *_harness_contain.SAFE_GIT_ARGS,
-                "status",
-                "--porcelain",
-                "-z",
-                "--untracked-files=normal",
-            ],
-            root,
+        head, stash_count, dirty, paths, status_fp = _verify_state.git_status_and_meta(
+            root, run_fn=d_run
         )
-        if status.returncode != 0:
+        if not status_fp:
             return 0
-        dirty = bool(status.stdout.strip("\0\n "))
 
         if not session_id:
             if not dirty:
                 return 0
-            rc, msg = _run_checks(root, changed_paths(status.stdout), budget, deadline)
+            rc, msg = _run_checks(root, paths, budget, deadline, home=home)
             if rc != 0 and msg:
                 print(msg, file=sys.stderr)
             return rc
 
-        state = _verify_state.record_baseline(root, home, session_id, run_fn=d_run, force=False)
-        head, stash = _verify_state.git_head_and_stash(root, run_fn=d_run)
+        stash = _verify_state.git_stash_list(root, stash_count, run_fn=d_run)
+        state = _verify_state.record_baseline(
+            root, home, session_id, run_fn=d_run, force=False, head=head, stash=stash
+        )
         start_head = str(state.get("start_head") or "")
         start_stash = str(state.get("start_stash") or "")
-        state_key = f"{head}:{_verify_state.sha256_text(status.stdout)}:{stash}"
+        state_key = f"{head}:{status_fp}:{stash}"
 
         pinned_cf = state.get("check_fast_hash")
+        current_cf: str | None = None
         if isinstance(pinned_cf, str) and pinned_cf:
             current_cf = _verify_state.compute_check_fast_hash(root)
             if current_cf != pinned_cf:
@@ -811,12 +837,12 @@ def main() -> int:
             _record_clean_pass(root, home, state, session_id, state_key, add_verified=False)
             return 0
 
-        paths = (
-            changed_paths(status.stdout)
+        check_paths = (
+            paths
             if dirty
             else _committed_changed_paths(root, start_head, head, deadline, budget)
         )
-        rc, msg = _run_checks(root, paths, budget, deadline)
+        rc, msg = _run_checks(root, check_paths, budget, deadline, home=home, current_cf=current_cf)
         if rc != 0:
             return _handle_block(root, home, state, session_id, stop_hook_active, state_key, msg)
         if stash_changed:

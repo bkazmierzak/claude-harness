@@ -4061,6 +4061,179 @@ class TestPhase3Features(unittest.TestCase):
                 audits2 = [rec for rec in core.progress(p) if rec.get("type") == "post_compact_audit"]
                 self.assertEqual(audits2[-1]["missing_anchors"], [])
 
+    def test_cmd_run_checks_and_gate_deduplicate_and_no_cache_bypasses(self):
+        import argparse
+        import contextlib
+        import io
+        from unittest import mock
+        from plan_engine import cli, gate
+
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h, \
+                tempfile.TemporaryDirectory() as log_dir:
+            d, h, log_dir = os.path.realpath(d), os.path.realpath(h), os.path.realpath(log_dir)
+            counter = os.path.join(log_dir, "dedup.log")
+            dup_cmd = f"echo tick >> {counter}"
+            try:
+                with mock.patch.dict(
+                    os.environ,
+                    {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h, "PLAN_ENGINE_CLI": core.CLI_PATH},
+                    clear=False,
+                ):
+                    p, _ = self._init_git_repo(d, h)
+                    led, _ = core.load_ledger(p)
+                    for ac in led["phases"][0]["acceptance_criteria"]:
+                        ac["verify_cmd"] = dup_cmd
+                        ac["passes"] = True
+                    led["phases"][0]["composition_checks"] = [dup_cmd, "true"]
+                    led["baseline_regression_commands"] = [dup_cmd]
+                    led["global_invariants"] = [{"id": "INV-1", "rule": "ok", "check_cmd": dup_cmd, "retired_by": None}]
+                    led["phases"][0]["status"] = "awaiting_verification"
+                    with core.Lock(p.state_dir):
+                        core.save_ledger(p, led)
+                    hs = core.harness_state()
+                    if hs is not None:
+                        hs.sign_ledger_host(h, p.state_dir, core.read_ledger_bytes(p))
+
+                    # cmd_run_checks (uncached first run) must execute dup_cmd only ONCE
+                    with mock.patch.object(sys, "stdout", io.StringIO()):
+                        rc = cli.cmd_run_checks(argparse.Namespace(cwd=d, phase="P1", gate=False, no_cache=False))
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(len(r(counter).splitlines()), 1)
+
+                    # Record PASS verdict cleanly through host ticket flow for gate=True tests
+                    verdict_payload = json.dumps({
+                        "phase_id": "P1", "verdict": "PASS", "discrepancy_type": "NONE", "counterexamples": [],
+                    })
+                    vcmd = f'printf \'%s\' \'{verdict_payload}\' | python3 "{core.CLI_PATH}" record-verdict'
+                    self.assertEqual(hooks.on_pre_tool({
+                        "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-rv-dedup", "agent_type": "phase-verifier",
+                        "tool_input": {"command": vcmd},
+                    }), 0)
+                    with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(sys, "stdin", io.StringIO(verdict_payload)):
+                        self.assertEqual(cli.main(["record-verdict", "--cwd", d]), 0)
+                    self.assertEqual(hooks.on_post_bash({
+                        "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-rv-dedup", "agent_type": "phase-verifier",
+                        "tool_input": {"command": vcmd}, "tool_response": {"interrupted": False},
+                    }), 0)
+
+                    # --no-cache bypasses _harness_state cache, still deduplicating within invocation -> count == 2
+                    so_nc = io.StringIO()
+                    with mock.patch.object(sys, "stdout", so_nc):
+                        rc_nc = cli.cmd_run_checks(argparse.Namespace(cwd=d, phase="P1", gate=True, no_cache=True))
+                    self.assertEqual(rc_nc, 0, so_nc.getvalue())
+                    self.assertEqual(len(r(counter).splitlines()), 2)
+
+                    # Gate WITH cache (default) reuses pass -> count stays 2
+                    ok, failures, _fp2, results = gate.run_gate(p, led, led["phases"][0])
+                    self.assertTrue(ok, failures)
+                    self.assertEqual(len(r(counter).splitlines()), 2)
+                    self.assertEqual(sum(1 for res in results if res.get("cmd") == dup_cmd), 1)
+
+                    # CLI --no-cache flag exercises argparse wiring end-to-end -> count == 3
+                    so_cli = io.StringIO()
+                    with mock.patch.object(sys, "stdout", so_cli):
+                        rc_cli_nc = cli.main(["run-checks", "--phase", "P1", "--gate", "--no-cache", "--cwd", d])
+                    self.assertEqual(rc_cli_nc, 0, so_cli.getvalue())
+                    self.assertEqual(len(r(counter).splitlines()), 3)
+            finally:
+                os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
+
+    def test_delta_reminder_and_state_change_or_compaction_resets(self):
+        import io
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
+            d, h = os.path.realpath(d), os.path.realpath(h)
+            try:
+                with mock.patch.dict(
+                    os.environ,
+                    {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h, "PLAN_ENGINE_CLI": core.CLI_PATH},
+                    clear=False,
+                ):
+                    p, _ = self._init_git_repo(d, h)
+                    led, _ = core.load_ledger(p)
+                    led["phases"][0]["status"] = "in_progress"
+                    with core.Lock(p.state_dir):
+                        core.save_ledger(p, led)
+
+                    buf1 = io.StringIO()
+                    with mock.patch.object(sys, "stdout", buf1):
+                        self.assertEqual(hooks.on_prompt_submit({
+                            "cwd": d, "session_id": "sd1", "prompt": "First prompt",
+                        }), 0)
+                    out1 = buf1.getvalue()
+                    self.assertIn("Scope (allowed_paths):", out1)
+
+                    buf2 = io.StringIO()
+                    with mock.patch.object(sys, "stdout", buf2):
+                        self.assertEqual(hooks.on_prompt_submit({
+                            "cwd": d, "session_id": "sd1", "prompt": "Second prompt unchanged",
+                        }), 0)
+                    out2 = buf2.getvalue().strip()
+                    self.assertLessEqual(len(out2.encode("utf-8")), 300)
+                    self.assertIn("plan-triage", out2)
+                    self.assertNotIn("Scope (allowed_paths):", out2)
+
+                    # State change (criterion passes) reverts to full reminder
+                    led["phases"][0]["acceptance_criteria"][0]["passes"] = True
+                    with core.Lock(p.state_dir):
+                        core.save_ledger(p, led)
+                    buf3 = io.StringIO()
+                    with mock.patch.object(sys, "stdout", buf3):
+                        self.assertEqual(hooks.on_prompt_submit({
+                            "cwd": d, "session_id": "sd1", "prompt": "Third prompt after AC pass",
+                        }), 0)
+                    out3 = buf3.getvalue()
+                    self.assertIn("Scope (allowed_paths):", out3)
+
+                    # Unchanged again -> delta; then PostCompact -> full reminder again
+                    with mock.patch.object(sys, "stdout", io.StringIO()):
+                        hooks.on_prompt_submit({"cwd": d, "session_id": "sd1", "prompt": "Unchanged again"})
+                    with mock.patch.object(sys, "stdout", io.StringIO()):
+                        hooks.on_post_compact({"cwd": d, "trigger": "auto", "compact_summary": ""})
+                    buf4 = io.StringIO()
+                    with mock.patch.object(sys, "stdout", buf4):
+                        hooks.on_prompt_submit({"cwd": d, "session_id": "sd1", "prompt": "After compact"})
+                    self.assertIn("Scope (allowed_paths):", buf4.getvalue())
+            finally:
+                os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
+
+    def test_brace_grouped_cli_command_blocked_under_tampered_and_reanchor(self):
+        import io
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
+            d, h = os.path.realpath(d), os.path.realpath(h)
+            try:
+                with mock.patch.dict(
+                    os.environ,
+                    {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h, "PLAN_ENGINE_CLI": core.CLI_PATH},
+                    clear=False,
+                ):
+                    p, _ = self._init_git_repo(d, h)
+                    led, _ = core.load_ledger(p)
+                    led["phases"][0]["status"] = "in_progress"
+                    with core.Lock(p.state_dir):
+                        core.save_ledger(p, led)
+                    brace_cmd = '{ python3 "$PLAN_ENGINE_CLI" run-checks --gate; }'
+
+                    # Blocked under ctx.reanchor
+                    core.set_reanchor(p, "P1", "test-reanchor")
+                    with mock.patch.object(sys, "stderr", io.StringIO()):
+                        rc_re = hooks.on_pre_tool({
+                            "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-brace-re",
+                            "tool_input": {"command": brace_cmd},
+                        })
+                    self.assertEqual(rc_re, 2)
+                    core.remove(p.path(core.NEEDS_REANCHOR))
+
+                    # Blocked under ctx.tampered
+                    w(p.path(core.DIGEST), "0" * 64 + "\n")
+                    with mock.patch.object(sys, "stderr", io.StringIO()):
+                        rc_tm = hooks.on_pre_tool({
+                            "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-brace-tm",
+                            "tool_input": {"command": brace_cmd},
+                        })
+                    self.assertEqual(rc_tm, 2)
+            finally:
+                os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
+
 
 def mock_stdin(text):
     import io

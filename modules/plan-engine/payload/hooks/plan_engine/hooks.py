@@ -332,6 +332,8 @@ def on_post_compact(data: Dict[str, Any]) -> int:
                           missing_anchors=missing, lock_timeout=True)
     core.log(ctx.proj, "post_compact_audit", trigger=trigger, missing_anchors=missing,
              summary_chars=len(summary))
+    with contextlib.suppress(OSError):
+        core.remove(ctx.proj.path(core.LAST_REMINDER_STATE))
     render.write_checkpoint(ctx.proj, ctx.ledger, ctx.tampered)
     print(f"plan-engine: post-compact audit — missing anchors: {missing or 'none'}. "
           "Re-anchoring is required before the next code edit.")
@@ -349,6 +351,8 @@ def on_session_start(data: Dict[str, Any]) -> int:
 
     if data.get("session_id"):
         _clear_strikes(ctx.proj, f"stop:{data.get('session_id')}")
+    with contextlib.suppress(OSError):
+        core.remove(ctx.proj.path(core.LAST_REMINDER_STATE))
     text = render.write_checkpoint(ctx.proj, ctx.ledger, ctx.tampered)
     core.log(ctx.proj, "session_start", source=data.get("source"),
              session_id=data.get("session_id"))
@@ -401,6 +405,27 @@ def _capture(ctx: Ctx, source: str, text: str, data: Dict[str, Any],
                 pass
 
 
+def _prompt_reminder_state(ctx: Ctx) -> Dict[str, Any]:
+    reanchor = core.reanchor_state(ctx.proj)
+    return {
+        "plan_id": ctx.ledger.get("plan_id"),
+        "active_phase_id": ctx.phase["id"] if ctx.phase else None,
+        "status": ctx.phase.get("status") if ctx.phase else None,
+        "unpassed_ids": [a.get("id") for a in unpassed(ctx.phase)] if ctx.phase else [],
+        "reanchor": bool(reanchor),
+        "tampered": bool(ctx.tampered),
+    }
+
+
+def _read_reminder_state(proj: Project) -> Optional[Dict[str, Any]]:
+    try:
+        with open(proj.path(core.LAST_REMINDER_STATE), encoding="utf-8") as fh:
+            raw = json.load(fh)
+        return raw if isinstance(raw, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
 def on_prompt_submit(data: Dict[str, Any]) -> int:
     ctx = context(data, check_hmac=True, seal_if_missing=True)
     if ctx is None:
@@ -417,7 +442,14 @@ def on_prompt_submit(data: Dict[str, Any]) -> int:
         return 0
     if source == "user_prompt" and data.get("session_id"):
         _clear_strikes(ctx.proj, f"stop:{data.get('session_id')}")
-    print(render.reminder(ctx.proj, ctx.ledger, ctx.tampered))
+    cur_state = _prompt_reminder_state(ctx)
+    prev_state = _read_reminder_state(ctx.proj)
+    if prev_state == cur_state:
+        print(render.delta_reminder(ctx.proj, ctx.ledger, ctx.tampered, core.reanchor_state(ctx.proj)))
+    else:
+        print(render.reminder(ctx.proj, ctx.ledger, ctx.tampered))
+        with contextlib.suppress(OSError):
+            core.atomic_write_json(ctx.proj.path(core.LAST_REMINDER_STATE), cur_state)
     return 0
 
 
@@ -466,6 +498,7 @@ def _all_cli_subcmds(cmd: str, depth: int = 0) -> Optional[List[str]]:
                 return None
             mode_subs: List[str] = []
             for seg in guards.segments(lexed.toks):
+                guards._strip_keywords(seg)
                 kind = guards.sanctioned(seg.argv)
                 if kind is None:
                     continue
@@ -1128,6 +1161,35 @@ def _cv_last_stop_matches(state: Optional[Dict[str, Any]], cur_key: str, session
     return None
 
 
+def _parse_v2_status_meta(stdout: str) -> Tuple[str, int, bool, str]:
+    """Extract (head, stash_count, dirty, status_fingerprint) from porcelain=v2 --branch --show-stash -z."""
+    head = ""
+    stash_count = 0
+    status_tokens: List[str] = []
+    tokens = stdout.split("\0")
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        i += 1
+        if not tok:
+            continue
+        if tok.startswith("# "):
+            if tok.startswith("# branch.oid "):
+                oid = tok[len("# branch.oid ") :].strip()
+                head = "" if oid == "(initial)" else oid
+            elif tok.startswith("# stash "):
+                raw_n = tok[len("# stash ") :].strip()
+                if raw_n.isdigit():
+                    stash_count = int(raw_n)
+            continue
+        status_tokens.append(tok)
+        if tok[0] == "2" and i < n:
+            status_tokens.append(tokens[i])
+            i += 1
+    return head, stash_count, bool(status_tokens), core.sha256_text("\0".join(status_tokens))
+
+
 def _cv_stop_blocked(proj: Project, session_id: str) -> bool:
     """Coordinate with claude-verification's verify_on_stop.py (contract commit 96eeaf88eaac).
     Returns True when verify_on_stop.py blocked this Stop state, so NPD defers silently (F-094)."""
@@ -1141,20 +1203,20 @@ def _cv_stop_blocked(proj: Project, session_id: str) -> bool:
         f"{core.sha256_text(os.path.realpath(proj.root))[:16]}.json",
     )
     state = _read_cv_state(state_file)
-    rc_st, status = _git_out(proj.root, ["status", "--porcelain", "-z", "--untracked-files=normal"])
+    rc_st, v2_out = _git_out(
+        proj.root,
+        ["status", "--porcelain=v2", "--branch", "--show-stash", "-z", "--untracked-files=normal"],
+    )
     if rc_st != 0:
         return False
-    dirty = bool(status.strip("\0\n "))
+    head, stash_count, dirty, status_fp = _parse_v2_status_meta(v2_out)
     if state is None and not dirty:
         return False
-    rc_h, head_out = _git_out(proj.root, ["rev-parse", "--verify", "-q", "HEAD"])
-    head = head_out.strip() if rc_h == 0 else ""
     stash = ""
-    rc_sr, _ = _git_out(proj.root, ["rev-parse", "--verify", "-q", "refs/stash"])
-    if rc_sr == 0:
+    if stash_count > 0:
         rc_sl, stash_out = _git_out(proj.root, ["stash", "list", "--format=%H"])
         stash = stash_out.strip() if rc_sl == 0 else ""
-    cur_key = f"{head}:{core.sha256_text(status)}:{stash}"
+    cur_key = f"{head}:{status_fp}:{stash}"
 
     matched = _cv_last_stop_matches(state, cur_key, session_id)
     if matched is not None:

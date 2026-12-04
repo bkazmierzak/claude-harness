@@ -244,6 +244,29 @@ def reminder(proj: Project, ledger: Dict[str, Any], tampered: bool) -> str:
     return clip("\n".join(lines), REMINDER_MAX)
 
 
+def delta_reminder(
+    proj: Project,
+    ledger: Dict[str, Any],
+    tampered: bool,
+    reanchor: Optional[Dict[str, Any]],
+) -> str:
+    phase = active_phase(ledger)
+    pid = phase["id"] if phase else "none"
+    status = phase.get("status") if phase else "complete"
+    if tampered:
+        flag = " [TAMPERED: restore-ledger]"
+    elif reanchor:
+        flag = " [REANCHOR REQUIRED: ack-reanchor]"
+    else:
+        open_n = len(unpassed(phase)) if phase else 0
+        flag = f" ({open_n} unpassed)" if phase else ""
+    msg = (
+        f"[plan-engine] {ledger['plan_id']} phase {pid} [{status}]{flag} — "
+        "unchanged; use /plan-triage before scope/decision changes (`ledger-cli status`)."
+    )
+    return clip(msg, 280)
+
+
 def preserve_block(proj: Project, ledger: Dict[str, Any]) -> str:
     phase = active_phase(ledger)
     adr_ids = [r.get("id") for r in core.adrs(proj)[-2:]]

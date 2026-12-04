@@ -1,6 +1,6 @@
 [project]
 name = "claude-harness"
-version = "0.1.0"
+version = "0.2.0"
 description = "Portable verification and plan-engine harness for Claude Code"
 readme = "README.md"
 license = { text = "MIT" }

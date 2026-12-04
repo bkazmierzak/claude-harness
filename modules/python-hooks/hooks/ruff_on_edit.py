@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from contextlib import suppress
 from pathlib import Path
 from typing import List, Optional
 
@@ -408,25 +409,97 @@ def _uv_lock_ruff_version_fallback(text: str) -> Optional[str]:
     return None
 
 
-def _uv_lock_ruff_version(uv_lock: Path) -> Optional[str]:
-    if not uv_lock.is_file():
+_UVLOCK_CACHE_ERRORS = (OSError, ValueError, TypeError)
+_UVLOCK_CACHE_MAX = 64
+
+
+def _uvlock_cache_path() -> Optional[Path]:
+    tmp = os.environ.get("TMPDIR") or tempfile.gettempdir()
+    if not tmp:
         return None
+    uid = str(os.getuid()) if hasattr(os, "getuid") else "user"
+    return Path(tmp) / f"claude-harness-uvlock-{uid}.json"
+
+
+def _read_uvlock_cache(cache_path: Path) -> dict:
+    try:
+        st = cache_path.lstat()
+        if os.path.islink(str(cache_path)):
+            return {}
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            return {}
+        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except _UVLOCK_CACHE_ERRORS:
+        return {}
+
+
+def _write_uvlock_cache(cache_path: Path, data: dict) -> None:
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        trimmed = dict(list(data.items())[-_UVLOCK_CACHE_MAX:])
+        fd, tmp = tempfile.mkstemp(prefix=".uvlock-cache-", dir=str(cache_path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(trimmed, fh, sort_keys=True)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, str(cache_path))
+        except BaseException:
+            with suppress(OSError):
+                os.remove(tmp)
+            raise
+    except _UVLOCK_CACHE_ERRORS:
+        return
+
+
+def _uv_lock_ruff_version(uv_lock: Path) -> Optional[str]:
+    try:
+        st = uv_lock.stat()
+        if not uv_lock.is_file():
+            return None
+        key = os.path.realpath(str(uv_lock))
+        mtime_ns = int(st.st_mtime_ns)
+        size = int(st.st_size)
+    except OSError:
+        return None
+
+    cache_path = _uvlock_cache_path()
+    cache_data: dict = {}
+    if cache_path is not None:
+        cache_data = _read_uvlock_cache(cache_path)
+        entry = cache_data.get(key)
+        if (
+            isinstance(entry, dict)
+            and entry.get("mtime_ns") == mtime_ns
+            and entry.get("size") == size
+            and "version" in entry
+        ):
+            cached_ver = entry.get("version")
+            return cached_ver if isinstance(cached_ver, str) or cached_ver is None else None
+
     try:
         text = uv_lock.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return None
+    ver: Optional[str] = None
     if tomllib is not None:
         try:
             data = tomllib.loads(text)
             for pkg in data.get("package", []):
                 if isinstance(pkg, dict) and pkg.get("name") == "ruff":
-                    ver = pkg.get("version")
-                    if isinstance(ver, str) and ver:
-                        return ver
-            return None
+                    raw_ver = pkg.get("version")
+                    if isinstance(raw_ver, str) and raw_ver:
+                        ver = raw_ver
+                        break
         except Exception:
-            return None
-    return _uv_lock_ruff_version_fallback(text)
+            ver = None
+    else:
+        ver = _uv_lock_ruff_version_fallback(text)
+
+    if cache_path is not None:
+        cache_data[key] = {"mtime_ns": mtime_ns, "size": size, "version": ver}
+        _write_uvlock_cache(cache_path, cache_data)
+    return ver
 
 
 def find_ruff_config(start: Path) -> Optional[Path]:
@@ -621,6 +694,8 @@ def main() -> None:
                 "--fix",
                 "--force-exclude",
                 "--quiet",
+                "--output-format",
+                "concise",
                 str(resolved),
                 cwd=cwd,
                 root=repo_root,
@@ -639,6 +714,8 @@ def main() -> None:
                 "--fix",
                 "--force-exclude",
                 "--quiet",
+                "--output-format",
+                "concise",
                 str(resolved),
                 cwd=cwd,
                 root=repo_root,
@@ -659,21 +736,8 @@ def main() -> None:
             resolved=resolved,
             contained_flag=use_contain,
         )
-        remaining = _run_step(
-            ruff_cmd,
-            "check",
-            "--force-exclude",
-            "--quiet",
-            "--output-format",
-            "concise",
-            str(resolved),
-            cwd=cwd,
-            root=repo_root,
-            resolved=resolved,
-            contained_flag=use_contain,
-        )
-        report = remaining.stdout.strip()
-        if remaining.returncode != 0 and report:
+        report = first.stdout.strip()
+        if first.returncode != 0 and report:
             lines = report.splitlines()
             if len(lines) > MAX_REPORT_LINES:
                 lines = lines[:MAX_REPORT_LINES] + [f"... ({len(lines) - MAX_REPORT_LINES} more)"]

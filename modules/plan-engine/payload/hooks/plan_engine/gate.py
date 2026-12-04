@@ -140,9 +140,22 @@ def cached_cmd_pass(proj: Project, cmd: str, fp: str, ledger_digest: str) -> Opt
     return hs.lookup_check_pass(core.home(), proj.root, cmd, fp, _check_fast_hash(proj.root))
 
 
+def deduplicate_commands(commands: Sequence[Tuple[str, str]]) -> List[Tuple[str, str]]:
+    """Keep first-seen (label, cmd) for each unique command string."""
+    seen = set()
+    out: List[Tuple[str, str]] = []
+    for label, cmd in commands:
+        if cmd in seen:
+            continue
+        seen.add(cmd)
+        out.append((label, cmd))
+    return out
+
+
 def run_gate(proj: Project, ledger: Dict[str, Any], phase: Dict[str, Any],
              tampered: bool = False,
-             *, require_verdict_hmac: bool = False) -> Tuple[bool, List[str], str, List[Dict[str, Any]]]:
+             *, require_verdict_hmac: bool = False,
+             use_cache: bool = True) -> Tuple[bool, List[str], str, List[Dict[str, Any]]]:
     """Return (ok, failures, fingerprint, command_results). Cheap checks first."""
     failures: List[str] = []
     results: List[Dict[str, Any]] = []
@@ -181,12 +194,13 @@ def run_gate(proj: Project, ledger: Dict[str, Any], phase: Dict[str, Any],
     commands += [("baseline regression", c) for c in ledger.get("baseline_regression_commands", [])]
     commands += [(f"{i['id']} check_cmd", i["check_cmd"]) for i in live_invariants(ledger)
                  if i.get("check_cmd")]
+    commands = deduplicate_commands(commands)
     dig = core.ledger_digest(ledger)
     per_cmd = float(ledger.get("command_timeout_s", 900))
     deadline = time.monotonic() + TOTAL_BUDGET_S
     fresh_passes: List[Tuple[str, str]] = []
     for label, cmd in commands:
-        hit = cached_cmd_pass(proj, cmd, fp, dig)
+        hit = cached_cmd_pass(proj, cmd, fp, dig) if use_cache else None
         if hit is not None:
             hit["label"] = label
             results.append(hit)

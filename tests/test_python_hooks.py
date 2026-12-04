@@ -416,7 +416,7 @@ class TestRuffOnEdit(unittest.TestCase):
                 with mock.patch.object(ruff_on_edit.subprocess, "run", side_effect=fake_run):
                     out = _run_ruff_main(json.dumps({"tool_input": {"file_path": str(target)}}))
 
-            self.assertEqual(len(calls), 3)
+            self.assertEqual(len(calls), 2)
             for cmd, kw in calls:
                 self.assertIn("--force-exclude", cmd)
                 self.assertEqual(kw["cwd"], str(repo))
@@ -481,6 +481,61 @@ class TestRuffOnEdit(unittest.TestCase):
             with mock.patch.dict(os.environ, {"PATH": f"{shim_dir}:/usr/bin:/bin"}, clear=False):
                 _run_ruff_main(json.dumps({"tool_input": {"file_path": str(src_file)}}))
             self.assertFalse(log_file.exists())
+
+    def test_ruff_on_edit_two_pass_and_uv_lock_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / ".git").mkdir()
+            (root / "ruff.toml").write_text("[lint]\nselect = ['F']\n", encoding="utf-8")
+            target = root / "src" / "m.py"
+            target.parent.mkdir()
+            target.write_text("print(unknown)\n", encoding="utf-8")
+            uv_lock = root / "uv.lock"
+            uv_lock.write_text('version = 1\n\n[[package]]\nname = "ruff"\nversion = "0.4.0"\n', encoding="utf-8")
+            tmp_cache_dir = root / "tmpdir"
+            tmp_cache_dir.mkdir()
+
+            calls = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(cmd)
+                if len(calls) == 1:
+                    return subprocess.CompletedProcess(
+                        cmd, 1, stdout="src/m.py:1:7: F821 Undefined name `unknown`\n", stderr=""
+                    )
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with mock.patch.dict(os.environ, {"TMPDIR": str(tmp_cache_dir)}, clear=False):
+                # Warm cache + check 2-pass call shape
+                with mock.patch.object(ruff_on_edit.shutil, "which", return_value="/usr/bin/uv"):
+                    with mock.patch.object(ruff_on_edit.subprocess, "run", side_effect=fake_run):
+                        with mock.patch.object(ruff_on_edit, "_needs_containment", return_value=False):
+                            out = _run_ruff_main(json.dumps({"tool_input": {"file_path": str(target)}}))
+
+                self.assertEqual(len(calls), 2, calls)
+                self.assertEqual(calls[0][:4], ["/usr/bin/uv", "run", "--frozen", "--offline"])
+                self.assertIn("--fix", calls[0])
+                self.assertIn("--output-format", calls[0])
+                self.assertIn("concise", calls[0])
+                self.assertIn("format", calls[1])
+                self.assertIn("F821", json.loads(out)["hookSpecificOutput"]["additionalContext"])
+
+                # 2nd call to _uv_lock_ruff_version with same (mtime_ns, size) must hit $TMPDIR cache without tomllib.loads
+                cache_files = list(tmp_cache_dir.glob("*"))
+                self.assertTrue(cache_files, "expected uv.lock cache file in TMPDIR")
+                with mock.patch.object(
+                    ruff_on_edit,
+                    "tomllib",
+                    mock.Mock(loads=mock.Mock(side_effect=AssertionError("expected $TMPDIR cache hit"))),
+                ):
+                    self.assertEqual(ruff_on_edit._uv_lock_ruff_version(uv_lock), "0.4.0")
+
+                # Changing uv.lock invalidates cache and reads new version
+                uv_lock.write_text(
+                    'version = 1\n\n[[package]]\nname = "ruff"\nversion = "0.5.0"\n\n# extra\n',
+                    encoding="utf-8",
+                )
+                self.assertEqual(ruff_on_edit._uv_lock_ruff_version(uv_lock), "0.5.0")
 
 
 if __name__ == "__main__":

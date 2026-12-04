@@ -949,11 +949,13 @@ p = p.replace("SANDBOX_EXEC = \"/usr/bin/sandbox-exec\"", "SANDBOX_EXEC = \"/non
 pathlib.Path(sys.argv[2]).write_text(p)
 ' "$hooks/verify_on_stop.py" "$work/nosb/verify_on_stop.py"
     [ -f "$hooks/_verify_state.py" ] && cp "$hooks/_verify_state.py" "$work/nosb/_verify_state.py"
-    if [ -f "$hooks/_harness_contain.py" ]; then
-      cp "$hooks/_harness_contain.py" "$work/nosb/_harness_contain.py"
-    elif [ -f "$here/../../core/runtime/hooks/_harness_contain.py" ]; then
-      cp "$here/../../core/runtime/hooks/_harness_contain.py" "$work/nosb/_harness_contain.py"
-    fi
+    for rt in _harness_contain.py _harness_state.py; do
+      if [ -f "$hooks/$rt" ]; then
+        cp "$hooks/$rt" "$work/nosb/$rt"
+      elif [ -f "$here/../../core/runtime/hooks/$rt" ]; then
+        cp "$here/../../core/runtime/hooks/$rt" "$work/nosb/$rt"
+      fi
+    done
     misserr=$(printf '{"stop_hook_active":false}' | env -i PATH="$PATH" HOME="$chome" TMPDIR="$ctmp" \
       CLAUDE_PROJECT_DIR="$crepo" "$pyabs" "$work/nosb/verify_on_stop.py" 2>&1 >/dev/null)
     record "contain [(f) missing sandbox-exec blocks -> 2]" 2 "$?"
@@ -1038,7 +1040,7 @@ if command -v just >/dev/null 2>&1; then
   record "stop-state [real UserPromptSubmit resets retries -> 2]" 2 "$?"
   has "stop-state [reset restarts at attempt 1/3]" "$e_reset" "attempt 1/3"
 
-  : >"$sgrepo/flag.ok"
+  printf 'fixed\n' >"$sgrepo/flag.ok"
   sgit "$sgrepo" add flag.ok
   sgit "$sgrepo" -c user.name=t -c user.email=t@t commit -qm fix-commit --no-verify
   rm -f "$sgtmp/sg.count"

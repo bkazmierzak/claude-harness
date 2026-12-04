@@ -2,6 +2,7 @@
 ## Multi-phase plan engine (global)
 - Multi-phase work (>1 phase or >3 files): after the plan is approved, run `/plan-init` in that repo to create a hook-enforced ledger, then mirror its phases into Tasks (`TaskCreate` subject `[<plan_id>:<Pn>] <title>` + `addBlockedBy`).
 - Single-step or ad-hoc work needs no ledger; the plan hooks stay silent where no plan is active.
+- For simple ≤3-file tasks with no active plan, stop once the edit and a single targeted verification pass without redundant exploration.
 - With an active plan, the main session is a thin orchestrator:
   1. `@agent-phase-implementer` implements one phase.
   2. `@agent-phase-verifier`, given ONLY the phase ID, verifies independently.

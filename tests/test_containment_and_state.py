@@ -461,7 +461,7 @@ class TestRuffContainment(unittest.TestCase):
         ):
             ruff_on_edit.main()
 
-        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(calls), 2)
         for args, kw in calls:
             self.assertEqual(os.path.realpath(args[0]), os.path.realpath(str(venv_ruff)))
             allow_write = kw["allow_write"]

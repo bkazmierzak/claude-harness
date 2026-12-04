@@ -9,13 +9,15 @@
 ```text
 claude-harness/
 ├── LICENSE                         # MIT License (Blake Kazmierzak, 2026)
-├── pyproject.toml                  # Ruff lint config, version 0.1.0 & Python >=3.9 metadata
+├── pyproject.toml                  # Ruff lint config, version 0.2.0 & Python >=3.9 metadata
+├── VERSION                         # Release version string (0.2.0)
 ├── install.sh                      # Dual-mode installer (local checkout or pinned GitHub tarball)
 ├── bin/
-│   └── claude-harness              # Bash 3.2+ CLI (version 0.1.0; install, check, update, uninstall, init-repo, status)
+│   └── claude-harness              # Bash 3.2+ CLI (version 0.2.0; install, check, update, uninstall, init-repo, status)
 ├── core/
-│   ├── protected-paths.json        # Schema 2 protected path rules (edit_write_deny + sandbox_deny_write)
-│   └── merge.py                    # Python 3.9+ stdlib overlay, manifest (0.1.0), semantic check, uninstall engine
+│   ├── protected-paths.json        # Schema 2 protected path rules (edit_write_deny, sandbox_deny_read, sandbox_deny_write)
+│   ├── runtime/hooks/              # Shared runtime helpers (_harness_contain.py, _harness_state.py)
+│   └── merge.py                    # Python 3.9+ stdlib overlay, manifest (0.2.0), semantic check, uninstall engine
 ├── modules/
 │   ├── verification/               # Global PreToolUse, Stop, SessionStart, UserPromptSubmit hooks & blind-reviewer
 │   ├── verification-kit/           # Project Tier-1 templates installed by `init-repo`
@@ -31,15 +33,11 @@ claude-harness/
 
 ## 2. `core/protected-paths.json` (Schema 2)
 
-`core/protected-paths.json` is the single source of truth for human-owned configuration and harness paths. Schema `2` separates tool-level `Edit`/`Write` denials from OS-level `sandbox.filesystem.denyWrite` paths:
+`core/protected-paths.json` is the single source of truth for human-owned configuration and harness paths. Schema `2` separates tool-level `Edit`/`Read` denials from OS-level `sandbox.filesystem.denyRead` / `denyWrite` paths:
 
-1. **`edit_write_deny` (12 patterns)**: Expanded by `core/merge.py` into both `Edit(<pattern>)` and `Write(<pattern>)` rules inside `permissions.deny` whenever a module sets `"uses_protected_paths": true` (`modules/verification`):
-   - `~/.claude/CLAUDE.md`, `~/.claude/settings.json`, `~/.claude/hooks/**`, `~/.claude/agents/**`, `~/.claude/skills/**`, `~/.claude/verification-kit/**`, `~/.claude/verify-state/**`, `~/.claude/plan-state/**`
-   - `**/.claude/settings.json`, `**/.claude/settings.local.json`, `**/.git/hooks/**`, `**/.git/config`
-2. **`sandbox_deny_write` (7 patterns)**: Written directly into `sandbox.filesystem.denyWrite` (matching `modules/verification/settings.fragment.json` identically):
-   - `~/.claude/CLAUDE.md`, `~/.claude/settings.json`, `~/.claude/hooks`, `~/.claude/agents`, `~/.claude/skills`, `~/.claude/verification-kit`, `~/.claude/verify-state`
-
-Notice that `~/.claude/plan-state` is present in `edit_write_deny` (blocking `Edit`/`Write` tool calls) while intentionally **omitted** from `sandbox_deny_write` and explicitly added to `sandbox.filesystem.allowWrite` by `modules/plan-engine/module.json`, allowing `ledger-cli.py` to update plan state from inside sandboxed Bash (see [`SECURITY.md`](../SECURITY.md#2-f-004--claudeplan-state-remains-in-sandboxfilesystemallowwrite)).
+1. **`edit_write_deny`**: Expanded by `core/merge.py` into `Edit(<pattern>)` rules inside `permissions.deny` whenever a module sets `"uses_protected_paths": true` (`modules/verification`), protecting global `~/.claude` files, harness bin/share/manifest files, and repo `.claude`/`.git` targets (`~/.claude/plan-state/**` is omitted from `Edit(...)` rules to avoid Seatbelt collisions and is guarded by `guard_files.py`).
+2. **`sandbox_deny_read`**: Expanded into `sandbox.filesystem.denyRead` and `permissions.deny` `Read(...)` rules (including `~/.claude/verify-state`).
+3. **`sandbox_deny_write`**: Written directly into `sandbox.filesystem.denyWrite` (matching `modules/verification/settings.fragment.json` identically).
 
 ---
 
@@ -50,7 +48,7 @@ Each directory under `modules/<name>/` declares a `module.json` descriptor consu
 ```json
 {
   "name": "<name>",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "default_enabled": true,
   "files": [
     {"src": "hooks/foo.py", "dest": "hooks/foo.py", "mode": "0755"}
@@ -125,7 +123,7 @@ Installed at `$CLAUDE_DIR/.claude-harness-manifest.json`, the manifest tracks ex
 | Field | Type | Description |
 |---|---|---|
 | `schema` | `int` (`1`) | Manifest format version. |
-| `version` | `string` | Harness version (`"0.1.0"`). |
+| `version` | `string` | Harness version (`"0.2.0"`). |
 | `harness_ref` | `string` | `"local"` or release tag/ref from `.harness-ref`. |
 | `installed_at` | `string` | UTC ISO-8601 timestamp (ignored by semantic `check`). |
 | `modules` | `list[string]` | Sorted list of currently enabled module names. |

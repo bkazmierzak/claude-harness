@@ -1,6 +1,6 @@
 {
   "name": "plan-engine",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "default_enabled": true,
   "files": [
     {"src": "payload/agents/phase-implementer.md", "dest": "agents/phase-implementer.md", "mode": "0644"},

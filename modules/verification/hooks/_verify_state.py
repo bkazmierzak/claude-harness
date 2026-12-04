@@ -285,17 +285,208 @@ def git_head_and_stash(
     return head, stash
 
 
+def _parse_porcelain_v2_z(
+    stdout: str,
+) -> tuple[str, int, bool, list[str], str, list[str], list[str]]:
+    """Parse `git status --porcelain=v2 --branch --show-stash -z` output."""
+    tokens = stdout.split("\0")
+    head = ""
+    stash_count = 0
+    status_tokens: list[str] = []
+    raw_paths: list[str] = []
+    all_changed: list[str] = []
+    all_deleted: list[str] = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        i += 1
+        if not tok:
+            continue
+        if tok.startswith("# "):
+            if tok.startswith("# branch.oid "):
+                oid = tok[len("# branch.oid ") :].strip()
+                head = "" if oid == "(initial)" else oid
+            elif tok.startswith("# stash "):
+                raw_n = tok[len("# stash ") :].strip()
+                if raw_n.isdigit():
+                    stash_count = int(raw_n)
+            continue
+        status_tokens.append(tok)
+        kind = tok[0]
+        if kind == "1":
+            parts = tok.split(" ", 8)
+            if len(parts) == 9:
+                p = parts[8]
+                raw_paths.append(p)
+                all_changed.append(p)
+        elif kind == "u":
+            parts = tok.split(" ", 10)
+            if len(parts) == 11:
+                p = parts[10]
+                raw_paths.append(p)
+                all_changed.append(p)
+        elif kind == "2":
+            parts = tok.split(" ", 9)
+            if len(parts) == 10:
+                p = parts[9]
+                raw_paths.append(p)
+                all_changed.append(p)
+            if i < n:
+                orig = tokens[i]
+                status_tokens.append(orig)
+                if orig:
+                    raw_paths.append(orig)
+                    all_deleted.append(orig)
+                i += 1
+        elif kind == "?":
+            p = tok[2:]
+            raw_paths.append(p)
+            all_changed.append(p)
+
+    changed_paths = [
+        p
+        for p in dict.fromkeys(raw_paths)
+        if p and not any(part in ("node_modules", ".venv") for part in p.rstrip("/").split("/"))
+    ]
+    dirty = bool(status_tokens)
+    status_fingerprint = sha256_text("\0".join(status_tokens))
+    return head, stash_count, dirty, changed_paths, status_fingerprint, all_changed, all_deleted
+
+
+def git_status_and_meta(
+    root: str,
+    run_fn: Callable[[list[str], str], subprocess.CompletedProcess[str]] | None = None,
+) -> tuple[str, int, bool, list[str], str]:
+    """Run one `git status --porcelain=v2 --branch --show-stash -z` call and extract metadata.
+
+    Returns `(head, stash_count, dirty, changed_paths, status_fingerprint)`.
+    On git error (`returncode != 0`), returns `("", 0, False, [], "")`.
+    """
+    runner = run_fn or _default_run
+    res = runner(
+        [
+            "git",
+            *_harness_contain.SAFE_GIT_ARGS,
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "--show-stash",
+            "-z",
+            "--untracked-files=normal",
+        ],
+        root,
+    )
+    if res.returncode != 0:
+        return "", 0, False, [], ""
+    head, stash_count, dirty, changed_paths, status_fp, _chg, _del = _parse_porcelain_v2_z(
+        res.stdout
+    )
+    return head, stash_count, dirty, changed_paths, status_fp
+
+
+def git_stash_list(
+    root: str,
+    stash_count: int = 1,
+    run_fn: Callable[[list[str], str], subprocess.CompletedProcess[str]] | None = None,
+) -> str:
+    """Return newline-joined stash commit hashes; runs git only when `stash_count > 0`."""
+    if stash_count <= 0:
+        return ""
+    runner = run_fn or _default_run
+    res = runner(["git", *_harness_contain.SAFE_GIT_ARGS, "stash", "list", "--format=%H"], root)
+    return res.stdout.strip() if res.returncode == 0 else ""
+
+
+def _excluded_rel(rel: str) -> bool:
+    for prefix in (".claude/plan-state/", ".claude/settings.local.json"):
+        p = prefix.rstrip("/")
+        if rel == p or rel.startswith(p + "/"):
+            return True
+    return False
+
+
+def compute_tree_fingerprint(
+    root: str,
+    run_fn: Callable[[list[str], str], subprocess.CompletedProcess[str]] | None = None,
+) -> str:
+    """Compute git tree content fingerprint matching `plan_engine.gitops.fingerprint(root, True)`."""
+    runner = run_fn or _default_run
+    git_prefix = ["git", *_harness_contain.SAFE_GIT_ARGS]
+    blobs: dict[str, str] = {}
+    ls = runner([*git_prefix, "ls-files", "-s", "-z"], root)
+    if ls.returncode != 0:
+        return "unavailable"
+    for entry in ls.stdout.split("\0"):
+        if not entry or "\t" not in entry:
+            continue
+        meta, path = entry.split("\t", 1)
+        parts = meta.split(" ")
+        if len(parts) < 3:
+            continue
+        sha, stage = parts[1], parts[2]
+        if stage == "0" or path not in blobs:
+            blobs[path] = sha
+
+    st = runner([*git_prefix, "status", "--porcelain=v2", "-z", "-uall"], root)
+    if st.returncode != 0:
+        return "unavailable"
+    _h, _sc, _d, _cp, _sfp, changed, deleted = _parse_porcelain_v2_z(st.stdout)
+    for path in deleted:
+        blobs.pop(path, None)
+    to_hash: list[str] = []
+    for path in changed:
+        full = os.path.join(root, path)
+        if os.path.isfile(full):
+            to_hash.append(path)
+        elif not os.path.lexists(full):
+            blobs.pop(path, None)
+    if to_hash:
+        try:
+            proc = subprocess.run(
+                [*git_prefix, "hash-object", "--no-filters", "--stdin-paths"],
+                cwd=root,
+                input="\n".join(to_hash) + "\n",
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=10.0,
+                check=False,
+            )
+        except SUBPROCESS_ERRORS:
+            return "unavailable"
+        shas = proc.stdout.split()
+        if proc.returncode != 0 or len(shas) != len(to_hash):
+            return "unavailable"
+        blobs.update(zip(to_hash, shas))
+
+    h = hashlib.sha256()
+    for path in sorted(blobs):
+        if _excluded_rel(path):
+            continue
+        h.update(f"{path}\0{blobs[path]}\n".encode("utf-8", "surrogateescape"))
+    return "git:" + h.hexdigest()
+
+
 def record_baseline(
     root: str,
     home: str,
     session_id: str,
     run_fn: Callable[[list[str], str], subprocess.CompletedProcess[str]] | None = None,
     force: bool = False,
+    *,
+    head: str | None = None,
+    stash: str | None = None,
 ) -> dict[str, object]:
     existing = read_state(root, home)
     if not force and existing is not None:
         return existing
-    head, stash = git_head_and_stash(root, run_fn)
+    if head is None or stash is None:
+        g_head, g_stash = git_head_and_stash(root, run_fn)
+        if head is None:
+            head = g_head
+        if stash is None:
+            stash = g_stash
     cf_hash = compute_check_fast_hash(root)
     verified: list[object] = []
     retries: dict[str, object] = {}

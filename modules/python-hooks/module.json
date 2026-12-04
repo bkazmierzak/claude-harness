@@ -1,6 +1,6 @@
 {
   "name": "python-hooks",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "default_enabled": false,
   "files": [
     {"src": "hooks/pip_guard.py", "dest": "hooks/pip_guard.py", "mode": "0644"},
@@ -13,7 +13,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "[ ! -f \"$HOME/.claude/hooks/pip_guard.py\" ] && exit 0; exec python3 -I \"$HOME/.claude/hooks/pip_guard.py\"",
+            "command": "[ ! -f \"$HOME/.claude/hooks/pip_guard.py\" ] && exit 0; _in=$(cat); case \"$_in\" in *[Pp][Ii][Pp]*|*[Uu][Vv]*|*[Cc][Oo][Nn][Dd][Aa]*|*[Pp][Yy][Tt][Hh][Oo][Nn]*|*[Pp][Yy][Pp][Yy]*|*[Pp][Oo][Ee][Tt][Rr][Yy]*|*[Pp][Dd][Mm]*|*[Rr][Yy][Ee]*|*[Hh][Aa][Tt][Cc][Hh]*|*[Mm][Aa][Mm][Bb][Aa]*|*easy_install*|*\\\\*) printf '%s' \"$_in\" | exec python3 -I \"$HOME/.claude/hooks/pip_guard.py\" ;; *) exit 0 ;; esac",
             "timeout": 10
           }
         ]
@@ -25,7 +25,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "[ ! -f \"$HOME/.claude/hooks/ruff_on_edit.py\" ] && exit 0; exec python3 -I \"$HOME/.claude/hooks/ruff_on_edit.py\"",
+            "command": "[ ! -f \"$HOME/.claude/hooks/ruff_on_edit.py\" ] && exit 0; _in=$(cat); case \"$_in\" in *.py\\\"*|*.pyi\\\"*) printf '%s' \"$_in\" | exec python3 -I \"$HOME/.claude/hooks/ruff_on_edit.py\" ;; *) exit 0 ;; esac",
             "timeout": 30
           }
         ]

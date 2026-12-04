@@ -4,6 +4,24 @@ All notable changes to `claude-harness` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-04
+
+### Added
+
+- **Shared Runtime Containment & Host Authority (`core/runtime/hooks/`)**:
+  - Added `_harness_contain.py` (macOS `/usr/bin/sandbox-exec` with post-allow `DENY_WRITE` exclusions for `.git/config`, `.git/hooks`, `.claude/settings*.json`, and `verification.lock`, plus Linux `bwrap` backend, secret env stripping, `SAFE_GIT_ARGS`, and `os.killpg` process-group cleanup on timeout).
+  - Added `_harness_state.py` storing a host-only `0600` HMAC key (`~/.claude/verify-state/`), sealed ledger HMAC verification, `PreToolUse` → `PostToolUse` CLI tickets, attested `verifier_verdict` signatures, and host-verified `(cmd, tree_fp, check_fast_hash)` check-pass cache.
+  - Added `VERSION` file (`0.2.0`) and bumped `pyproject.toml`, `core/merge.py`, `install.sh`, `bin/claude-harness`, and all `modules/*/module.json` to `0.2.0`.
+
+### Fixed & Changed
+
+- **Seatbelt Compatibility & Protected Paths (`CRITICAL-1`, `HIGH-6`)**: Removed `~/.claude/plan-state/**` from `core/protected-paths.json` `edit_write_deny` (enforced by `guard_files.py` `HOME_PROTECTED` even when no plan is active) and dropped invalid `Write(...)` rules in `core/merge.py` so Claude Code's Seatbelt compiler keeps `plan-state` writable for `ledger-cli.py`. Added `~/.claude/verify-state` to `sandbox_deny_read` + `Read(...)` deny, and added harness manifest/share/bin paths to protected paths.
+- **Host RCE & `F-048` Pinning Hardening (`CRITICAL-2/3/4`, `HIGH-5`)**: Routed `gate.run_cmd()` and repo-resolved `ruff_on_edit.py` (`.venv` / `uv run`) through `_harness_contain.run_contained()`; passed `SAFE_GIT_ARGS` across all host git calls; stopped trusting agent-writable `progress-log.jsonl` in `gate.py`; hashed top-level `set`/`export`/`VAR :=` directives and absent `justfile` (`__ABSENT__`) in `compute_check_fast_hash()`, restricting `verify_session.py` baseline resets to `startup`/`clear`; closed `zip`/`7z`/`cpio`/`curl -o`/`wget -O` and `git push --receive-pack`/`--exec` bypasses.
+- **Single-Session `plan-engine`, Tiered ADRs & Compaction Re-Anchor (`HIGH-7`, `HIGH-8`)**: Enabled single-session phase execution without requiring `CLAUDE_CODE_TASK_LIST_ID`; allowed verified post-`init` `user_prompt` records to authorize safe Tier-1 ADR ops (`expand_allowed_paths`, `amend_criterion`, `allow_test_changes`); enforced `.needs-reanchor` and ledger tamper gating across `Bash` (including brace-grouped `{ ...; }` CLI calls via `_strip_keywords`); added `rejected_hypothesis` rendering to `checkpoint()`.
+- **Clean-Room Verifiers & Hook Failure Parity (`HIGH-9`, `MEDIUM-11`)**: Reordered `phase-verifier.md` to reconstruct diffs before reading criteria/ADRs; added `"onFailure": "block"` and `timeout: 15` to `blind-reviewer.md` and `phase-verifier.md`; hardened `blind-diff-review.sh` (`codex exec --sandbox read-only -C "$work_cwd"`, `--bare`-first with isolated `HOME` retry on OAuth error); invoked guard hooks via `python3 -I` and ensured missing fail-open hook scripts exit `0`.
+- **Installer Lifecycle Safety (`MEDIUM-10`)**: Preserved `manifest["modules"]` on bare `apply`/`install` and additive `--with-python-hooks`; replaced in-place `cp -p` in `bin/claude-harness` with symlink-refusing atomic temp-file + `mv -f`; pinned `cmd_update` default `--ref` to `v0.2.0`; enforced `only_if_unchanged` on `owned_settings` in `apply`/`uninstall` and `claude_md_markers` SHA-256 verification on `uninstall`; verified clean `v0.1.0 -> v0.2.0` upgrades.
+- **Latency & Trajectory Diet (`E7`, `E8`, `MEDIUM-12`, `MEDIUM-13`)**: Added single-`git` `status --porcelain=v2 --branch --show-stash -z` parser (`git_status_and_meta`) in `_verify_state.py`, `verify_on_stop.py`, and `_cv_stop_blocked`; deduplicated identical commands in `cmd_run_checks` and `gate.run_gate` with `--no-cache` support and shared host check cache in `verify_on_stop.py`; added inline bash pre-filters for `pip_guard.py` and `ruff_on_edit.py`, `$TMPDIR` `uv.lock` metadata cache and 2-pass `ruff_on_edit.py`, compact prompt `delta_reminder()`, and a concise trivial-task termination note in `CLAUDE.md.block`.
+
 ## [0.1.0] - 2026-12-01
 
 ### Added

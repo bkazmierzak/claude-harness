@@ -48,13 +48,13 @@ See [`benchmarks/METHODOLOGY.md`](benchmarks/METHODOLOGY.md) and [`benchmarks/RE
 ### Install via Pinned Release Tarball
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/bkazmierzak/claude-harness/v0.1.0/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/bkazmierzak/claude-harness/v0.2.0/install.sh | bash
 ```
 
 With opt-in Python hooks enabled:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/bkazmierzak/claude-harness/v0.1.0/install.sh | bash -s -- --with-python-hooks
+curl -fsSL https://raw.githubusercontent.com/bkazmierzak/claude-harness/v0.2.0/install.sh | bash -s -- --with-python-hooks
 ```
 
 ### Install from a Local Checkout
@@ -98,7 +98,7 @@ export PATH="$HOME/.local/bin:$PATH"
 |---|---|
 | `claude-harness install [options]` | Non-destructively install or update harness files, `CLAUDE.md` blocks, and `settings.json` overlays in `$CLAUDE_DIR`. |
 | `claude-harness check [options]` | Read-only semantic drift check against `$CLAUDE_DIR` (exits `0` if clean, `1` if drifted or missing). |
-| `claude-harness update [--ref <tag>] [options]` | Download release tarball (`--ref` defaults to `main` for `update`), atomically update CLI + share dir, and re-apply saved modules/`--base`. |
+| `claude-harness update [--ref <tag>] [options]` | Download release tarball (`--ref` defaults to `v0.2.0` for `update`), atomically update CLI + share dir, and re-apply saved modules/`--base`. |
 | `claude-harness uninstall [--dry-run] [--purge]` | Remove only harness-owned files, `settings.json` keys/hooks, and `CLAUDE.md` marker blocks, leaving user config intact. |
 | `claude-harness init-repo [dir] [options]` | Install the Tier-1 `verification-kit` into a Python/`uv` git repository (never overwrites existing files). |
 | `claude-harness status [--json]` | Show installed version, ref, active modules, `--base` path, owned file count, and drift summary. |
@@ -112,7 +112,7 @@ export PATH="$HOME/.local/bin:$PATH"
 | `--only <modules>` | `install`, `check`, `update`, `status`, `install.sh` | Comma-separated module list (`verification`, `verification-kit`, `plan-engine`, `python-hooks`) or `none`. Passing `--only verification` automatically includes `verification-kit`. |
 | `--with-python-hooks` | `install`, `check`, `update`, `status`, `install.sh` | Enable the opt-in `python-hooks` module alongside `--only` or default modules. |
 | `--base <file>` | `install`, `check`, `update`, `status`, `install.sh` | Merge a base JSON file beneath harness modules (`harness modules > --base > existing user keys`). |
-| `--ref <tag>` | `update`, `install.sh` | Git tag, branch, or SHA to fetch. **Note:** `install.sh` defaults `--ref` to `v0.1.0`, while `claude-harness update` defaults `--ref` to `main`. |
+| `--ref <tag>` | `update`, `install.sh` | Git tag, branch, or SHA to fetch (both `install.sh` and `claude-harness update` default `--ref` to `v0.2.0`). |
 | `--dry-run` | `install`, `update`, `uninstall`, `init-repo`, `install.sh` | Preview planned actions without modifying disk (`install.sh --dry-run` does not touch `~/.local/share` or `~/.local/bin`). |
 | `--purge` | `uninstall` | Also delete runtime state directories (`~/.claude/verify-state/` and `~/.claude/plan-state/`). |
 | `--force` | `install`, `update`, `uninstall`, `init-repo`, `install.sh` | Override Claude Code version gate, drop-refusal checks, locally modified `owned_files`/`CLAUDE.md` block protection (`init-repo` treats `--force` as a no-op and never overwrites). |
@@ -137,7 +137,7 @@ export PATH="$HOME/.local/bin:$PATH"
 | `CLAUDE_HARNESS_TMP` | `${TMPDIR:-/tmp}` | Parent directory for temporary staging/extraction directories. |
 | `CLAUDE_HARNESS_MAX_BACKUPS` | `3` | Maximum rotated backups (`*.bak.<timestamp>-<NN>-harness`) kept per modified file. |
 | `CLAUDE_HARNESS_REPO` | `bkazmierzak/claude-harness` | GitHub `owner/repo` used for remote tarball installs and `update`. |
-| `CLAUDE_HARNESS_REF` | `v0.1.0` (`install.sh`) / `main` (`update`) | Default release tag or branch when `--ref` is omitted. |
+| `CLAUDE_HARNESS_REF` | `v0.2.0` | Default release tag or branch when `--ref` is omitted. |
 | `CLAUDE_HARNESS_TARBALL_URL` | GitHub API tarball URL | Override tarball URL (`file://` or `http(s)://`) for offline mirrors/tests. |
 | `GH_TOKEN` / `GITHUB_TOKEN` | unset | Optional Bearer token for private GitHub tarball downloads (never printed). |
 | `CLAUDE_CODE_VERSION` | output of `claude --version` | Override Claude Code version detection (e.g., for testing). |

@@ -301,7 +301,7 @@ def cmd_deactivate(args: argparse.Namespace) -> int:
             src = proj.path(name)
             if os.path.exists(src):
                 shutil.move(src, os.path.join(archive, name))
-        for name in (core.NEEDS_REANCHOR, core.GATE_RETRIES, core.ALLOW_DIRTY):
+        for name in (core.NEEDS_REANCHOR, core.GATE_RETRIES, core.ALLOW_DIRTY, core.LAST_REMINDER_STATE):
             core.remove(proj.path(name))
         core.unregister(proj)
     out({"archived_to": archive, "hooks": "standing down for this project",
@@ -988,8 +988,11 @@ def cmd_log_event(args: argparse.Namespace) -> int:
 def cmd_run_checks(args: argparse.Namespace) -> int:
     proj, ledger, tampered = load(args, allow_tampered=args.gate)
     phase = require_phase(ledger, args.phase or ledger.get("active_phase_id"))
+    no_cache = bool(getattr(args, "no_cache", False))
     if args.gate:
-        ok, failures, fp, results = gate.run_gate(proj, ledger, phase, tampered)
+        ok, failures, fp, results = gate.run_gate(
+            proj, ledger, phase, tampered, use_cache=not no_cache
+        )
         core.log(proj, "gate_result", phase_id=phase["id"], ok=ok, fingerprint=fp, via="run-checks",
                  failures=[f[:500] for f in failures],
                  results=[{k: r.get(k) for k in ("label", "cmd", "exit", "seconds", "output_sha256")}
@@ -1004,6 +1007,7 @@ def cmd_run_checks(args: argparse.Namespace) -> int:
     checks += [("composition", c) for c in phase.get("composition_checks", [])]
     checks += [("baseline", c) for c in ledger.get("baseline_regression_commands", [])]
     checks += [(i["id"], i["check_cmd"]) for i in live_invariants(ledger) if i.get("check_cmd")]
+    checks = gate.deduplicate_commands(checks)
     timeout = float(ledger.get("command_timeout_s", 900))
     fp_before = gate.fingerprint(proj, phase.get("allowed_paths"))
     dig = core.ledger_digest(ledger)
@@ -1109,6 +1113,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("run-checks", parents=[common])
     s.add_argument("--phase")
     s.add_argument("--gate", action="store_true")
+    s.add_argument("--no-cache", action="store_true")
     s.set_defaults(fn=cmd_run_checks)
     sub.add_parser("restore-ledger", parents=[common]).set_defaults(fn=cmd_restore)
     s = sub.add_parser("hook", parents=[common])

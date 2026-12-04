@@ -16,7 +16,7 @@ Usage: install.sh [options]
 
 Install claude-harness CLI + share payload and configure $CLAUDE_DIR non-destructively.
 Supports both local checkout execution and piped remote execution:
-  curl -fsSL https://raw.githubusercontent.com/bkazmierzak/claude-harness/v0.1.0/install.sh | bash
+  curl -fsSL https://raw.githubusercontent.com/bkazmierzak/claude-harness/v0.2.0/install.sh | bash
 
 Options:
   --check                     Read-only drift check (does not write share/bin or $CLAUDE_DIR)
@@ -27,7 +27,7 @@ Options:
   --force                     Override version gate, drop-refusal, and file conflicts
   --no-fetch                  Disallow network downloads
   --no-selftest               Compatibility no-op flag
-  --ref <tag>                 Release tag/ref to download in remote mode [v0.1.0]
+  --ref <tag>                 Release tag/ref to download in remote mode [v0.2.0]
   --json                      Emit machine-readable JSON output
   -h, --help                  Show this help message
   -V, --version               Show version
@@ -37,7 +37,7 @@ Environment overrides:
   CLAUDE_HARNESS_SHARE_DIR    Share payload dir [$HOME/.local/share/claude-harness]
   CLAUDE_HARNESS_BIN_DIR      CLI binary dir [$HOME/.local/bin]
   CLAUDE_HARNESS_REPO         GitHub owner/repo [bkazmierzak/claude-harness]
-  CLAUDE_HARNESS_REF          Default pinned release tag [v0.1.0]
+  CLAUDE_HARNESS_REF          Default pinned release tag [v0.2.0]
   CLAUDE_HARNESS_TARBALL_URL  Override tarball URL (file:// or http(s)://)
   CLAUDE_HARNESS_TMP          Scratch parent dir [$TMPDIR or /tmp]
   GH_TOKEN / GITHUB_TOKEN     Optional Bearer token for private GitHub tarball download
@@ -100,7 +100,7 @@ while [ "$#" -gt 0 ]; do
       usage
       exit 0 ;;
     -V | --version)
-      printf 'claude-harness installer 0.1.0\n'
+      printf 'claude-harness installer 0.2.0\n'
       exit 0 ;;
     *)
       die "unknown option: $1 (see --help)" ;;
@@ -154,7 +154,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-REF="${REF_ARG:-${CLAUDE_HARNESS_REF:-v0.1.0}}"
+REF="${REF_ARG:-${CLAUDE_HARNESS_REF:-v0.2.0}}"
 SRC_ROOT=""
 SRC_REF="local"
 
