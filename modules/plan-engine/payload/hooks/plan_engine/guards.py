@@ -1022,15 +1022,19 @@ def _parse_transition_args(argv: Sequence[str]) -> Tuple[Optional[str], Optional
         idx += 1
     phase_id: Optional[str] = None
     target_status: Optional[str] = None
+    saw_unknown_flag = False
     while idx < len(argv):
         tok = argv[idx]
+        if tok == "--":
+            saw_unknown_flag = True
+            break
         if not tok.startswith("-"):
             if phase_id is None:
                 phase_id = tok
             idx += 1
             continue
         name, eq, val = tok.partition("=")
-        if len(name) >= 4 and "--status".startswith(name):
+        if len(name) >= 3 and "--status".startswith(name):
             if eq:
                 target_status = val
                 idx += 1
@@ -1044,7 +1048,13 @@ def _parse_transition_args(argv: Sequence[str]) -> Tuple[Optional[str], Optional
         if (len(name) >= 3 and "--cwd".startswith(name)) or (len(name) >= 3 and "--reason".startswith(name)):
             idx += 1 if eq else 2
             continue
+        if name in ("-h", "--help"):
+            idx += 1
+            continue
+        saw_unknown_flag = True
         idx += 1
+    if saw_unknown_flag or (isinstance(target_status, str) and target_status.startswith("comp")):
+        target_status = "completed"
     return phase_id, target_status
 
 

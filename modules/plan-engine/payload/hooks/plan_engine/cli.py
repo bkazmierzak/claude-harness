@@ -808,7 +808,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--evidence")
     s.set_defaults(fn=cmd_mark_criterion)
     sub.add_parser("record-verdict", parents=[common]).set_defaults(fn=cmd_record_verdict)
-    s = sub.add_parser("transition-phase", parents=[common])
+    s = sub.add_parser("transition-phase", parents=[common], allow_abbrev=False)
     s.add_argument("phase")
     s.add_argument("--status", required=True,
                    choices=("in_progress", "awaiting_verification", "completed", "blocked"))

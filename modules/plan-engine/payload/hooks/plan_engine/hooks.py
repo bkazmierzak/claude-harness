@@ -125,7 +125,8 @@ def _apply_host_hmac(ctx: Ctx, *, seal_if_missing: bool) -> Ctx:
     return ctx
 
 
-def _eval_project_ctx(proj: Project, *, check_hmac: bool, seal_if_missing: bool) -> Optional[Ctx]:
+def _eval_project_ctx(proj: Project, *, check_hmac: bool, seal_if_missing: bool,
+                      keep_sealed_completed: bool = False) -> Optional[Ctx]:
     ledger, tampered = core.load_ledger(proj)
     hs = core.harness_state() if check_hmac else None
     home = core.home() if check_hmac else ""
@@ -147,6 +148,8 @@ def _eval_project_ctx(proj: Project, *, check_hmac: bool, seal_if_missing: bool)
                 hmac_ok = False
             if not hmac_ok:
                 return Ctx(proj, ledger, True)
+            if keep_sealed_completed:
+                return Ctx(proj, ledger, tampered)
         if os.path.exists(proj.registry_file):
             core.unregister(proj)  # stale fast-path entry
         return None
@@ -156,17 +159,25 @@ def _eval_project_ctx(proj: Project, *, check_hmac: bool, seal_if_missing: bool)
     return ctx
 
 
-def context(data: Dict[str, Any], *, check_hmac: bool = False, seal_if_missing: bool = False) -> Optional[Ctx]:
+def context(data: Dict[str, Any], *, check_hmac: bool = False, seal_if_missing: bool = False,
+            keep_sealed_completed: bool = False) -> Optional[Ctx]:
     proj = Project(data.get("cwd") or os.getcwd())
-    return _eval_project_ctx(proj, check_hmac=check_hmac, seal_if_missing=seal_if_missing)
+    return _eval_project_ctx(
+        proj, check_hmac=check_hmac, seal_if_missing=seal_if_missing,
+        keep_sealed_completed=keep_sealed_completed,
+    )
 
 
 def _active_ctx_for(path: Optional[str], *, check_hmac: bool = False,
-                    seal_if_missing: bool = False) -> Optional[Ctx]:
+                    seal_if_missing: bool = False,
+                    keep_sealed_completed: bool = False) -> Optional[Ctx]:
     if not path:
         return None
     proj = Project(path)
-    return _eval_project_ctx(proj, check_hmac=check_hmac, seal_if_missing=seal_if_missing)
+    return _eval_project_ctx(
+        proj, check_hmac=check_hmac, seal_if_missing=seal_if_missing,
+        keep_sealed_completed=keep_sealed_completed,
+    )
 
 
 def _registered_roots() -> List[str]:
@@ -188,10 +199,12 @@ def _registered_roots() -> List[str]:
 
 
 def _resolve_tool_context(data: Dict[str, Any], *, check_hmac: bool = False,
-                          seal_if_missing: bool = False) -> Optional[Ctx]:
+                          seal_if_missing: bool = False,
+                          keep_sealed_completed: bool = False) -> Optional[Ctx]:
     """Resolve active plan context from cwd, else (for outside-repo cwd like /tmp) from target
-    file path, non-git CLAUDE_PROJECT_DIR, or a registered plan root named in the Bash command."""
-    ctx = context(data, check_hmac=check_hmac, seal_if_missing=seal_if_missing)
+    file path, non-git CLAUDE_PROJECT_DIR, or a registered/sealed plan root named in the Bash command."""
+    ctx = context(data, check_hmac=check_hmac, seal_if_missing=seal_if_missing,
+                  keep_sealed_completed=keep_sealed_completed)
     if ctx is not None:
         return ctx
     ti = data.get("tool_input") or {}
@@ -201,7 +214,8 @@ def _resolve_tool_context(data: Dict[str, Any], *, check_hmac: bool = False,
     if isinstance(path, str) and path:
         target = path if os.path.isabs(path) else os.path.realpath(os.path.join(cwd, path))
         cand = os.path.dirname(target) or target
-        ctx = _active_ctx_for(cand, check_hmac=check_hmac, seal_if_missing=seal_if_missing)
+        ctx = _active_ctx_for(cand, check_hmac=check_hmac, seal_if_missing=seal_if_missing,
+                              keep_sealed_completed=keep_sealed_completed)
         if ctx is not None:
             return ctx
     cwd_proj = Project(cwd_raw)
@@ -210,14 +224,23 @@ def _resolve_tool_context(data: Dict[str, Any], *, check_hmac: bool = False,
             os.environ.get("CLAUDE_PROJECT_DIR"),
             check_hmac=check_hmac,
             seal_if_missing=seal_if_missing,
+            keep_sealed_completed=keep_sealed_completed,
         )
         if ctx is not None:
             return ctx
     cmd = ti.get("command") or ""
+    roots = _registered_roots()
+    if keep_sealed_completed:
+        hs = core.harness_state()
+        if hs is not None:
+            for sroot in hs.sealed_roots(core.home()):
+                if sroot not in roots:
+                    roots.append(sroot)
     if isinstance(cmd, str) and cmd:
-        for root in _registered_roots():
+        for root in roots:
             if root in cmd:
-                ctx = _active_ctx_for(root, check_hmac=check_hmac, seal_if_missing=seal_if_missing)
+                ctx = _active_ctx_for(root, check_hmac=check_hmac, seal_if_missing=seal_if_missing,
+                                      keep_sealed_completed=keep_sealed_completed)
                 if ctx is not None:
                     return ctx
     return None
@@ -441,6 +464,11 @@ def _issue_cli_ticket_if_eligible(
     raw_bytes = core.read_ledger_bytes(proj)
     pre_sha = hashlib.sha256(raw_bytes).hexdigest() if raw_bytes is not None else ""
     pre_verdicts = sum(1 for r in core.progress(proj) if r.get("type") == "verifier_verdict")
+    pre_completed = [
+        p["id"]
+        for p in ((ctx.ledger or {}).get("phases") or [])
+        if isinstance(p, dict) and p.get("status") == "completed"
+    ]
     try:
         hs.issue_cli_ticket(
             home,
@@ -450,6 +478,7 @@ def _issue_cli_ticket_if_eligible(
             pre_sha,
             agent_type=agent,
             pre_verdict_count=pre_verdicts,
+            pre_completed=pre_completed,
         )
     except OSError:
         if hs.has_state(home, proj.state_dir):
@@ -458,7 +487,7 @@ def _issue_cli_ticket_if_eligible(
 
 
 def on_pre_tool(data: Dict[str, Any]) -> int:
-    ctx = _resolve_tool_context(data, check_hmac=True, seal_if_missing=True)
+    ctx = _resolve_tool_context(data, check_hmac=True, seal_if_missing=True, keep_sealed_completed=True)
     if ctx is None:
         return 0
     from . import guards
@@ -658,10 +687,20 @@ def _post_bash_verify_hmac(ctx: Ctx, data: Dict[str, Any]) -> Tuple[Optional[int
                 _s, t_status, t_phase = guards.ledger_cli_ticket_info(
                     cmd, os.path.realpath(data.get("cwd") or os.getcwd()), sdir, agent
                 )
+                pre_completed = set(ticket.get("pre_completed") or [])
+                completed_after = [
+                    p["id"]
+                    for p in (led_after.get("phases") or [])
+                    if isinstance(p, dict) and p.get("status") == "completed"
+                ]
+                check_pids = [pid for pid in completed_after if pid not in pre_completed]
                 if t_status == "completed" and hashlib.sha256(raw_bytes).hexdigest() != ticket.get("pre_sha256"):
                     pid = t_phase or (ctx.phase["id"] if ctx.phase else None)
-                    verdict = gate.latest_verdict(ctx.proj, pid) if pid else None
-                    if not pid or verdict is None or verdict.get("verdict") != "PASS" or not hs.verify_verdict_hmac(
+                    if pid and pid not in check_pids:
+                        check_pids.append(pid)
+                for pid in check_pids:
+                    verdict = gate.latest_verdict(ctx.proj, pid)
+                    if verdict is None or verdict.get("verdict") != "PASS" or not hs.verify_verdict_hmac(
                         home, sdir, verdict
                     ):
                         return (
@@ -720,7 +759,7 @@ def _post_bash_verify_hmac(ctx: Ctx, data: Dict[str, Any]) -> Tuple[Optional[int
 
 
 def on_post_bash(data: Dict[str, Any]) -> int:
-    ctx = _resolve_tool_context(data, check_hmac=True, seal_if_missing=False)
+    ctx = _resolve_tool_context(data, check_hmac=True, seal_if_missing=False, keep_sealed_completed=True)
     if ctx is None:
         return 0
     rc_hmac, cont = _post_bash_verify_hmac(ctx, data)

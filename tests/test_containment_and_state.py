@@ -1081,6 +1081,13 @@ class TestPhase2GuardsNoActivePlan(unittest.TestCase):
                 "rm -rf ~/.local/share/claude-harness",
                 "cp evil ~/.local/bin/claude-harness",
                 "cat ~/.claude/verify-state/hmac.key",
+                "cat < ~/.claude/verify-state/hmac.key",
+                "~/.claude/verify-state/evil.sh",
+                "git diff --no-index /dev/null ~/.claude/verify-state/hmac.key",
+                "git diff -m ~/.claude/verify-state/hmac.key",
+                "git ls-files -m ~/.claude/verify-state/hmac.key",
+                "git hash-object ~/.claude/verify-state/hmac.key",
+                "git commit -F ~/.claude/verify-state/hmac.key",
                 "python3 -c \"open('.claude/verify-state/hmac.key').read()\"",
                 "python3 -c \"open('.local/share/claude-harness/core/merge.py','w')\"",
             ]
@@ -1093,7 +1100,12 @@ class TestPhase2GuardsNoActivePlan(unittest.TestCase):
                         guard_bash._check_command(cmd, optin=False, history_blocked=False)
                     self.assertEqual(ctx.exception.code, 2, cmd)
 
-            guard_bash._check_command("git commit -m 'docs about verify-state'", optin=False, history_blocked=False)
+            for allowed_cmd in (
+                "git commit -m 'docs about verify-state'",
+                'git commit -am "fix verify-state check"',
+            ):
+                with self.subTest(tool="guard_bash_allowed", cmd=allowed_cmd):
+                    guard_bash._check_command(allowed_cmd, optin=False, history_blocked=False)
 
 
 if __name__ == "__main__":

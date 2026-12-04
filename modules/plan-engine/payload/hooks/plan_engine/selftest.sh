@@ -793,8 +793,10 @@ check 10.1 "run-checks executed verify_cmd once" $?
 expect 10.2 0 task-completed-gate.sh "$(mk cwd="$G3" task_id=1 'task_subject=[selftest-g3:P1] Cache')" "TaskCompleted passes via cached run-checks"
 [ "$(wc -l <"$G3_COUNT" | tr -d ' ')" = 1 ]
 check 10.3 "TaskCompleted reused cached passing check without re-running it" $?
-cli_hooked "$G3" - transition-phase P1 --status completed >/dev/null 2>&1 || true
-cli_hooked "$G3" - deactivate >/dev/null 2>&1 || true
+cli_hooked "$G3" - transition-phase P1 --status completed >/dev/null
+check 10.3b "completing final phase P1 via hooks exits 0" $?
+cli_hooked "$G3" - deactivate >/dev/null
+check 10.3c "deactivating completed 1-phase plan via hooks exits 0 and unseals verify-state" $?
 
 # Re-open a fresh active plan on G3 for F-094 CV deferral + F-025 claim classifier tests.
 G3_SPEC2="$T/plan-selftest-g3spec2.$$.json"

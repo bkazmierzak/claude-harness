@@ -283,11 +283,14 @@ def _tokenize_segments(prepared: str) -> list[list[str]]:
     return segments
 
 
+_GIT_TEXT_OPT_RE = re.compile(r"^-[A-Za-z]*m$")
+
 def _parse_segment(
     tokens: list[str],
-) -> tuple[list[str], list[str], list[str]]:
-    """Return (assignments, argv, write_redirect_targets) for one command segment."""
+) -> tuple[list[str], list[str], list[str], list[str]]:
+    """Return (assignments, argv, write_redirect_targets, path_redirect_targets) for one command segment."""
     write_targets: list[str] = []
+    path_redirect_targets: list[str] = []
     clean: list[str] = []
     i = 0
     n = len(tokens)
@@ -300,6 +303,12 @@ def _parse_segment(
         if tok in (">", ">>", ">|", "&>", "&>>", "<>", "<", "<<", "<<<", "<&", ">&"):
             if i + 1 < n:
                 target = tokens[i + 1]
+                if (
+                    tok in (">", ">>", ">|", "&>", "&>>", "<>", "<")
+                    and target not in ("/dev/null", "-")
+                    and not target.startswith("&")
+                ):
+                    path_redirect_targets.append(target)
                 if (
                     ">" in tok
                     and tok != ">&"
@@ -352,7 +361,7 @@ def _parse_segment(
             break
         idx = j
 
-    return assignments, clean[idx:], write_targets
+    return assignments, clean[idx:], write_targets, path_redirect_targets
 
 
 def _norm_path_token(tok: str) -> str:
@@ -479,9 +488,37 @@ def _check_hook_bypass_options(sub: str, args: list[str]) -> None:
         i += 1
 
 
+_GIT_MESSAGE_SUBCMDS = frozenset({"commit", "tag", "merge", "notes", "stash"})
+
+
+def _has_verify_state_git_arg(sub: str, args: list[str]) -> bool:
+    allow_msg_opt = sub in _GIT_MESSAGE_SUBCMDS
+    i = 0
+    saw_dd = False
+    while i < len(args):
+        tok = args[i]
+        if not saw_dd and tok == "--":
+            saw_dd = True
+            i += 1
+            continue
+        if allow_msg_opt and not saw_dd:
+            if tok in ("-m", "--message") or _GIT_TEXT_OPT_RE.match(tok):
+                i += 2
+                continue
+            if tok.startswith("--message=") or (tok.startswith("-m") and len(tok) > 2):
+                i += 1
+                continue
+        if VERIFY_STATE_RE.search(tok.replace("\\", "/")):
+            return True
+        i += 1
+    return False
+
+
 def _check_git(argv: list[str], optin: bool, history_blocked: bool) -> None:
     gopts, sub, args = _split_git(argv)
     for opt, val in gopts:
+        if VERIFY_STATE_RE.search(opt.replace("\\", "/")) or VERIFY_STATE_RE.search(val.replace("\\", "/")):
+            deny("~/.claude/verify-state is host-only verification state and cannot be accessed.")
         if opt in ("-c", "--config-env"):
             key = _dangerous_git_config_key(val)
             if key == "core.hookspath":
@@ -490,6 +527,8 @@ def _check_git(argv: list[str], optin: bool, history_blocked: bool) -> None:
                 deny(f"git {opt} setting '{key}' can execute arbitrary programs.")
     if sub is None:
         return
+    if VERIFY_STATE_RE.search(sub.replace("\\", "/")) or _has_verify_state_git_arg(sub, args):
+        deny("~/.claude/verify-state is host-only verification state and cannot be accessed.")
     if sub == "config":
         is_readonly = any(
             a
@@ -576,13 +615,19 @@ def _inline_scripts(argv: list[str]) -> list[str]:
 
 
 def _check_segment(tokens: list[str], optin: bool, history_blocked: bool, depth: int) -> None:
-    assignments, argv, write_targets = _parse_segment(tokens)
+    assignments, argv, write_targets, redirect_targets = _parse_segment(tokens)
     _check_assignments(assignments)
+    for target in redirect_targets:
+        if VERIFY_STATE_RE.search(target.replace("\\", "/")):
+            deny("~/.claude/verify-state is host-only verification state and cannot be accessed.")
     for target in write_targets:
         if _is_protected_token(target, optin):
             deny("redirection: " + OWNED)
     if not argv:
         return
+
+    if VERIFY_STATE_RE.search(argv[0].replace("\\", "/")):
+        deny("~/.claude/verify-state is host-only verification state and cannot be accessed.")
 
     base = os.path.basename(argv[0])
     stem = base.rstrip("0123456789.")

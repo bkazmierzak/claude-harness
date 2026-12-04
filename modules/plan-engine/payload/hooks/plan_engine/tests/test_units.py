@@ -3412,6 +3412,162 @@ class TestPhase2ContainmentAndHmac(unittest.TestCase):
             finally:
                 os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
 
+    def test_transition_phase_abbreviations_and_unknown_flags_cannot_bypass_verdict_hmac(self):
+        import contextlib
+        import hashlib
+        import io
+        from unittest import mock
+        from plan_engine import cli
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
+            d, h = os.path.realpath(d), os.path.realpath(h)
+            try:
+                with mock.patch.dict(os.environ, {"HOME": h, "PLAN_ENGINE_CLI": core.CLI_PATH}, clear=False):
+                    p = self._make_git_plan(d, h)
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(cli.main(["mark-criterion", "P1-AC1", "--cwd", d]), 0)
+                        self.assertEqual(
+                            cli.main(["transition-phase", "P1", "--status", "awaiting_verification", "--cwd", d]),
+                            0,
+                        )
+                    # Forged verdict directly in progress-log.jsonl (no host attestation)
+                    from plan_engine import gate
+                    fp = gate.fingerprint(p, ["src/feature/"])
+                    core.log(
+                        p, "verifier_verdict", phase_id="P1", verdict="PASS", discrepancy_type="NONE",
+                        counterexamples=[], git_head="h", tree_fingerprint=fp, phase_status="awaiting_verification",
+                    )
+                    # PreToolUse must block --s completed, --s=completed, and unknown flags fail-closed
+                    for bad_cmd in (
+                        'python3 "$PLAN_ENGINE_CLI" transition-phase P1 --s completed',
+                        'python3 "$PLAN_ENGINE_CLI" transition-phase P1 --s=completed',
+                        'python3 "$PLAN_ENGINE_CLI" transition-phase P1 --bogus',
+                    ):
+                        with mock.patch.object(sys, "stderr", io.StringIO()):
+                            self.assertEqual(
+                                hooks.on_pre_tool({
+                                    "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-s",
+                                    "tool_input": {"command": bad_cmd},
+                                }),
+                                2,
+                                bad_cmd,
+                            )
+                    # cli.main with allow_abbrev=False rejects --s
+                    with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as se_exc:
+                        cli.main(["transition-phase", "P1", "--s", "completed", "--cwd", d])
+                    self.assertEqual(se_exc.exception.code, 2)
+
+                    # Even if a transition-phase ticket existed and P1 transitioned to completed without an
+                    # attested verdict, PostToolUse must block (exit 2) and leave ledger un-re-signed.
+                    hs = core.harness_state()
+                    pre_bytes = core.read_ledger_bytes(p)
+                    pre_sha = hashlib.sha256(pre_bytes).hexdigest()
+                    hs.issue_cli_ticket(h, p.state_dir, "tu-bypass", "transition-phase", pre_sha)
+                    led, _ = core.load_ledger(p)
+                    led["phases"][0]["status"] = "completed"
+                    led["active_phase_id"] = None
+                    with core.Lock(p.state_dir):
+                        core.save_ledger(p, led)
+                    err = io.StringIO()
+                    with mock.patch.object(sys, "stderr", err):
+                        rc_pb = hooks.on_post_bash({
+                            "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-bypass",
+                            "tool_input": {"command": 'python3 "$PLAN_ENGINE_CLI" transition-phase P1 --bogus completed'},
+                            "tool_response": {"exitCode": 0},
+                        })
+                    self.assertEqual(rc_pb, 2)
+                    self.assertFalse(hs.verify_ledger_hmac(h, p.state_dir, core.read_ledger_bytes(p)))
+            finally:
+                os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
+
+    def test_one_phase_completion_deactivate_and_reinit_end_to_end_via_shell_fastpath(self):
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
+            d, h = os.path.realpath(d), os.path.realpath(h)
+            pre_sh = os.path.join(core.HOOKS_DIR, "pre-tool-scope-and-integrity.sh")
+            post_sh = os.path.join(core.HOOKS_DIR, "post-bash-scope-audit.sh")
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": h,
+                "CLAUDE_PLAN_STATE_HOME": h,
+                "PLAN_ENGINE_CLI": core.CLI_PATH,
+                "LC_ALL": "C",
+                "LANG": "C",
+                "PYTHONDONTWRITEBYTECODE": "1",
+            }
+            p = self._make_git_plan(d, h)
+            try:
+                def run_sh_cli(cli_args, *, agent="", tuid=""):
+                    import shlex
+                    cmd = "python3 \"$PLAN_ENGINE_CLI\" " + " ".join(shlex.quote(a) for a in cli_args)
+                    return run_sh_cmd(cmd, [sys.executable, core.CLI_PATH, *cli_args, "--cwd", d],
+                                      agent=agent, tuid=tuid)
+
+                def run_sh_cmd(cmd, exec_argv, *, agent="", tuid="", stdin_txt=None):
+                    pre_d = {"cwd": d, "tool_name": "Bash", "tool_input": {"command": cmd}}
+                    if agent:
+                        pre_d["agent_type"] = agent
+                    if tuid:
+                        pre_d["tool_use_id"] = tuid
+                    r_pre = subprocess.run(["bash", pre_sh], input=json.dumps(pre_d), env=env,
+                                           capture_output=True, text=True, check=False)
+                    self.assertEqual(r_pre.returncode, 0, f"pre-tool failed for {cmd}: {r_pre.stderr}")
+                    r_cli = subprocess.run(exec_argv, cwd=d, input=stdin_txt, env=env,
+                                           capture_output=True, text=True, check=False)
+                    self.assertEqual(r_cli.returncode, 0, f"cli failed for {cmd}: {r_cli.stdout}{r_cli.stderr}")
+                    post_d = dict(pre_d, tool_response={"exitCode": r_cli.returncode})
+                    r_post = subprocess.run(["bash", post_sh], input=json.dumps(post_d), env=env,
+                                            capture_output=True, text=True, check=False)
+                    self.assertEqual(r_post.returncode, 0, f"post-bash failed for {cmd}: {r_post.stderr}")
+
+                w(os.path.join(d, "src", "feature", "ok.py"), "x = 2\n")
+                run_sh_cli(["mark-criterion", "P1-AC1"], tuid="t-mc")
+                run_sh_cli(["transition-phase", "P1", "--status", "awaiting_verification"], tuid="t-aw")
+                verdict_json = json.dumps({
+                    "phase_id": "P1", "verdict": "PASS", "discrepancy_type": "NONE", "counterexamples": [],
+                })
+                import shlex
+                v_cmd = f"printf %s {shlex.quote(verdict_json)} | python3 \"$PLAN_ENGINE_CLI\" record-verdict"
+                run_sh_cmd(v_cmd, [sys.executable, core.CLI_PATH, "record-verdict", "--cwd", d],
+                           agent="phase-verifier", tuid="t-rv", stdin_txt=verdict_json)
+
+                # Completing final phase unregisters active/<key>.root: fastpath MUST still run post-bash
+                run_sh_cli(["transition-phase", "P1", "--status", "completed"], tuid="t-comp")
+                self.assertFalse(os.path.exists(p.registry_file))
+                hs = core.harness_state()
+                self.assertTrue(hs.is_sealed(h, p.state_dir))
+                self.assertTrue(hs.verify_ledger_hmac(h, p.state_dir, core.read_ledger_bytes(p)))
+
+                # Deactivate through shell wrappers MUST succeed (exit 0) and cleanly unseal verify-state
+                run_sh_cli(["deactivate"], tuid="t-deact")
+                self.assertFalse(hs.is_sealed(h, p.state_dir))
+                self.assertFalse(hs.has_state(h, p.state_dir))
+
+                # Initialize a second plan in the SAME repo and verify Edit passes cleanly (exit 0)
+                spec2 = {
+                    "plan_id": "p2-plan-2", "title": "Second Plan",
+                    "global_invariants": [{"id": "INV-01", "rule": "ok", "check_cmd": "true"}],
+                    "baseline_regression_commands": ["true"],
+                    "phases": [{
+                        "id": "P1", "title": "Second", "allowed_paths": ["src/feature/"],
+                        "acceptance_criteria": [{"id": "P1-AC1", "description": "d", "verify_cmd": "true"}],
+                    }],
+                }
+                sp2 = os.path.join(h, "spec2.json")
+                w(sp2, json.dumps(spec2))
+                for argv in (
+                    [sys.executable, core.CLI_PATH, "init", "--spec", sp2, "--cwd", d],
+                    [sys.executable, core.CLI_PATH, "transition-phase", "P1", "--status", "in_progress", "--cwd", d],
+                ):
+                    self.assertEqual(subprocess.run(argv, env=env, capture_output=True, text=True).returncode, 0)
+                edit_payload = json.dumps({
+                    "cwd": d, "tool_name": "Edit",
+                    "tool_input": {"file_path": os.path.join(d, "src", "feature", "ok.py")},
+                })
+                r_edit = subprocess.run(["bash", pre_sh], input=edit_payload, env=env,
+                                        capture_output=True, text=True, check=False)
+                self.assertEqual(r_edit.returncode, 0, r_edit.stderr)
+            finally:
+                os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
+
 
 def mock_stdin(text):
     import io

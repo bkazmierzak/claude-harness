@@ -200,6 +200,24 @@ def is_sealed(home: str, state_dir: str) -> bool:
     return bool(data.get("sealed") and isinstance(data.get("ledger_hmac"), str) and data.get("ledger_hmac"))
 
 
+def _infer_project_root(state_dir: str) -> str:
+    meta_path = Path(state_dir) / "project-meta.json"
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if isinstance(meta, dict) and isinstance(meta.get("canonical_root"), str) and meta["canonical_root"]:
+            return _canonical_path(meta["canonical_root"])
+    except STATE_ERRORS:
+        pass
+    ledger_path = Path(state_dir) / "plan-ledger.json"
+    try:
+        led = json.loads(ledger_path.read_text(encoding="utf-8"))
+        if isinstance(led, dict) and isinstance(led.get("project_root"), str) and led["project_root"]:
+            return _canonical_path(led["project_root"])
+    except STATE_ERRORS:
+        pass
+    return ""
+
+
 def sign_ledger_host(home: str, state_dir: str, ledger_bytes: bytes) -> str:
     key = ensure_hmac_key(home)
     path = _plan_state_path(home, state_dir)
@@ -213,6 +231,9 @@ def sign_ledger_host(home: str, state_dir: str, ledger_bytes: bytes) -> str:
             state = {}
         state["version"] = 1
         state["state_dir"] = _canonical_path(state_dir)
+        proj_root = state.get("project_root") or _infer_project_root(state_dir)
+        if proj_root:
+            state["project_root"] = proj_root
         state["sealed"] = True
         state["ledger_hmac"] = sig
         _record_valid_hmac(state, sig)
@@ -263,6 +284,7 @@ def issue_cli_ticket(
     *,
     agent_type: str = "",
     pre_verdict_count: int = 0,
+    pre_completed: list[str] | None = None,
 ) -> None:
     ensure_hmac_key(home)
     path = _plan_state_path(home, state_dir)
@@ -280,10 +302,14 @@ def issue_cli_ticket(
             "pre_sha256": pre_sha256,
             "agent_type": agent_type,
             "pre_verdict_count": int(pre_verdict_count),
+            "pre_completed": list(pre_completed) if pre_completed is not None else [],
             "issued_at": time.time(),
         }
         state["version"] = 1
         state["state_dir"] = _canonical_path(state_dir)
+        proj_root = state.get("project_root") or _infer_project_root(state_dir)
+        if proj_root:
+            state["project_root"] = proj_root
         state["tickets"] = tickets
         _atomic_write_json(path, state)
 
@@ -341,6 +367,10 @@ def consume_cli_ticket_and_sign(
             if subcmd != "deactivate" or ledger_bytes is not None:
                 _atomic_write_json(path, state)
                 return False
+            if not tickets:
+                with contextlib.suppress(OSError):
+                    path.unlink()
+                return True
             state["sealed"] = False
             state.pop("ledger_hmac", None)
             state["valid_ledger_hmacs"] = []
@@ -396,11 +426,33 @@ def consume_cli_ticket_and_sign(
 
         state["version"] = 1
         state["state_dir"] = _canonical_path(state_dir)
+        proj_root = state.get("project_root") or _infer_project_root(state_dir)
+        if proj_root:
+            state["project_root"] = proj_root
         state["sealed"] = True
         state["ledger_hmac"] = post_hmac
         _record_valid_hmac(state, post_hmac)
         _atomic_write_json(path, state)
         return True
+
+
+def sealed_roots(home: str) -> list[str]:
+    vdir = verify_state_dir(home)
+    roots: list[str] = []
+    try:
+        entries = sorted(vdir.glob("plan-*.json"))
+    except OSError:
+        return roots
+    for path in entries:
+        try:
+            data = _read_json_dict(path)
+        except STATE_ERRORS:
+            continue
+        if isinstance(data, dict) and data.get("sealed"):
+            root = data.get("project_root")
+            if isinstance(root, str) and root:
+                roots.append(root)
+    return roots
 
 
 def verify_verdict_hmac(home: str, state_dir: str, verdict_record: dict[str, Any]) -> bool:

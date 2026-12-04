@@ -75,11 +75,14 @@ plan_fastpath() {
   local state_home="${CLAUDE_PLAN_STATE_HOME:-$HOME/.claude/plan-state}"
   IFS= read -r -d '' PLAN_HOOK_INPUT || true
   PLAN_HOOK_HAVE_INPUT=1
-  local -a reg
+  local -a reg vplans=()
   shopt -s nullglob
   reg=("$state_home"/active/*.root)
+  if [ "$event" = "pre-tool" ] || [ "$event" = "post-bash" ]; then
+    vplans=("$HOME/.claude/verify-state"/plan-*.json)
+  fi
   shopt -u nullglob
-  [ ${#reg[@]} -eq 0 ] && exit 0
+  [ ${#reg[@]} -eq 0 ] && [ ${#vplans[@]} -eq 0 ] && exit 0
   local hit=0 have_cwd=0 matched_cwd=""
   local rest="${PLAN_HOOK_INPUT#*\"cwd\"}"
   local re='"cwd"[[:space:]]*:[[:space:]]*"([^"\\]*)"'
@@ -116,6 +119,9 @@ plan_fastpath() {
           [ -n "$root" ] || continue
           case "$PLAN_HOOK_INPUT" in *"$root"*) hit=1; break ;; esac
         done
+      fi
+      if [ "$hit" = 0 ] && [ ${#vplans[@]} -gt 0 ]; then
+        hit=1
       fi
     fi
     [ "$hit" = 1 ] || exit 0
