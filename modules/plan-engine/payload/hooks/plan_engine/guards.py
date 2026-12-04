@@ -139,36 +139,50 @@ def path_allowed(rel: str, patterns: Sequence[str]) -> bool:
     return False
 
 
-def protected_reason(abs_path: str, state_dir: Optional[str]) -> Optional[str]:
-    claude = os.path.join(home(), ".claude")
+def _protected_entries(state_dir: Optional[str]) -> Tuple[List[Tuple[str, str]], List[Tuple[str, str]], str]:
+    h = home()
+    claude = os.path.join(h, ".claude")
     dirs = [
         (plan_home(), "plan state (mutate it only through ledger-cli.py)"),
         (os.path.join(claude, "hooks"), "Claude Code hook scripts"),
-        (os.path.realpath(HOOKS_DIR), "plan-engine code"),
+        (HOOKS_DIR, "plan-engine code"),
         (os.path.join(claude, "skills", "plan-init"), "plan-engine skill"),
         (os.path.join(claude, "skills", "plan-triage"), "plan-engine skill"),
+        (os.path.join(claude, "verify-state"), "host-only verification state"),
+        (os.path.join(claude, "verification-kit"), "verification-kit templates"),
+        (os.path.join(h, ".local", "share", "claude-harness"), "claude-harness installation"),
     ]
     if state_dir:
-        dirs.insert(0, (os.path.realpath(state_dir), "plan state (mutate it only through ledger-cli.py)"))
+        dirs.insert(0, (state_dir, "plan state (mutate it only through ledger-cli.py)"))
+    files = [
+        (os.path.join(claude, "settings.json"), "global Claude Code settings"),
+        (os.path.join(claude, "CLAUDE.md"), "global Claude Code instructions"),
+        (os.path.join(claude, ".claude-harness-manifest.json"), "claude-harness install manifest"),
+        (os.path.join(h, ".local", "bin", "claude-harness"), "claude-harness CLI"),
+    ]
+    agents_dir = os.path.join(claude, "agents")
+    return dirs, files, agents_dir
+
+
+def protected_reason(abs_path: str, state_dir: Optional[str]) -> Optional[str]:
+    dirs, files, agents_dir = _protected_entries(state_dir)
     for base, what in dirs:
-        if under(abs_path, base):
+        if under(abs_path, base) or under(abs_path, os.path.realpath(base)):
             return what
-    if abs_path == os.path.join(claude, "settings.json"):
-        return "global Claude Code settings"
-    if fnmatch.fnmatchcase(abs_path, os.path.join(claude, "agents", "phase-*.md")):
-        return "plan-engine agent definition"
+    for fpath, what in files:
+        if abs_path == fpath or abs_path == os.path.realpath(fpath):
+            return what
+    for adir in (agents_dir, os.path.realpath(agents_dir)):
+        if fnmatch.fnmatchcase(abs_path, os.path.join(adir, "phase-*.md")):
+            return "plan-engine agent definition"
     return None
 
 
 def protected_roots(state_dir: Optional[str]) -> List[str]:
     """The paths protected_reason() protects, as real paths (for the agents/phase-*.md pattern,
     its directory). Deleting, moving or overwriting any ancestor of one of them destroys it too."""
-    claude = os.path.join(home(), ".claude")
-    roots = [plan_home(), os.path.join(claude, "hooks"), HOOKS_DIR,
-             os.path.join(claude, "skills", "plan-init"), os.path.join(claude, "skills", "plan-triage"),
-             os.path.join(claude, "settings.json"), os.path.join(claude, "agents")]
-    if state_dir:
-        roots.insert(0, state_dir)
+    dirs, files, agents_dir = _protected_entries(state_dir)
+    roots = [p for p, _ in dirs] + [p for p, _ in files] + [agents_dir]
     return [os.path.realpath(r) for r in roots]
 
 
@@ -668,6 +682,22 @@ def _symbolic_protected_matches(abs_pat: str) -> List[str]:
     return hits
 
 
+def _realpath_glob_prefix(abs_pat: str) -> str:
+    """Resolve symlinks (e.g. macOS /var -> /private/var) on the non-glob prefix of abs_pat."""
+    parts = abs_pat.split("/")
+    split_at = len(parts)
+    for idx, part in enumerate(parts):
+        if any(ch in part for ch in GLOB_CHARS):
+            split_at = idx
+            break
+    prefix = "/".join(parts[:split_at]) or "/"
+    real_prefix = os.path.realpath(prefix)
+    if split_at >= len(parts):
+        return real_prefix
+    suffix = "/".join(parts[split_at:])
+    return real_prefix.rstrip("/") + "/" + suffix
+
+
 def _glob_matches(word: str, kinds: str, cwd: str) -> List[str]:
     """What the shell's pathname expansion of word gives in cwd (quoted characters literal,
     [^...] read as [!...] like bash/zsh, ** recursive like zsh), as the shell would pass them."""
@@ -688,9 +718,7 @@ def _glob_matches(word: str, kinds: str, cwd: str) -> List[str]:
         matches = list(itertools.islice(glob.iglob(pattern, root_dir=cwd, recursive=True),
                                        GLOB_MATCH_LIMIT))
     except (OSError, ValueError, re.error):
-        return []
-    if matches:
-        return matches
+        matches = []
     if sym_pat is None:
         exp_home = os.path.expanduser("~")
         if pattern == exp_home or pattern.startswith(exp_home + "/"):
@@ -699,7 +727,11 @@ def _glob_matches(word: str, kinds: str, cwd: str) -> List[str]:
             sym_pat = pattern
         else:
             sym_pat = os.path.join(os.path.realpath(cwd), pattern)
-    return _symbolic_protected_matches(sym_pat)
+    sym_pat = _realpath_glob_prefix(sym_pat)
+    sym_matches = _symbolic_protected_matches(sym_pat)
+    if not sym_matches:
+        return matches
+    return list(dict.fromkeys(matches + sym_matches))
 
 
 def _extglob_candidates(word: str, kinds: str, cwd: str) -> List[str]:
@@ -711,18 +743,19 @@ def _extglob_candidates(word: str, kinds: str, cwd: str) -> List[str]:
     base = expand(dir_part) if dir_part else "."
     if not os.path.isabs(base):
         base = os.path.join(cwd, base)
+    real_base = os.path.realpath(base).rstrip("/")
+    prefix_s = real_base + "/"
+    sym: Set[str] = set()
+    for root in protected_roots(None):
+        if root.startswith(prefix_s):
+            child = root[len(prefix_s):].split("/", 1)[0]
+            if child:
+                sym.add(child)
     try:
-        names = sorted(os.listdir(base))[:GLOB_MATCH_LIMIT]
+        disk = sorted(set(os.listdir(base)) - sym)[:max(0, GLOB_MATCH_LIMIT - len(sym))]
     except OSError:
-        real_base = os.path.realpath(base).rstrip("/")
-        prefix_s = real_base + "/"
-        sym: Set[str] = set()
-        for root in protected_roots(None):
-            if root.startswith(prefix_s):
-                child = root[len(prefix_s):].split("/", 1)[0]
-                if child:
-                    sym.add(child)
-        names = sorted(sym)
+        disk = []
+    names = sorted(sym | set(disk))[:GLOB_MATCH_LIMIT]
     return [dir_part + name for name in names]
 
 

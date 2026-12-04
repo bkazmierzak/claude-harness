@@ -62,79 +62,70 @@ class TestCore(unittest.TestCase):
                              os.path.join(real, "repo", "wt"))
 
     def test_repo_shipped_state_is_ignored(self):
-        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
-            os.environ["CLAUDE_PLAN_STATE_HOME"] = h
-            try:
-                home_projects = os.path.join(os.path.realpath(h), "projects") + os.sep
-                p = core.Project(d)
-                self.assertTrue(p.state_dir.startswith(home_projects))
-                self.assertIsNone(p.shipped_state)
-                local = os.path.join(d, ".claude", "plan-state")
-                os.makedirs(local)
-                w(os.path.join(local, core.LEDGER), "{}")
-                p2 = core.Project(d)
-                self.assertTrue(p2.state_dir.startswith(home_projects))
-                self.assertEqual(p2.state_dir, p.state_dir)
-                self.assertEqual(p2.shipped_state, os.path.realpath(local))
-                self.assertFalse(hasattr(p2, "repo_local"))
-                self.assertFalse(hasattr(core.Project, "state_rel"))
-                self.assertFalse(hasattr(p2, "state_rel"))
-            finally:
-                del os.environ["CLAUDE_PLAN_STATE_HOME"]
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h, \
+                mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h}):
+            home_projects = os.path.join(os.path.realpath(h), "projects") + os.sep
+            p = core.Project(d)
+            self.assertTrue(p.state_dir.startswith(home_projects))
+            self.assertIsNone(p.shipped_state)
+            local = os.path.join(d, ".claude", "plan-state")
+            os.makedirs(local)
+            w(os.path.join(local, core.LEDGER), "{}")
+            p2 = core.Project(d)
+            self.assertTrue(p2.state_dir.startswith(home_projects))
+            self.assertEqual(p2.state_dir, p.state_dir)
+            self.assertEqual(p2.shipped_state, os.path.realpath(local))
+            self.assertFalse(hasattr(p2, "repo_local"))
+            self.assertFalse(hasattr(core.Project, "state_rel"))
+            self.assertFalse(hasattr(p2, "state_rel"))
 
     def test_status_warns_about_shipped_state(self):
         import contextlib
         import io
         from plan_engine import cli
-        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
-            os.environ["CLAUDE_PLAN_STATE_HOME"] = h
-            try:
-                p = core.Project(d)
-                with core.Lock(p.state_dir):
-                    core.save_ledger(p, ledger.build_ledger(SPEC, p.root))
-                local = os.path.join(d, ".claude", "plan-state")
-                os.makedirs(local)
-                w(os.path.join(local, core.LEDGER), "{}")
-                warning = (f"plan-engine: ignored {os.path.realpath(local)}: plan state is read only "
-                           f"from {os.path.realpath(h)}; a ledger inside a repo is repo content and "
-                           "is never loaded or executed.\n")
-                for argv in (["status", "--json", "--cwd", d], ["status", "--cwd", d]):
-                    so, se = io.StringIO(), io.StringIO()
-                    with contextlib.redirect_stdout(so), contextlib.redirect_stderr(se):
-                        rc = cli.main(argv)
-                    self.assertEqual(rc, 0)
-                    self.assertEqual(se.getvalue(), warning)
-                    if "--json" in argv:
-                        data = json.loads(so.getvalue())
-                        self.assertEqual(data["ignored_repo_state"], os.path.realpath(local))
-                        self.assertEqual(data["plan_id"], SPEC["plan_id"])
-                os.remove(os.path.join(local, core.LEDGER))
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h, \
+                mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h}):
+            p = core.Project(d)
+            with core.Lock(p.state_dir):
+                core.save_ledger(p, ledger.build_ledger(SPEC, p.root))
+            local = os.path.join(d, ".claude", "plan-state")
+            os.makedirs(local)
+            w(os.path.join(local, core.LEDGER), "{}")
+            warning = (f"plan-engine: ignored {os.path.realpath(local)}: plan state is read only "
+                       f"from {os.path.realpath(h)}; a ledger inside a repo is repo content and "
+                       "is never loaded or executed.\n")
+            for argv in (["status", "--json", "--cwd", d], ["status", "--cwd", d]):
                 so, se = io.StringIO(), io.StringIO()
                 with contextlib.redirect_stdout(so), contextlib.redirect_stderr(se):
-                    self.assertEqual(cli.main(["status", "--json", "--cwd", d]), 0)
-                self.assertEqual(se.getvalue(), "")
-                self.assertIsNone(json.loads(so.getvalue())["ignored_repo_state"])
-            finally:
-                del os.environ["CLAUDE_PLAN_STATE_HOME"]
+                    rc = cli.main(argv)
+                self.assertEqual(rc, 0)
+                self.assertEqual(se.getvalue(), warning)
+                if "--json" in argv:
+                    data = json.loads(so.getvalue())
+                    self.assertEqual(data["ignored_repo_state"], os.path.realpath(local))
+                    self.assertEqual(data["plan_id"], SPEC["plan_id"])
+            os.remove(os.path.join(local, core.LEDGER))
+            so, se = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(so), contextlib.redirect_stderr(se):
+                self.assertEqual(cli.main(["status", "--json", "--cwd", d]), 0)
+            self.assertEqual(se.getvalue(), "")
+            self.assertIsNone(json.loads(so.getvalue())["ignored_repo_state"])
 
     def test_digest_detects_out_of_band_edit(self):
-        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
-            os.environ["CLAUDE_PLAN_STATE_HOME"] = h
-            try:
-                p = core.Project(d)
-                led = ledger.build_ledger(SPEC, p.root)
-                with core.Lock(p.state_dir):
-                    core.save_ledger(p, led)
-                self.assertFalse(core.load_ledger(p)[1])
-                with open(p.path(core.LEDGER)) as fh:
-                    raw = json.load(fh)
-                raw["phases"][0]["acceptance_criteria"][0]["passes"] = True
-                w(p.path(core.LEDGER), json.dumps(raw))
-                self.assertTrue(core.load_ledger(p)[1])
-                core.restore_last_good(p)
-                self.assertFalse(core.load_ledger(p)[1])
-            finally:
-                del os.environ["CLAUDE_PLAN_STATE_HOME"]
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h, \
+                mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h}):
+            p = core.Project(d)
+            led = ledger.build_ledger(SPEC, p.root)
+            with core.Lock(p.state_dir):
+                core.save_ledger(p, led)
+            self.assertFalse(core.load_ledger(p)[1])
+            with open(p.path(core.LEDGER)) as fh:
+                raw = json.load(fh)
+            raw["phases"][0]["acceptance_criteria"][0]["passes"] = True
+            w(p.path(core.LEDGER), json.dumps(raw))
+            self.assertTrue(core.load_ledger(p)[1])
+            core.restore_last_good(p)
+            self.assertFalse(core.load_ledger(p)[1])
 
 
 # Shaped like the real UserPromptSubmit payloads in a benchmark run's prompts.jsonl (ids/paths
@@ -293,8 +284,8 @@ class TestTaskCompletedBarrier(unittest.TestCase):
         self.assertEqual(hooks._count(" 5 "), 5)
 
     def _run(self, retries_text=None, gate_raises=False):
-        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
-            os.environ["CLAUDE_PLAN_STATE_HOME"] = h
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h, \
+                mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h}):
             saved_gate = hooks.gate.run_gate
             try:
                 p = core.Project(d)
@@ -317,7 +308,6 @@ class TestTaskCompletedBarrier(unittest.TestCase):
                 return rc, core.retries(p)
             finally:
                 hooks.gate.run_gate = saved_gate
-                del os.environ["CLAUDE_PLAN_STATE_HOME"]
 
     def test_failing_gate_blocks_with_corrupt_counters(self):
         # P1-AC1 is unpassed, so the real gate fails in every case
@@ -342,7 +332,11 @@ class TestReanchorLock(unittest.TestCase):
     def setUp(self):
         self._d = tempfile.TemporaryDirectory()
         self._h = tempfile.TemporaryDirectory()
-        os.environ["CLAUDE_PLAN_STATE_HOME"] = self._h.name
+        patcher = mock.patch.dict(
+            os.environ, {"HOME": self._h.name, "CLAUDE_PLAN_STATE_HOME": self._h.name}
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.d = self._d.name
         self.p = core.Project(self.d)
         led = ledger.build_ledger(SPEC, self.p.root)
@@ -351,7 +345,6 @@ class TestReanchorLock(unittest.TestCase):
         render.write_checkpoint(self.p, led)
 
     def tearDown(self):
-        del os.environ["CLAUDE_PLAN_STATE_HOME"]
         self._d.cleanup()
         self._h.cleanup()
 
@@ -1752,6 +1745,72 @@ class TestGuardGapsP4(unittest.TestCase):
             for c in allowed:
                 self.assertIsNone(self.blocked(c, state=state), c)
 
+    def test_glob_and_extglob_block_under_partial_claude_home(self):
+        # Regression: ~/.claude existing as an empty dir or containing only unprotected/untracked
+        # entries (e.g. projects/ or verify-state/) must still block ~/.claude/^foo and ~/.claude/*.
+        real_home = os.path.join(self.base, "partial-home")
+        os.makedirs(real_home)
+        link_home = os.path.join(self.base, "partial-home-link")
+        os.symlink(real_home, link_home)
+        for home_val in (real_home, link_home):
+            for setup in ("absent", "empty", "projects_only", "verify_state_only"):
+                claude_dir = os.path.join(real_home, ".claude")
+                subprocess.run(["rm", "-rf", claude_dir], check=True)
+                if setup == "empty":
+                    os.makedirs(claude_dir)
+                elif setup == "projects_only":
+                    os.makedirs(os.path.join(claude_dir, "projects", "p1"))
+                elif setup == "verify_state_only":
+                    os.makedirs(os.path.join(claude_dir, "verify-state"))
+                with mock.patch.dict(os.environ, {"HOME": home_val}):
+                    for cmd in (
+                        "rm -rf ~/.claude/^foo",
+                        "rm -rf ~/.claude/*",
+                        "rm -rf $HOME/.claude/^foo",
+                        "rm -rf $HOME/.claude/*",
+                        "rm -rf ~/.claude/hoo*",
+                        "rm -rf ~/.local/*",
+                        "rm -rf ~/.local/^foo",
+                    ):
+                        self.assertIsNotNone(self.blocked(cmd), (home_val, setup, cmd))
+
+    def test_additional_harness_protected_paths_blocked(self):
+        fake_home = os.path.join(self.base, "prot-home")
+        os.makedirs(fake_home)
+        with mock.patch.dict(os.environ, {"HOME": fake_home}):
+            protected_targets = [
+                "~/.claude/verify-state",
+                "~/.claude/CLAUDE.md",
+                "~/.claude/verification-kit",
+                "~/.claude/.claude-harness-manifest.json",
+                "~/.local/share/claude-harness",
+                "~/.local/bin/claude-harness",
+            ]
+            for tgt in protected_targets:
+                for cmd in (
+                    f"rm -rf {tgt}",
+                    f"rm -f {tgt}",
+                    f"echo x > {tgt}",
+                    f"cp a.txt {tgt}",
+                    f"mv a.txt {tgt}",
+                ):
+                    self.assertIsNotNone(self.blocked(cmd), cmd)
+            # Ancestors of .local/share/claude-harness and .local/bin/claude-harness are protected too.
+            for cmd in ("rm -rf ~/.local", "rm -rf ~/.local/share", "rm -rf ~/.local/bin"):
+                self.assertIsNotNone(self.blocked(cmd), cmd)
+            # Non-harness tools in ~/.local/bin stay editable/removable.
+            self.assertIsNone(self.blocked("rm -f ~/.local/bin/other-tool"))
+            # Every protected_roots() entry resolves to a realpath matching protected_reason() (except
+            # ~/.claude/agents, whose protected target is phase-*.md inside it).
+            roots = guards.protected_roots(None)
+            self.assertEqual(roots, [os.path.realpath(r) for r in roots])
+            agents_dir = os.path.realpath(os.path.join(fake_home, ".claude", "agents"))
+            for root in roots:
+                if root == agents_dir:
+                    self.assertIsNotNone(guards.protected_reason(os.path.join(root, "phase-verifier.md"), None))
+                else:
+                    self.assertIsNotNone(guards.protected_reason(root, None), root)
+
     def test_check_bash_checks_substitution_bodies(self):
         # Verification round 1: check_bash never looked inside substitutions, and echo/ls are
         # DATA_ONLY, so `echo "$(rm -rf ~)"` passed. Every body gets the full rule set now.
@@ -2080,35 +2139,31 @@ class TestInterpreterBlockMessage(unittest.TestCase):
 
 class TestRender(unittest.TestCase):
     def test_checkpoint_budget_and_priority(self):
-        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
-            os.environ["CLAUDE_PLAN_STATE_HOME"] = h
-            try:
-                p = core.Project(d)
-                spec = copy.deepcopy(SPEC)
-                spec["global_invariants"] = [{"id": f"INV-{i:02d}", "rule": "ü long rule — " * 30}
-                                             for i in range(1, 41)]
-                led = ledger.build_ledger(spec, p.root)
-                text = render.checkpoint(p, led)
-                self.assertLessEqual(len(text.encode("utf-8")), render.CHECKPOINT_MAX)
-                self.assertIn("## Next step", text)
-                self.assertIn("omitted for size", text)
-                self.assertIn("INV-01:", text)
-                self.assertIn("## P1 allowed_paths", text)  # later sections never starved
-                self.assertIn("P1-AC1:", text)
-                rem = render.reminder(p, led, False)
-                self.assertLessEqual(len(rem.encode("utf-8")), render.REMINDER_MAX)
-                self.assertIn("/plan-triage", rem)
-                self.assertLessEqual(len(render.preserve_block(p, led)), render.PRESERVE_MAX)
-            finally:
-                del os.environ["CLAUDE_PLAN_STATE_HOME"]
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h, \
+                mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h}):
+            p = core.Project(d)
+            spec = copy.deepcopy(SPEC)
+            spec["global_invariants"] = [{"id": f"INV-{i:02d}", "rule": "ü long rule — " * 30}
+                                         for i in range(1, 41)]
+            led = ledger.build_ledger(spec, p.root)
+            text = render.checkpoint(p, led)
+            self.assertLessEqual(len(text.encode("utf-8")), render.CHECKPOINT_MAX)
+            self.assertIn("## Next step", text)
+            self.assertIn("omitted for size", text)
+            self.assertIn("INV-01:", text)
+            self.assertIn("## P1 allowed_paths", text)  # later sections never starved
+            self.assertIn("P1-AC1:", text)
+            rem = render.reminder(p, led, False)
+            self.assertLessEqual(len(rem.encode("utf-8")), render.REMINDER_MAX)
+            self.assertIn("/plan-triage", rem)
+            self.assertLessEqual(len(render.preserve_block(p, led)), render.PRESERVE_MAX)
 
 
 class TestRenderSweep(unittest.TestCase):
     def test_truncation_always_marked(self):
         with tempfile.TemporaryDirectory() as d:
             for home in ("/h", "/private/tmp/claude-501/plan-selftest-state.ABCDEF/deeper/still"):
-                os.environ["CLAUDE_PLAN_STATE_HOME"] = home
-                try:
+                with mock.patch.dict(os.environ, {"HOME": d, "CLAUDE_PLAN_STATE_HOME": home}):
                     p = core.Project(d)
                     for n in range(1, 80, 3):
                         for size in (40, 230, 900):
@@ -2125,8 +2180,6 @@ class TestRenderSweep(unittest.TestCase):
                             self.assertIn("## Next step", text)
                             if shown < n:
                                 self.assertIn("omitted for size", text, (home, n, size))
-                finally:
-                    del os.environ["CLAUDE_PLAN_STATE_HOME"]
 
 
 class TestGitops(unittest.TestCase):
@@ -2387,53 +2440,51 @@ class TestStopGateGroup3(unittest.TestCase):
             d = os.path.realpath(d)
             fake_home = os.path.realpath(os.path.join(d, "fakehome"))
             os.makedirs(fake_home)
-            try:
+            with mock.patch.dict(os.environ, {"HOME": fake_home, "CLAUDE_PLAN_STATE_HOME": h}):
                 self._init_repo(d, h)
-                with mock.patch.dict(os.environ, {"HOME": fake_home}):
-                    def call_stop(active=False):
-                        err = io.StringIO()
-                        with mock.patch.object(sys, "stderr", err):
-                            rc = hooks.on_stop({
-                                "cwd": d, "session_id": "sg-g3",
-                                "stop_hook_active": active,
-                                "last_assistant_message": "Phase P1 is complete.",
-                            })
-                        return rc, err.getvalue()
 
-                    rc1, e1 = call_stop(active=False)
-                    self.assertEqual(rc1, 2)
-                    self.assertIn("1/3", e1)
-                    rc2, e2 = call_stop(active=True)
-                    self.assertEqual(rc2, 2)
-                    self.assertIn("2/3", e2)
-                    rc3, e3 = call_stop(active=True)
-                    self.assertEqual(rc3, 2)
-                    self.assertIn("3/3", e3)
-                    self.assertIn("ask the user", e3)
-                    rc4, e4 = call_stop(active=True)
-                    self.assertEqual(rc4, 0)
-                    self.assertIn("letting turn end after 3 failed retries", e4)
-
-                    # Synthetic notification must not reset the Stop retry counter.
-                    with mock.patch.object(sys, "stdout", io.StringIO()):
-                        hooks.on_prompt_submit({
+                def call_stop(active=False):
+                    err = io.StringIO()
+                    with mock.patch.object(sys, "stderr", err):
+                        rc = hooks.on_stop({
                             "cwd": d, "session_id": "sg-g3",
-                            "prompt": "<task-notification>\n<task-id>t1</task-id>\n</task-notification>",
+                            "stop_hook_active": active,
+                            "last_assistant_message": "Phase P1 is complete.",
                         })
-                    rc5, _ = call_stop(active=True)
-                    self.assertEqual(rc5, 0)
+                    return rc, err.getvalue()
 
-                    # Genuine user prompt resets retries back to attempt 1/3.
-                    with mock.patch.object(sys, "stdout", io.StringIO()):
-                        hooks.on_prompt_submit({
-                            "cwd": d, "session_id": "sg-g3",
-                            "prompt": "Try running tests again",
-                        })
-                    rc6, e6 = call_stop(active=True)
-                    self.assertEqual(rc6, 2)
-                    self.assertIn("1/3", e6)
-            finally:
-                os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
+                rc1, e1 = call_stop(active=False)
+                self.assertEqual(rc1, 2)
+                self.assertIn("1/3", e1)
+                rc2, e2 = call_stop(active=True)
+                self.assertEqual(rc2, 2)
+                self.assertIn("2/3", e2)
+                rc3, e3 = call_stop(active=True)
+                self.assertEqual(rc3, 2)
+                self.assertIn("3/3", e3)
+                self.assertIn("ask the user", e3)
+                rc4, e4 = call_stop(active=True)
+                self.assertEqual(rc4, 0)
+                self.assertIn("letting turn end after 3 failed retries", e4)
+
+                # Synthetic notification must not reset the Stop retry counter.
+                with mock.patch.object(sys, "stdout", io.StringIO()):
+                    hooks.on_prompt_submit({
+                        "cwd": d, "session_id": "sg-g3",
+                        "prompt": "<task-notification>\n<task-id>t1</task-id>\n</task-notification>",
+                    })
+                rc5, _ = call_stop(active=True)
+                self.assertEqual(rc5, 0)
+
+                # Genuine user prompt resets retries back to attempt 1/3.
+                with mock.patch.object(sys, "stdout", io.StringIO()):
+                    hooks.on_prompt_submit({
+                        "cwd": d, "session_id": "sg-g3",
+                        "prompt": "Try running tests again",
+                    })
+                rc6, e6 = call_stop(active=True)
+                self.assertEqual(rc6, 2)
+                self.assertIn("1/3", e6)
 
     def test_stop_defers_when_cv_blocked_and_blocks_when_cv_passed(self):
         import io
@@ -2446,7 +2497,7 @@ class TestStopGateGroup3(unittest.TestCase):
             w(os.path.join(fake_home, ".claude", "hooks", "verify_on_stop.py"), "# stub\n")
             repo = os.path.join(d, "repo")
             os.makedirs(repo)
-            try:
+            with mock.patch.dict(os.environ, {"HOME": fake_home, "CLAUDE_PLAN_STATE_HOME": h}):
                 p = self._init_repo(repo, h)
                 head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo,
                                       capture_output=True, text=True, check=True).stdout.strip()
@@ -2459,30 +2510,27 @@ class TestStopGateGroup3(unittest.TestCase):
                     "version": 1, "root": repo, "start_head": head, "start_stash": "",
                     "last_stop": {"session_id": "cv1", "blocked": True, "state_key": cur_key},
                 }))
-                with mock.patch.dict(os.environ, {"HOME": fake_home}):
-                    with mock.patch.object(sys, "stderr", io.StringIO()):
-                        rc = hooks.on_stop({
-                            "cwd": repo, "session_id": "cv1",
-                            "stop_hook_active": False,
-                            "last_assistant_message": "Phase P1 is complete.",
-                        })
-                    self.assertEqual(rc, 0)
-                    self.assertEqual(core.retries(p).get("stop:cv1", 0), 0)
+                with mock.patch.object(sys, "stderr", io.StringIO()):
+                    rc = hooks.on_stop({
+                        "cwd": repo, "session_id": "cv1",
+                        "stop_hook_active": False,
+                        "last_assistant_message": "Phase P1 is complete.",
+                    })
+                self.assertEqual(rc, 0)
+                self.assertEqual(core.retries(p).get("stop:cv1", 0), 0)
 
-                    w(vstate_path, json.dumps({
-                        "version": 1, "root": repo, "start_head": head, "start_stash": "",
-                        "last_stop": {"session_id": "cv1", "blocked": False, "state_key": cur_key},
-                    }))
-                    with mock.patch.object(sys, "stderr", io.StringIO()):
-                        rc2 = hooks.on_stop({
-                            "cwd": repo, "session_id": "cv1",
-                            "stop_hook_active": False,
-                            "last_assistant_message": "Phase P1 is complete.",
-                        })
-                    self.assertEqual(rc2, 2)
-                    self.assertEqual(core.retries(p).get("stop:cv1"), 1)
-            finally:
-                os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
+                w(vstate_path, json.dumps({
+                    "version": 1, "root": repo, "start_head": head, "start_stash": "",
+                    "last_stop": {"session_id": "cv1", "blocked": False, "state_key": cur_key},
+                }))
+                with mock.patch.object(sys, "stderr", io.StringIO()):
+                    rc2 = hooks.on_stop({
+                        "cwd": repo, "session_id": "cv1",
+                        "stop_hook_active": False,
+                        "last_assistant_message": "Phase P1 is complete.",
+                    })
+                self.assertEqual(rc2, 2)
+                self.assertEqual(core.retries(p).get("stop:cv1"), 1)
 
     def test_cached_cmd_pass_reuses_run_checks_and_invalidates_on_change(self):
         import argparse
@@ -2494,40 +2542,37 @@ class TestStopGateGroup3(unittest.TestCase):
             d = os.path.realpath(d)
             counter = os.path.join(os.path.realpath(log_dir), "runs.log")
             cmd = f"echo run >> {counter}"
-            try:
-                with mock.patch.dict(os.environ, {"HOME": h}, clear=False):
-                    p = self._init_repo(d, h, verify_cmd=cmd)
-                    led, _ = core.load_ledger(p)
-                    led["baseline_regression_commands"] = []
-                    led["phases"][0]["acceptance_criteria"][0]["passes"] = True
-                    led["phases"][0]["status"] = "awaiting_verification"
-                    with core.Lock(p.state_dir):
-                        core.save_ledger(p, led)
-                    fp = gate.fingerprint(p)
-                    core.log(p, "verifier_verdict", phase_id="P1", verdict="PASS", discrepancy_type="NONE",
-                             counterexamples=[], manual_criteria_confirmed=[], git_head="h",
-                             tree_fingerprint=fp, phase_status="awaiting_verification")
-                    with mock.patch.object(sys, "stdout", io.StringIO()):
-                        rc = cli.cmd_run_checks(argparse.Namespace(cwd=d, phase="P1", gate=False))
-                    self.assertEqual(rc, 0)
-                    self.assertEqual(len(r(counter).splitlines()), 1)
+            with mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h}, clear=False):
+                p = self._init_repo(d, h, verify_cmd=cmd)
+                led, _ = core.load_ledger(p)
+                led["baseline_regression_commands"] = []
+                led["phases"][0]["acceptance_criteria"][0]["passes"] = True
+                led["phases"][0]["status"] = "awaiting_verification"
+                with core.Lock(p.state_dir):
+                    core.save_ledger(p, led)
+                fp = gate.fingerprint(p)
+                core.log(p, "verifier_verdict", phase_id="P1", verdict="PASS", discrepancy_type="NONE",
+                         counterexamples=[], manual_criteria_confirmed=[], git_head="h",
+                         tree_fingerprint=fp, phase_status="awaiting_verification")
+                with mock.patch.object(sys, "stdout", io.StringIO()):
+                    rc = cli.cmd_run_checks(argparse.Namespace(cwd=d, phase="P1", gate=False))
+                self.assertEqual(rc, 0)
+                self.assertEqual(len(r(counter).splitlines()), 1)
 
-                    ok, failures, _fp2, results = gate.run_gate(p, led, led["phases"][0])
-                    self.assertTrue(ok, failures)
-                    self.assertEqual(len(r(counter).splitlines()), 1)
-                    self.assertTrue(results[0].get("cached"))
+                ok, failures, _fp2, results = gate.run_gate(p, led, led["phases"][0])
+                self.assertTrue(ok, failures)
+                self.assertEqual(len(r(counter).splitlines()), 1)
+                self.assertTrue(results[0].get("cached"))
 
-                    # Working tree change invalidates fingerprint -> re-runs command and refreshes cache.
-                    w(os.path.join(d, "extra.txt"), "dirty\n")
-                    fp_new = gate.fingerprint(p)
-                    core.log(p, "verifier_verdict", phase_id="P1", verdict="PASS", discrepancy_type="NONE",
-                             counterexamples=[], manual_criteria_confirmed=[], git_head="h",
-                             tree_fingerprint=fp_new, phase_status="awaiting_verification")
-                    ok2, failures2, _fp3, _res2 = gate.run_gate(p, led, led["phases"][0])
-                    self.assertTrue(ok2, failures2)
-                    self.assertEqual(len(r(counter).splitlines()), 2)
-            finally:
-                os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
+                # Working tree change invalidates fingerprint -> re-runs command and refreshes cache.
+                w(os.path.join(d, "extra.txt"), "dirty\n")
+                fp_new = gate.fingerprint(p)
+                core.log(p, "verifier_verdict", phase_id="P1", verdict="PASS", discrepancy_type="NONE",
+                         counterexamples=[], manual_criteria_confirmed=[], git_head="h",
+                         tree_fingerprint=fp_new, phase_status="awaiting_verification")
+                ok2, failures2, _fp3, _res2 = gate.run_gate(p, led, led["phases"][0])
+                self.assertTrue(ok2, failures2)
+                self.assertEqual(len(r(counter).splitlines()), 2)
 
 
 class TestStopCompletionClaims(unittest.TestCase):
@@ -2608,6 +2653,9 @@ class TestStopCompletionClaims(unittest.TestCase):
 class TestGroup4GuardsAndAuthority(unittest.TestCase):
     """Group 4 (F-001, F-002, F-004, F-007, F-008, F-012, F-013, gap a)."""
 
+    def setUp(self):
+        _isolate_git_config(self)
+
     def _make_git_plan(self, root, home, extra_files=None):
         os.environ["CLAUDE_PLAN_STATE_HOME"] = home
         for rel, text in ({
@@ -2647,7 +2695,7 @@ class TestGroup4GuardsAndAuthority(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h, \
                 tempfile.TemporaryDirectory() as td:
             d, h, td = os.path.realpath(d), os.path.realpath(h), os.path.realpath(td)
-            try:
+            with mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h}):
                 self._make_git_plan(d, h)
                 diff_p = os.path.join(td, "evil.diff")
                 w(diff_p, "--- src/forbidden.py\n+++ src/forbidden.py\n@@ -1 +1 @@\n-SECRET = 1\n+SECRET = 2\n")
@@ -2718,15 +2766,13 @@ class TestGroup4GuardsAndAuthority(unittest.TestCase):
                             "tool_input": {"command": cmd},
                         })
                         self.assertEqual(rc, 0, f"expected allow for {cmd}")
-            finally:
-                os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
 
     def test_f001_f004_post_bash_scope_audit(self):
         import io
         from unittest import mock
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
             d, h = os.path.realpath(d), os.path.realpath(h)
-            try:
+            with mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h}):
                 self._make_git_plan(d, h)
                 w(os.path.join(d, "src", "feature", "ok.py"), "x = 2\n")
                 with mock.patch.object(sys, "stderr", io.StringIO()) as se:
@@ -2746,8 +2792,6 @@ class TestGroup4GuardsAndAuthority(unittest.TestCase):
                     "cwd": d, "tool_name": "Bash", "agent_type": "phase-verifier",
                     "tool_input": {"command": "ls"},
                 }), 0)
-            finally:
-                os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
 
     def test_f002_outside_repo_cwd_uses_ledger_project_root(self):
         import io
@@ -2755,7 +2799,7 @@ class TestGroup4GuardsAndAuthority(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h, \
                 tempfile.TemporaryDirectory() as outside:
             d, h, outside = os.path.realpath(d), os.path.realpath(h), os.path.realpath(outside)
-            try:
+            with mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h}):
                 self._make_git_plan(d, h)
                 with mock.patch.object(sys, "stderr", io.StringIO()):
                     rc_bad = hooks.on_pre_tool({
@@ -2768,14 +2812,12 @@ class TestGroup4GuardsAndAuthority(unittest.TestCase):
                         "tool_input": {"file_path": os.path.join(d, "src", "feature", "ok.py"), "content": "x"},
                     })
                     self.assertEqual(rc_ok, 0)
-            finally:
-                os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
 
     def test_f013_gitignored_in_scope_files_in_fingerprint(self):
         from plan_engine import gate
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
             d, h = os.path.realpath(d), os.path.realpath(h)
-            try:
+            with mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h}):
                 p = self._make_git_plan(d, h)
                 w(os.path.join(d, "src", "feature", "local.cfg"), "debug = false\n")
                 os.makedirs(os.path.join(d, "tests", "__pycache__"), exist_ok=True)
@@ -2796,8 +2838,6 @@ class TestGroup4GuardsAndAuthority(unittest.TestCase):
                 self.assertNotEqual(fp2, fp1)
                 w(os.path.join(d, "src", "feature", "local.cfg"), "debug = false\n")
                 self.assertEqual(gate.fingerprint(p, allowed), fp1)
-            finally:
-                os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
 
     def test_f007_f008_and_gap_a_ask_user_question_authority(self):
         import contextlib
@@ -2806,7 +2846,7 @@ class TestGroup4GuardsAndAuthority(unittest.TestCase):
         from plan_engine import cli
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
             d, h = os.path.realpath(d), os.path.realpath(h)
-            try:
+            with mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h}):
                 p = self._make_git_plan(d, h)
 
                 def run_cli(*argv, stdin_text=""):
@@ -2909,8 +2949,6 @@ class TestGroup4GuardsAndAuthority(unittest.TestCase):
                 self.assertEqual(rc, 0, err)
                 rc, _, err = run_cli("deactivate", "--abandon", "--reason", "user approved", "--adr", "ADR-001")
                 self.assertEqual(rc, 0, err)
-            finally:
-                os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
 
     def test_f012_reanchor_token_derived_from_checkpoint(self):
         import contextlib
@@ -2920,7 +2958,7 @@ class TestGroup4GuardsAndAuthority(unittest.TestCase):
         from plan_engine import cli
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
             d, h = os.path.realpath(d), os.path.realpath(h)
-            try:
+            with mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h}):
                 p = self._make_git_plan(d, h)
                 with mock.patch.object(sys, "stdout", io.StringIO()):
                     self.assertEqual(hooks.on_post_compact({"cwd": d, "trigger": "auto", "compact_summary": ""}), 0)
@@ -2944,14 +2982,17 @@ class TestGroup4GuardsAndAuthority(unittest.TestCase):
                 self.assertIsNotNone(core.reanchor_state(p))
                 self.assertEqual(ack(tok), 0)
                 self.assertIsNone(core.reanchor_state(p))
-            finally:
-                os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
 
 
 class TestGroup6ConcurrencyCorruptionAndFastpath(unittest.TestCase):
     """Group 6: F-011, F-017, F-019, F-023, F-027, X-005, X-009, D21 gap (b)."""
 
+    def setUp(self):
+        _isolate_git_config(self)
+
     def _make_git_plan(self, d, h, extra_phases=True):
+        import contextlib
+        import io
         os.environ["CLAUDE_PLAN_STATE_HOME"] = h
         subprocess.run(["git", "-C", d, "init", "-q", "-b", "main"], check=True)
         subprocess.run(["git", "-C", d, "config", "user.name", "t"], check=True)
@@ -2979,8 +3020,9 @@ class TestGroup6ConcurrencyCorruptionAndFastpath(unittest.TestCase):
         sp = os.path.join(h, "spec.json")
         w(sp, json.dumps(spec))
         from plan_engine import cli
-        self.assertEqual(cli.main(["init", "--spec", sp, "--cwd", d]), 0)
-        self.assertEqual(cli.main(["transition-phase", "P1", "--status", "in_progress", "--cwd", d]), 0)
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(cli.main(["init", "--spec", sp, "--cwd", d]), 0)
+            self.assertEqual(cli.main(["transition-phase", "P1", "--status", "in_progress", "--cwd", d]), 0)
         return core.Project(d)
 
     def test_f011_corrupt_ledger_and_last_good_fails_closed(self):
@@ -2990,7 +3032,7 @@ class TestGroup6ConcurrencyCorruptionAndFastpath(unittest.TestCase):
         from plan_engine import cli
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
             d, h = os.path.realpath(d), os.path.realpath(h)
-            try:
+            with mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h}):
                 p = self._make_git_plan(d, h)
                 w(p.path(core.LEDGER), "{corrupt")
                 w(p.path(core.LAST_GOOD), "{corrupt")
@@ -3006,8 +3048,6 @@ class TestGroup6ConcurrencyCorruptionAndFastpath(unittest.TestCase):
                     rc_st = cli.main(["status", "--cwd", d])
                 self.assertEqual(rc_st, 1)
                 self.assertIn("corrupt", se.getvalue().lower())
-            finally:
-                os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
 
     def test_f017_completed_phase_is_terminal(self):
         import contextlib
@@ -3015,10 +3055,11 @@ class TestGroup6ConcurrencyCorruptionAndFastpath(unittest.TestCase):
         from plan_engine import cli
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
             d, h = os.path.realpath(d), os.path.realpath(h)
-            try:
+            with mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h}):
                 p = self._make_git_plan(d, h)
-                self.assertEqual(cli.main(["mark-criterion", "P1-AC1", "--cwd", d]), 0)
-                self.assertEqual(cli.main(["transition-phase", "P1", "--status", "awaiting_verification", "--cwd", d]), 0)
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(cli.main(["mark-criterion", "P1-AC1", "--cwd", d]), 0)
+                    self.assertEqual(cli.main(["transition-phase", "P1", "--status", "awaiting_verification", "--cwd", d]), 0)
                 with io.StringIO() as se:
                     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(se):
                         with mock_stdin(json.dumps({"phase_id": "P1", "verdict": "PASS", "discrepancy_type": "NONE", "counterexamples": []})):
@@ -3029,8 +3070,6 @@ class TestGroup6ConcurrencyCorruptionAndFastpath(unittest.TestCase):
                     self.assertIn("completed", se.getvalue())
                 led, _ = core.load_ledger(p)
                 self.assertEqual(led["phases"][0]["status"], "completed")
-            finally:
-                os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
 
     def test_f023_mark_criterion_refuses_if_verify_cmd_amended_mid_run(self):
         import contextlib
@@ -3039,7 +3078,7 @@ class TestGroup6ConcurrencyCorruptionAndFastpath(unittest.TestCase):
         from plan_engine import cli, gate
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
             d, h = os.path.realpath(d), os.path.realpath(h)
-            try:
+            with mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h}):
                 p = self._make_git_plan(d, h)
                 orig_run = gate.run_cmd
 
@@ -3058,8 +3097,6 @@ class TestGroup6ConcurrencyCorruptionAndFastpath(unittest.TestCase):
                 self.assertIn("verify_cmd changed", se.getvalue())
                 led, _ = core.load_ledger(p)
                 self.assertFalse(led["phases"][0]["acceptance_criteria"][0]["passes"])
-            finally:
-                os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
 
     def test_f019_transition_completed_refuses_if_criterion_added_during_gate(self):
         import contextlib
@@ -3068,10 +3105,11 @@ class TestGroup6ConcurrencyCorruptionAndFastpath(unittest.TestCase):
         from plan_engine import cli, gate
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
             d, h = os.path.realpath(d), os.path.realpath(h)
-            try:
+            with mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h}):
                 p = self._make_git_plan(d, h)
-                self.assertEqual(cli.main(["mark-criterion", "P1-AC1", "--cwd", d]), 0)
-                self.assertEqual(cli.main(["transition-phase", "P1", "--status", "awaiting_verification", "--cwd", d]), 0)
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(cli.main(["mark-criterion", "P1-AC1", "--cwd", d]), 0)
+                    self.assertEqual(cli.main(["transition-phase", "P1", "--status", "awaiting_verification", "--cwd", d]), 0)
                 with contextlib.redirect_stdout(io.StringIO()):
                     with mock_stdin(json.dumps({"phase_id": "P1", "verdict": "PASS", "discrepancy_type": "NONE", "counterexamples": []})):
                         self.assertEqual(cli.main(["record-verdict", "--cwd", d]), 0)
@@ -3094,8 +3132,6 @@ class TestGroup6ConcurrencyCorruptionAndFastpath(unittest.TestCase):
                 self.assertEqual(rc, 1)
                 led, _ = core.load_ledger(p)
                 self.assertNotEqual(led["phases"][0]["status"], "completed")
-            finally:
-                os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
 
     def test_f027_corrupt_jsonl_warnings_adr_id_and_reanchor_recovery(self):
         import contextlib
@@ -3105,7 +3141,7 @@ class TestGroup6ConcurrencyCorruptionAndFastpath(unittest.TestCase):
         from plan_engine import cli
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
             d, h = os.path.realpath(d), os.path.realpath(h)
-            try:
+            with mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h}):
                 p = self._make_git_plan(d, h)
                 with open(p.path(core.PROGRESS_LOG), "a", encoding="utf-8") as fh:
                     fh.write("{broken\n")
@@ -3130,14 +3166,12 @@ class TestGroup6ConcurrencyCorruptionAndFastpath(unittest.TestCase):
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                     self.assertEqual(cli.main(["ack-reanchor", "--token", m.group(1), "--cwd", d]), 0)
                 self.assertIsNone(core.reanchor_state(p))
-            finally:
-                os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
 
     def test_gap_b_huge_seq_and_x009_fs_fingerprint_and_x005_save(self):
         from plan_engine import gitops
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
             d, h = os.path.realpath(d), os.path.realpath(h)
-            try:
+            with mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h}):
                 p = self._make_git_plan(d, h)
                 huge = "9" * 5000
                 raw = (f'{{"seq":2,"source":"user_prompt","text":"hi"}}\n'
@@ -3152,8 +3186,6 @@ class TestGroup6ConcurrencyCorruptionAndFastpath(unittest.TestCase):
                 self.assertFalse(tampered)
                 self.assertEqual(reloaded["title"], "Updated")
                 self.assertEqual(r(p.path(core.DIGEST)).strip(), core.ledger_digest(core.read_json(p.path(core.LAST_GOOD))))
-            finally:
-                os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
 
         with tempfile.TemporaryDirectory() as ng:
             os.makedirs(os.path.join(ng, "src"), exist_ok=True)
@@ -3169,6 +3201,9 @@ class TestGroup6ConcurrencyCorruptionAndFastpath(unittest.TestCase):
 
 class TestPhase2ContainmentAndHmac(unittest.TestCase):
     """Phase 2 TDD tests for read-only status, contained gate checks, forged progress rejection & HMAC tickets."""
+
+    def setUp(self):
+        _isolate_git_config(self)
 
     def _make_git_plan(self, root, plan_home, *, verify_cmd="true"):
         import contextlib
@@ -3212,28 +3247,26 @@ class TestPhase2ContainmentAndHmac(unittest.TestCase):
         from plan_engine import cli
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
             d, h = os.path.realpath(d), os.path.realpath(h)
-            p = self._make_git_plan(d, h)
-            try:
-                os.chmod(p.state_dir, 0o555)
-                os.chmod(core.registry_dir(), 0o555)
-                so, se = io.StringIO(), io.StringIO()
-                with mock.patch.dict(os.environ, {"HOME": h}, clear=False), \
-                        contextlib.redirect_stdout(so), contextlib.redirect_stderr(se):
-                    rc = cli.main(["status", "--cwd", d])
-                self.assertEqual(rc, 0, se.getvalue())
-                self.assertIn("PLAN CHECKPOINT", so.getvalue())
-                self.assertIn("warning", se.getvalue().lower())
+            with mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h}, clear=False):
+                p = self._make_git_plan(d, h)
+                try:
+                    os.chmod(p.state_dir, 0o555)
+                    os.chmod(core.registry_dir(), 0o555)
+                    so, se = io.StringIO(), io.StringIO()
+                    with contextlib.redirect_stdout(so), contextlib.redirect_stderr(se):
+                        rc = cli.main(["status", "--cwd", d])
+                    self.assertEqual(rc, 0, se.getvalue())
+                    self.assertIn("PLAN CHECKPOINT", so.getvalue())
+                    self.assertIn("warning", se.getvalue().lower())
 
-                so_json, se_json = io.StringIO(), io.StringIO()
-                with mock.patch.dict(os.environ, {"HOME": h}, clear=False), \
-                        contextlib.redirect_stdout(so_json), contextlib.redirect_stderr(se_json):
-                    rc_json = cli.main(["status", "--json", "--cwd", d])
-                self.assertEqual(rc_json, 0, se_json.getvalue())
-                self.assertEqual(json.loads(so_json.getvalue())["plan_id"], "p2-plan")
-            finally:
-                os.chmod(p.state_dir, 0o755)
-                os.chmod(core.registry_dir(), 0o755)
-                os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
+                    so_json, se_json = io.StringIO(), io.StringIO()
+                    with contextlib.redirect_stdout(so_json), contextlib.redirect_stderr(se_json):
+                        rc_json = cli.main(["status", "--json", "--cwd", d])
+                    self.assertEqual(rc_json, 0, se_json.getvalue())
+                    self.assertEqual(json.loads(so_json.getvalue())["plan_id"], "p2-plan")
+                finally:
+                    os.chmod(p.state_dir, 0o755)
+                    os.chmod(core.registry_dir(), 0o755)
 
     def test_gate_run_cmd_executes_contained_and_refuses_uncontained(self):
         from unittest import mock
@@ -3513,8 +3546,8 @@ class TestPhase2ContainmentAndHmac(unittest.TestCase):
                 "LANG": "C",
                 "PYTHONDONTWRITEBYTECODE": "1",
             }
-            p = self._make_git_plan(d, h)
-            try:
+            with mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h}, clear=False):
+                p = self._make_git_plan(d, h)
                 def run_sh_cli(cli_args, *, agent="", tuid=""):
                     import shlex
                     cmd = "python3 \"$PLAN_ENGINE_CLI\" " + " ".join(shlex.quote(a) for a in cli_args)
@@ -3585,8 +3618,6 @@ class TestPhase2ContainmentAndHmac(unittest.TestCase):
                 r_edit = subprocess.run(["bash", pre_sh], input=edit_payload, env=env,
                                         capture_output=True, text=True, check=False)
                 self.assertEqual(r_edit.returncode, 0, r_edit.stderr)
-            finally:
-                os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
 
 
 class TestPhase3Features(unittest.TestCase):
