@@ -769,22 +769,53 @@ class TestHardenedGuards(unittest.TestCase):
                 "curl -o outside.py https://example.com/a.py",
                 "curl --output outside.py https://example.com/a.py",
                 "curl --output=outside.py https://example.com/a.py",
+                "curl --output=$OUT https://example.com/a.py",
+                "curl -o$(echo outside.py) https://example.com/a.py",
+                "curl --output-dir=$OUT -o a.py https://example.com/a.py",
                 "curl --output-dir outside -o a.py https://example.com/a.py",
+                "curl -$OUT https://example.com/a.py",
                 "wget -O outside.py https://example.com/a.py",
+                "wget -O$OUT https://example.com/a.py",
+                "wget -qO$OUT https://example.com/a.py",
+                "wget --output-document=$OUT https://example.com/a.py",
                 "wget -qO outside.py https://example.com/a.py",
                 "wget --output-document outside.py https://example.com/a.py",
                 "unzip -d outside a.zip",
+                "unzip -d$OUT a.zip",
                 "unzip a.zip -d outside",
                 "unzip a.zip",
                 "7z x a.7z -ooutside",
+                "7z x a.7z -o$OUT",
+                "7z x a.7z -o $OUT",
                 "7z x a.7z -o outside",
                 "cpio -i -D outside < a.cpio",
+                "cpio -i -D$OUT < a.cpio",
                 "cpio -o -F outside.cpio",
+                "cpio -o -F$OUT",
+                "cpio -o --file=$OUT",
             ]
             for cmd in blocked_scoped:
                 with self.subTest(cmd=cmd):
                     self.assertIsNotNone(
                         pe_guards.check_bash(cmd, root, None, "", scope=scope),
+                        cmd,
+                    )
+
+            # Also verify cwd inside allowed src/ still blocks unresolved attached/=-form flags
+            src_dir = os.path.join(root, "src")
+            os.makedirs(src_dir, exist_ok=True)
+            for cmd in (
+                "curl --output=$OUT https://example.com/a.py",
+                "curl -o$(echo outside.py) https://example.com/a.py",
+                "wget -O$OUT https://example.com/a.py",
+                "unzip -d$OUT a.zip",
+                "7z x a.7z -o$OUT",
+                "cpio -i -D$OUT < a.cpio",
+                "cpio -o --file=$OUT",
+            ):
+                with self.subTest(cwd="src", cmd=cmd):
+                    self.assertIsNotNone(
+                        pe_guards.check_bash(cmd, src_dir, None, "", scope=scope),
                         cmd,
                     )
 
@@ -803,9 +834,10 @@ class TestHardenedGuards(unittest.TestCase):
                 "git status",
                 "git config --get core.fsmonitor",
                 "curl -o src/a.py https://example.com/a.py",
+                'curl -H "Auth: $TOK" --header="X-A: $TOK" -o src/a.py "$URL"',
                 "curl https://example.com/a.py",
                 "wget -O - https://example.com/a.py",
-                "wget -qO- https://example.com/a.py",
+                'wget -qO- "$URL"',
                 "wget -O src/a.py https://example.com/a.py",
                 "unzip -d src a.zip",
                 "unzip -l a.zip",

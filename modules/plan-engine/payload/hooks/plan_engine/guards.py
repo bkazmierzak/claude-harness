@@ -2206,6 +2206,23 @@ def _archive_download_scope_problem(
     return None
 
 
+def _split_short_opt_val(flags: str, val_letters: str) -> Tuple[str, Optional[str], Optional[str], bool]:
+    """Return (prefix_flags, matched_val_letter, attached_rest, unresolved_flag)."""
+    for idx, ch in enumerate(flags):
+        if ch in ("$", "("):
+            return flags[:idx], None, None, True
+        if ch in val_letters:
+            return flags[:idx], ch, flags[idx + 1 :], False
+    return flags, None, None, False
+
+
+def _long_opt_parts(w: Word) -> Tuple[str, bool, str, bool]:
+    """Return (opt_name, has_eq, opt_val, unresolved_name) for a '--...' token."""
+    opt_name, eq, opt_val = w.value.partition("=")
+    unresolved_name = not w.known and (not eq or "$" in opt_name or "(" in opt_name)
+    return opt_name, bool(eq), opt_val, unresolved_name
+
+
 def _unzip_scope_problem(
     rest: List[Word],
     cwds: Sequence[Optional[str]],
@@ -2217,34 +2234,49 @@ def _unzip_scope_problem(
     operands: List[Word] = []
     i = 0
     opts_done = False
+    expect_dest = False
+    skip_next = False
     while i < len(rest):
         w = rest[i]
         i += 1
-        if not w.known:
-            operands.append(w)
+        if expect_dest:
+            dest_word = w
+            expect_dest = False
+            continue
+        if skip_next:
+            skip_next = False
             continue
         v = w.value
-        if not opts_done and v == "--":
+        if not opts_done and w.known and v == "--":
             opts_done = True
             operands.extend(rest[i:])
             break
         if not opts_done and v.startswith("-") and v != "-":
-            if v == "-d":
-                if i < len(rest):
-                    dest_word = rest[i]
-                    i += 1
-                else:
-                    dest_word = Word("", "", False, False)
+            if v.startswith("--"):
+                _opt_name, _has_eq, _opt_val, bad_name = _long_opt_parts(w)
+                if bad_name:
+                    return _check_target_words("unzip", [Word("", w.raw, False, False)], cwds, scope)
                 continue
-            if v.startswith("-d") and len(v) > 2:
-                dest_word = w._replace(value=v[2:])
-                continue
-            if any(ch in v[1:] for ch in "lZtvpc"):
+            prefix, letter, after, bad_short = _split_short_opt_val(v[1:], "dxP")
+            if bad_short:
+                return _check_target_words("unzip", [Word("", w.raw, False, False)], cwds, scope)
+            if w.known and any(ch in prefix for ch in "lZtvpc"):
                 readonly = True
-            if v in ("-x", "-P"):
-                i += 1
+            if letter == "d":
+                if after:
+                    dest_word = w._replace(value=after)
+                else:
+                    expect_dest = True
+            elif letter in ("x", "P") and not after:
+                skip_next = True
+            elif w.known and letter is None and any(ch in v[1:] for ch in "lZtvpc"):
+                readonly = True
             continue
         operands.append(w)
+    if expect_dest:
+        dest_word = Word("", "", False, False)
+    if dest_word is not None and not dest_word.known:
+        return _check_target_words("unzip", [dest_word], cwds, scope)
     if readonly:
         return None
     target_dir = dest_word if dest_word is not None else Word(".", ".", True, False)
@@ -2289,24 +2321,38 @@ def _sevenzip_scope_problem(
     out_dir: Optional[Word] = None
     operands: List[Word] = []
     opts_done = False
+    expect_out = False
     for w in rest:
-        if not w.known:
-            operands.append(w)
+        if expect_out:
+            out_dir = w
+            expect_out = False
             continue
         v = w.value
-        if not opts_done and v == "--":
+        if not opts_done and w.known and v == "--":
             opts_done = True
             continue
         if not opts_done and v.startswith("-") and v != "-":
-            if v == "-o":
-                out_dir = Word("", "", False, False)
-            elif v.startswith("-o") and len(v) > 2:
-                out_dir = w._replace(value=v[2:])
-            continue
-        if out_dir is not None and not out_dir.known and out_dir.value == "":
-            out_dir = w
+            if v.startswith("--"):
+                _opt_name, _has_eq, _opt_val, bad_name = _long_opt_parts(w)
+                if bad_name:
+                    return _check_target_words(name, [Word("", w.raw, False, False)], cwds, scope)
+                continue
+            _prefix, letter, after, bad_short = _split_short_opt_val(v[1:], "o")
+            if bad_short:
+                return _check_target_words(name, [Word("", w.raw, False, False)], cwds, scope)
+            if letter == "o":
+                if after:
+                    out_dir = w._replace(value=after)
+                else:
+                    expect_out = True
             continue
         operands.append(w)
+    if expect_out:
+        out_dir = Word("", "", False, False)
+    if out_dir is not None and not out_dir.known:
+        return _check_target_words(name, [out_dir], cwds, scope)
+    if operands and not operands[0].known:
+        return _check_target_words(name, [operands[0]], cwds, scope)
     sub = operands[0].value if operands and operands[0].known else ""
     if sub in ("l", "t", "i", "h"):
         return None
@@ -2330,64 +2376,80 @@ def _cpio_scope_problem(
     operands: List[Word] = []
     i = 0
     opts_done = False
+    expect_dir = False
+    expect_file = False
     while i < len(rest):
         w = rest[i]
         i += 1
-        if not w.known:
-            operands.append(w)
+        if expect_dir:
+            dir_word = w
+            expect_dir = False
+            continue
+        if expect_file:
+            out_file = w
+            expect_file = False
             continue
         v = w.value
-        if not opts_done and v == "--":
+        if not opts_done and w.known and v == "--":
             opts_done = True
             operands.extend(rest[i:])
             break
         if not opts_done and v.startswith("--"):
-            if v == "--extract":
-                mode_extract = True
-            elif v == "--create":
-                mode_create = True
-            elif v == "--pass-through":
-                mode_pass = True
-            elif v == "--list":
-                mode_list = True
-            elif v == "--directory" and i < len(rest):
-                dir_word = rest[i]
-                i += 1
-            elif v.startswith("--directory="):
-                dir_word = w._replace(value=v[12:])
-            elif v == "--file" and i < len(rest):
-                out_file = rest[i]
-                i += 1
-            elif v.startswith("--file="):
-                out_file = w._replace(value=v[7:])
+            opt_name, has_eq, opt_val, bad_name = _long_opt_parts(w)
+            if bad_name:
+                return _check_target_words("cpio", [Word("", w.raw, False, False)], cwds, scope)
+            if opt_name == "--directory":
+                if has_eq:
+                    dir_word = w._replace(value=opt_val)
+                else:
+                    expect_dir = True
+            elif opt_name == "--file":
+                if has_eq:
+                    out_file = w._replace(value=opt_val)
+                else:
+                    expect_file = True
+            elif w.known:
+                if v == "--extract":
+                    mode_extract = True
+                elif v == "--create":
+                    mode_create = True
+                elif v == "--pass-through":
+                    mode_pass = True
+                elif v == "--list":
+                    mode_list = True
             continue
         if not opts_done and v.startswith("-") and v != "-":
-            flags = v[1:]
-            if "t" in flags:
+            prefix, letter, after, bad_short = _split_short_opt_val(v[1:], "DFO")
+            if bad_short:
+                return _check_target_words("cpio", [Word("", w.raw, False, False)], cwds, scope)
+            if "t" in prefix:
                 mode_list = True
-            if "i" in flags:
+            if "i" in prefix:
                 mode_extract = True
-            if "o" in flags:
+            if "o" in prefix:
                 mode_create = True
-            if "p" in flags:
+            if "p" in prefix:
                 mode_pass = True
-            if "D" in flags:
-                after_d = flags.split("D", 1)[1]
-                if after_d:
-                    dir_word = w._replace(value=after_d)
-                elif i < len(rest):
-                    dir_word = rest[i]
-                    i += 1
-            if "F" in flags or "O" in flags:
-                ch = "F" if "F" in flags else "O"
-                after_f = flags.split(ch, 1)[1]
-                if after_f:
-                    out_file = w._replace(value=after_f)
-                elif i < len(rest):
-                    out_file = rest[i]
-                    i += 1
+            if letter == "D":
+                if after:
+                    dir_word = w._replace(value=after)
+                else:
+                    expect_dir = True
+            elif letter in ("F", "O"):
+                if after:
+                    out_file = w._replace(value=after)
+                else:
+                    expect_file = True
             continue
         operands.append(w)
+    if expect_dir:
+        dir_word = Word("", "", False, False)
+    if expect_file:
+        out_file = Word("", "", False, False)
+    if dir_word is not None and not dir_word.known:
+        return _check_target_words("cpio", [dir_word], cwds, scope)
+    if out_file is not None and not out_file.known:
+        return _check_target_words("cpio", [out_file], cwds, scope)
     if mode_list:
         return None
     if mode_extract:
@@ -2410,48 +2472,65 @@ def _curl_scope_problem(
     remote_name = False
     i = 0
     opts_done = False
+    expect_output = False
+    expect_outdir = False
     while i < len(rest):
         w = rest[i]
         i += 1
-        if not w.known or opts_done or not w.value.startswith("-") or w.value == "-":
-            if w.known and w.value == "--" and not opts_done:
-                opts_done = True
+        if expect_output:
+            targets.append(w)
+            expect_output = False
+            continue
+        if expect_outdir:
+            out_dir = w
+            expect_outdir = False
             continue
         v = w.value
-        if v == "--output":
-            targets.append(rest[i] if i < len(rest) else Word("", "", False, False))
-            i += 1
-        elif v.startswith("--output="):
-            targets.append(w._replace(value=v[9:]))
-        elif v == "--output-dir":
-            if i < len(rest):
-                out_dir = rest[i]
-                i += 1
-        elif v.startswith("--output-dir="):
-            out_dir = w._replace(value=v[13:])
-        elif v in ("--remote-name", "--remote-name-all"):
-            remote_name = True
-        elif not v.startswith("--"):
-            flags = v[1:]
-            if "O" in flags:
-                remote_name = True
-            if "o" in flags:
-                after_o = flags.split("o", 1)[1]
-                if after_o:
-                    targets.append(w._replace(value=after_o))
+        if not opts_done and w.known and v == "--":
+            opts_done = True
+            continue
+        if opts_done or not v.startswith("-") or v == "-":
+            continue
+        if v.startswith("--"):
+            opt_name, has_eq, opt_val, bad_name = _long_opt_parts(w)
+            if bad_name:
+                return _check_target_words("curl", [Word("", w.raw, False, False)], cwds, scope)
+            if opt_name == "--output":
+                if has_eq:
+                    targets.append(w._replace(value=opt_val))
                 else:
-                    targets.append(rest[i] if i < len(rest) else Word("", "", False, False))
-                    i += 1
+                    expect_output = True
+            elif opt_name == "--output-dir":
+                if has_eq:
+                    out_dir = w._replace(value=opt_val)
+                else:
+                    expect_outdir = True
+            elif w.known and opt_name in ("--remote-name", "--remote-name-all"):
+                remote_name = True
+            continue
+        prefix, letter, after, bad_short = _split_short_opt_val(v[1:], "o")
+        if "O" in prefix:
+            remote_name = True
+        if bad_short:
+            return _check_target_words("curl", [Word("", w.raw, False, False)], cwds, scope)
+        if letter == "o":
+            if after:
+                targets.append(w._replace(value=after))
+            else:
+                expect_output = True
+    if expect_output:
+        targets.append(Word("", "", False, False))
+    if expect_outdir:
+        out_dir = Word("", "", False, False)
+    if out_dir is not None and not out_dir.known:
+        return _check_target_words("curl --output-dir", [out_dir], cwds, scope)
     non_stdout = [t for t in targets if not (t.known and t.value == "-")]
     if non_stdout:
         if out_dir is not None:
             resolved_targets: List[Word] = []
             for t in non_stdout:
                 if t.known and not os.path.isabs(t.value):
-                    if not out_dir.known:
-                        resolved_targets.append(Word("", t.raw, False, False))
-                    else:
-                        resolved_targets.append(t._replace(value=os.path.join(out_dir.value, t.value)))
+                    resolved_targets.append(t._replace(value=os.path.join(out_dir.value, t.value)))
                 else:
                     resolved_targets.append(t)
             non_stdout = resolved_targets
@@ -2475,50 +2554,64 @@ def _wget_scope_problem(
     has_operands = False
     i = 0
     opts_done = False
+    expect_output = False
+    expect_dirprefix = False
     while i < len(rest):
         w = rest[i]
         i += 1
-        if not w.known:
-            has_operands = True
+        if expect_output:
+            targets.append(w)
+            expect_output = False
+            continue
+        if expect_dirprefix:
+            dir_prefix = w
+            expect_dirprefix = False
             continue
         v = w.value
-        if not opts_done and v == "--":
+        if not opts_done and w.known and v == "--":
             opts_done = True
             if i < len(rest):
                 has_operands = True
             break
         if not opts_done and v.startswith("-") and v != "-":
-            if v == "--spider":
-                spider = True
-            elif v == "--output-document":
-                targets.append(rest[i] if i < len(rest) else Word("", "", False, False))
-                i += 1
-            elif v.startswith("--output-document="):
-                targets.append(w._replace(value=v[18:]))
-            elif v == "--directory-prefix":
-                if i < len(rest):
-                    dir_prefix = rest[i]
-                    i += 1
-            elif v.startswith("--directory-prefix="):
-                dir_prefix = w._replace(value=v[19:])
-            elif not v.startswith("--"):
-                flags = v[1:]
-                if "P" in flags:
-                    after_p = flags.split("P", 1)[1]
-                    if after_p:
-                        dir_prefix = w._replace(value=after_p)
-                    elif i < len(rest):
-                        dir_prefix = rest[i]
-                        i += 1
-                if "O" in flags:
-                    after_o = flags.split("O", 1)[1]
-                    if after_o:
-                        targets.append(w._replace(value=after_o))
+            if v.startswith("--"):
+                opt_name, has_eq, opt_val, bad_name = _long_opt_parts(w)
+                if bad_name:
+                    return _check_target_words("wget", [Word("", w.raw, False, False)], cwds, scope)
+                if w.known and opt_name == "--spider":
+                    spider = True
+                elif opt_name == "--output-document":
+                    if has_eq:
+                        targets.append(w._replace(value=opt_val))
                     else:
-                        targets.append(rest[i] if i < len(rest) else Word("", "", False, False))
-                        i += 1
+                        expect_output = True
+                elif opt_name == "--directory-prefix":
+                    if has_eq:
+                        dir_prefix = w._replace(value=opt_val)
+                    else:
+                        expect_dirprefix = True
+                continue
+            _prefix, letter, after, bad_short = _split_short_opt_val(v[1:], "OP")
+            if bad_short:
+                return _check_target_words("wget", [Word("", w.raw, False, False)], cwds, scope)
+            if letter == "P":
+                if after:
+                    dir_prefix = w._replace(value=after)
+                else:
+                    expect_dirprefix = True
+            elif letter == "O":
+                if after:
+                    targets.append(w._replace(value=after))
+                else:
+                    expect_output = True
             continue
         has_operands = True
+    if expect_output:
+        targets.append(Word("", "", False, False))
+    if expect_dirprefix:
+        dir_prefix = Word("", "", False, False)
+    if dir_prefix is not None and not dir_prefix.known:
+        return _check_target_words("wget -P", [dir_prefix], cwds, scope)
     if spider:
         return None
     if targets:
