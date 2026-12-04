@@ -11,6 +11,7 @@ T="${TMPDIR:-/tmp}"
 T="${T%/}"
 export PYTHONDONTWRITEBYTECODE=1
 unset CLAUDE_CODE_TASK_LIST_ID CLAUDE_PLAN_HOOKS GIT_PAGER PAGER
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 REAL=0
 [ "${1:-}" = "--real-state" ] && REAL=1
 if [ "$REAL" = 0 ]; then

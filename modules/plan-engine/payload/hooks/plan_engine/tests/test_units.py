@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))))
 
@@ -490,7 +491,19 @@ class TestLedger(unittest.TestCase):
         self.assertEqual((m.group("plan"), m.group("phase")), ("unit-plan", "P2"))
 
 
+def _isolate_git_config(case, extra=None):
+    env = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    if extra:
+        env.update(extra)
+    patcher = mock.patch.dict(os.environ, env)
+    patcher.start()
+    case.addCleanup(patcher.stop)
+
+
 class TestGuards(unittest.TestCase):
+    def setUp(self):
+        _isolate_git_config(self)
+
     def test_path_allowed(self):
         pats = ["src/", "tests/unit", "docs/*.md", "pkg/**/*.go"]
         for rel, want in [("src/a.py", True), ("src", True), ("srcx/a.py", False),
@@ -648,6 +661,9 @@ class TestGuards(unittest.TestCase):
 
 
 class TestVerifierArgPolicy(unittest.TestCase):
+    def setUp(self):
+        _isolate_git_config(self)
+
     def test_policy_covers_every_readonly_command(self):
         self.assertEqual(set(guards.VERIFIER_ARG_POLICY), guards.READONLY_CMDS)
 
@@ -1445,7 +1461,6 @@ class TestVerifierReadonlyConstructs(unittest.TestCase):
     plus the denials that keep it read-only."""
 
     def setUp(self):
-        from unittest import mock
         # One temp tree of the test's own: $TMPDIR and the project root are siblings inside it, so
         # no assertion depends on where the system temp dir lives (sandbox /tmp/... or macOS
         # /var/folders/..., ADR-006).
@@ -1454,9 +1469,7 @@ class TestVerifierReadonlyConstructs(unittest.TestCase):
         self.root = os.path.join(self.base, "root")
         os.mkdir(self.tmp)
         os.mkdir(self.root)
-        patcher = mock.patch.dict(os.environ, {"TMPDIR": self.tmp})
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        _isolate_git_config(self, {"TMPDIR": self.tmp})
         self.addCleanup(lambda: os.rmdir(self.base) if os.path.isdir(self.base) else None)
         self.addCleanup(lambda: os.rmdir(self.tmp) if os.path.isdir(self.tmp) else None)
         self.addCleanup(lambda: os.rmdir(self.root) if os.path.isdir(self.root) else None)
