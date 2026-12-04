@@ -355,7 +355,7 @@ class TestModuleMatrixAndBase(BaseInstallerTest):
         self.assertEqual(self.run_cmd(["bash", str(CLI_BIN), "check"]).returncode, 0)
 
     def test_cli_install_check_reapply_uninstall_with_overlapping_base(self) -> None:
-        pip_cmd = 'python3 "$HOME/.claude/hooks/pip_guard.py"'
+        pip_cmd = '[ ! -f "$HOME/.claude/hooks/pip_guard.py" ] && exit 0; exec python3 -I "$HOME/.claude/hooks/pip_guard.py"'
         base_file = self.tmp_root / "overlap.base.json"
         base_file.write_text(
             json.dumps(

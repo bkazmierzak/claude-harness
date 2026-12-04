@@ -110,6 +110,31 @@ if [ "$reviewer" = claude ]; then
     <"$run_dir/input.diff" >"$run_dir/result.json" 2>"$run_dir/stderr.log")
   rc=$?
   echo "$rc" >"$run_dir/exit_code"
+  if ! timed_out "$rc" && [ -z "${ANTHROPIC_API_KEY:-}" ]; then
+    should_retry=0
+    if [ "$rc" -ne 0 ]; then
+      should_retry=1
+    elif [ -s "$run_dir/result.json" ] && jq -e '.is_error == true' "$run_dir/result.json" >/dev/null 2>&1; then
+      should_retry=1
+    fi
+    if [ "$should_retry" -eq 1 ] && grep -qiE 'api.key|not logged in|authentication|oauth|bare.*auth|login' "$run_dir/stderr.log" "$run_dir/result.json" 2>/dev/null; then
+      clean_home="$work_cwd/home"
+      mkdir -p "$clean_home/.claude"
+      if [ -e "$HOME/.claude/.credentials.json" ]; then
+        ln -s "$HOME/.claude/.credentials.json" "$clean_home/.claude/.credentials.json" 2>/dev/null \
+          || cp "$HOME/.claude/.credentials.json" "$clean_home/.claude/.credentials.json" 2>/dev/null || true
+      fi
+      if [ -d "$HOME/Library/Keychains" ]; then
+        mkdir -p "$clean_home/Library"
+        ln -s "$HOME/Library/Keychains" "$clean_home/Library/Keychains" 2>/dev/null || true
+      fi
+      (cd "$work_cwd" && HOME="$clean_home" "${to[@]}" "$claude_bin" -p "$prompt" --model sonnet --tools "" \
+        --output-format json --no-session-persistence --strict-mcp-config --setting-sources "" \
+        <"$run_dir/input.diff" >"$run_dir/result.json" 2>"$run_dir/stderr.log")
+      rc=$?
+      echo "$rc" >"$run_dir/exit_code"
+    fi
+  fi
   timed_out "$rc" && fail "process_crash (timed out after ${secs}s)"
   # The -s test matters: jq 1.6 exits 0 for `-e` on empty input, so jq alone can't detect a crash.
   [ -s "$run_dir/result.json" ] && jq -e 'type == "object"' "$run_dir/result.json" >/dev/null 2>&1 \
@@ -122,11 +147,11 @@ if [ "$reviewer" = claude ]; then
   [ -n "$(tr -d '[:space:]' <"$run_dir/review.md")" ] || fail "empty_response"
   [ "$rc" -eq 0 ] || fail "process_crash (exit $rc despite a result)"
 else
-  # codex: default read-only sandbox, repo root as cwd so it can check callers. Untested
-  # until codex is installed.
+  # codex: isolated empty cwd with explicit read-only sandbox so repo AGENTS.md/CLAUDE.md
+  # cannot be loaded and no files can be mutated.
   { printf '%s\n\n```diff\n' "$prompt"; cat "$run_dir/input.diff"; printf '```\n'; } >"$run_dir/codex-input.txt"
-  "${to[@]}" "$codex_bin" exec --json -o "$run_dir/review.md" - \
-    <"$run_dir/codex-input.txt" >"$run_dir/events.jsonl" 2>"$run_dir/stderr.log"
+  (cd "$work_cwd" && "${to[@]}" "$codex_bin" exec --sandbox read-only -C "$work_cwd" --json -o "$run_dir/review.md" - \
+    <"$run_dir/codex-input.txt" >"$run_dir/events.jsonl" 2>"$run_dir/stderr.log")
   rc=$?
   echo "$rc" >"$run_dir/exit_code"
   timed_out "$rc" && fail "process_crash (timed out after ${secs}s)"

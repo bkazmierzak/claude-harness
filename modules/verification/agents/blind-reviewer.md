@@ -11,8 +11,9 @@ hooks:
     - matcher: "Read|Grep|Glob"
       hooks:
         - type: command
-          command: "python3 \"$HOME/.claude/hooks/guard_blind_reviewer.py\""
-          timeout: 10
+          command: "python3 -I \"$HOME/.claude/hooks/guard_blind_reviewer.py\""
+          timeout: 15
+          onFailure: "block"
 ---
 
 You are a clean-room code reviewer. You are given the path to a unified diff and nothing else. The author's intent is deliberately withheld so you judge the change by what it does, not by what it claims to do. `~/.claude/plan-state` and plan ledger/log files are strictly off-limits.

@@ -355,7 +355,7 @@ class TestNonDestructiveOverlayAndBase(BaseMergeTest):
         self.assertEqual(self.read_settings()["model"], "base-v3")
 
     def test_base_overlapping_module_scalar_env_and_hook_precedence(self) -> None:
-        pip_cmd = 'python3 "$HOME/.claude/hooks/pip_guard.py"'
+        pip_cmd = '[ ! -f "$HOME/.claude/hooks/pip_guard.py" ] && exit 0; exec python3 -I "$HOME/.claude/hooks/pip_guard.py"'
         base_file = self.tmp_root / "settings.base.json"
         base_data = {
             "model": "base-custom",
@@ -533,7 +533,7 @@ class TestNonDestructiveOverlayAndBase(BaseMergeTest):
         )
 
     def test_module_layers_over_unmodified_base_hook_but_refuses_tampered_mod_hook_matching_base(self) -> None:
-        pip_cmd = 'python3 "$HOME/.claude/hooks/pip_guard.py"'
+        pip_cmd = '[ ! -f "$HOME/.claude/hooks/pip_guard.py" ] && exit 0; exec python3 -I "$HOME/.claude/hooks/pip_guard.py"'
         base_file = self.tmp_root / "pip.base.json"
         base_file.write_text(
             json.dumps(
@@ -654,8 +654,8 @@ class TestDropRefusalAndConflicts(BaseMergeTest):
         self.assertIsInstance(self.read_settings(), dict)
 
     def test_force_hook_override_matcher_changes_and_shared_group_preservation(self) -> None:
-        guard_cmd = 'python3 "$HOME/.claude/hooks/guard_bash.py"'
-        verify_cmd = 'python3 "$HOME/.claude/hooks/verify_session.py"'
+        guard_cmd = 'python3 -I "$HOME/.claude/hooks/guard_bash.py"'
+        verify_cmd = '[ ! -f "$HOME/.claude/hooks/verify_session.py" ] && exit 0; exec python3 -I "$HOME/.claude/hooks/verify_session.py"'
         self.claude_dir.mkdir(parents=True, exist_ok=True)
 
         # Case 1: Identical hook dict, matcher differs ("Edit" -> "Bash") AND matcher -> None ("Custom" -> None)
@@ -827,7 +827,7 @@ class TestDropRefusalAndConflicts(BaseMergeTest):
         self.assertEqual(post3["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"], 7)
 
     def test_owned_module_hook_live_edit_refuses_without_force_and_overwrites_with_force(self) -> None:
-        guard_cmd = 'python3 "$HOME/.claude/hooks/guard_bash.py"'
+        guard_cmd = 'python3 -I "$HOME/.claude/hooks/guard_bash.py"'
         res = _run_merge(
             ["apply", "--claude-dir", str(self.claude_dir), "--modules", "verification,verification-kit"],
             home_dir=self.home_dir,
