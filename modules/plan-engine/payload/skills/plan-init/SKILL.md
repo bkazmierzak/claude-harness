@@ -7,8 +7,9 @@ argument-hint: "[path-to-approved-plan.md]"
 
 # /plan-init
 
-CLI: `python3 "$PLAN_ENGINE_CLI"` (written as `ledger-cli` below). Schema with
-examples: `~/.claude/plan-state/plan-ledger.schema.json`.
+CLI: `python3 "$PLAN_ENGINE_CLI"` (written as `ledger-cli` below; always invoke
+`python3 "$PLAN_ENGINE_CLI" ...` directly and never alias it in a shell variable like `C=...`).
+Schema with examples: `~/.claude/plan-state/plan-ledger.schema.json`.
 
 ## A. Before activation (this session)
 

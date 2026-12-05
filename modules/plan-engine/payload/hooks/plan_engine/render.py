@@ -49,7 +49,8 @@ def next_step(proj: Project, ledger: Dict[str, Any], tampered: bool,
     unmirrored = [p["id"] for p in ledger["phases"] if not p.get("task_id")]
     if unmirrored:
         return (f"Mirror phases {unmirrored} into Tasks: TaskCreate subject "
-                f"'[{ledger['plan_id']}:<Pn>] <title>', then `{cli} link-task <Pn> <task_id>`, "
+                f"'[{ledger['plan_id']}:<Pn>] <title>', then `{cli} link-task <Pn> <task_id>` "
+                "(invoke directly; never alias in a shell variable), "
                 f"then TaskUpdate addBlockedBy per blocked_by.{unset_note}")
     pid = phase["id"]
     status = phase.get("status")

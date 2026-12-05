@@ -473,6 +473,13 @@ def on_capture_answers(data: Dict[str, Any]) -> int:
 
 _TAMPER_ALLOWED_SUBS = frozenset({"restore-ledger", "status", "resolve-dir"})
 _REANCHOR_ALLOWED_SUBS = frozenset({"ack-reanchor", "status", "resolve-dir"})
+_UNTICKETED_CLI_MSG = (
+    "Blocked: mutating ledger-cli.py command could not be authorized with a host HMAC ticket. "
+    "Invoke `{cli} <subcommand>` directly (no shell variable aliases like `C=\"$PLAN_ENGINE_CLI\"`, "
+    "no command substitutions or unsafe variables, do not combine `init`/`deactivate`/"
+    "`restore-ledger`/`record-verdict`/`transition-phase --status completed` with other mutating "
+    "calls, and do not mix mutating CLI calls with non-CLI commands)."
+)
 
 
 def _all_cli_subcmds(cmd: str, depth: int = 0) -> Optional[List[str]]:
@@ -652,6 +659,13 @@ def on_pre_tool(data: Dict[str, Any]) -> int:
                     "Blocked: sealed plan ledger disappeared or is corrupt. Recover with "
                     f"`{core.cli_cmd()} restore-ledger` first.",
                 )
+            if (
+                subcmd is None
+                and hs is not None
+                and (sealed or ctx.ledger is not None)
+                and guards.mentions_mutating_ledger_cli(cmd, cwd, proj.state_dir)
+            ):
+                return block(ctx, "pre-tool", _UNTICKETED_CLI_MSG.format(cli=core.cli_cmd()))
             if subcmd is not None:
                 blocked = _issue_cli_ticket_if_eligible(
                     ctx, data, cmd, cwd, agent, subcmd, target_status, target_phase
@@ -704,6 +718,14 @@ def on_pre_tool(data: Dict[str, Any]) -> int:
                     f"(or `{core.ack_cmd()} <TOKEN>`) before modifying code or running commands. "
                     "The REANCHOR-TOKEN is in that file.",
                 )
+        hs = core.harness_state()
+        if (
+            subcmd is None
+            and hs is not None
+            and (hs.is_sealed(core.home(), proj.state_dir) or ctx.ledger is not None)
+            and guards.mentions_mutating_ledger_cli(cmd, cwd, proj.state_dir)
+        ):
+            return block(ctx, "pre-tool", _UNTICKETED_CLI_MSG.format(cli=core.cli_cmd()))
         if subcmd is not None:
             blocked = _issue_cli_ticket_if_eligible(
                 ctx, data, cmd, cwd, agent, subcmd, target_status, target_phase
@@ -816,8 +838,19 @@ def _post_bash_verify_hmac(ctx: Ctx, data: Dict[str, Any]) -> Tuple[Optional[int
                     False,
                 )
         else:
+            from . import gate, guards
+
+            t_status: Optional[str] = None
+            t_phase: Optional[str] = None
+            if subcmd == "transition-phase":
+                _s, t_status, t_phase = guards.ledger_cli_ticket_info(
+                    cmd, os.path.realpath(data.get("cwd") or os.getcwd()), sdir, agent
+                )
+            fail_reject_sub = subcmd in ("init", "deactivate", "restore-ledger") or (
+                subcmd == "transition-phase" and t_status == "completed"
+            )
             if (
-                subcmd != "mark-criterion"
+                fail_reject_sub
                 and _tool_response_failed(data)
                 and hashlib.sha256(raw_bytes).hexdigest() != ticket.get("pre_sha256")
             ):
@@ -829,12 +862,7 @@ def _post_bash_verify_hmac(ctx: Ctx, data: Dict[str, Any]) -> Tuple[Optional[int
                     ),
                     False,
                 )
-            if subcmd == "transition-phase" and led_after is not None:
-                from . import gate, guards
-
-                _s, t_status, t_phase = guards.ledger_cli_ticket_info(
-                    cmd, os.path.realpath(data.get("cwd") or os.getcwd()), sdir, agent
-                )
+            if led_after is not None:
                 pre_completed = set(ticket.get("pre_completed") or [])
                 completed_after = [
                     p["id"]
@@ -842,7 +870,11 @@ def _post_bash_verify_hmac(ctx: Ctx, data: Dict[str, Any]) -> Tuple[Optional[int
                     if isinstance(p, dict) and p.get("status") == "completed"
                 ]
                 check_pids = [pid for pid in completed_after if pid not in pre_completed]
-                if t_status == "completed" and hashlib.sha256(raw_bytes).hexdigest() != ticket.get("pre_sha256"):
+                if (
+                    subcmd == "transition-phase"
+                    and t_status == "completed"
+                    and hashlib.sha256(raw_bytes).hexdigest() != ticket.get("pre_sha256")
+                ):
                     pid = t_phase or (ctx.phase["id"] if ctx.phase else None)
                     if pid and pid not in check_pids:
                         check_pids.append(pid)

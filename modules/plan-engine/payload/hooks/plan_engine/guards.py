@@ -1026,6 +1026,91 @@ _CLI_SUBCOMMANDS = (
 _READONLY_TICKET_SUBS = frozenset({
     "resolve-dir", "status", "detect-baseline", "run-checks", "log-event", "ack-reanchor",
 })
+_EXCLUSIVE_TICKET_SUBS = frozenset({"init", "deactivate", "restore-ledger", "record-verdict"})
+_SAFE_CLI_ARG_VARS = frozenset({"TMPDIR", "HOME", "PWD"})
+_MUTATING_CLI_SUBS = frozenset(_CLI_SUBCOMMANDS) - _READONLY_TICKET_SUBS
+
+
+def _has_split_dq_var(cmd: str) -> bool:
+    """True if cmd closes a double-quoted `$VAR` directly into `\"` or `$\"` (e.g. `\"$T\"\"MPDIR\"`),
+    which merges in Lexed word text while expanding `$T` in the shell."""
+    i, n = 0, len(cmd)
+    in_dq = False
+    while i < n:
+        c = cmd[i]
+        if not in_dq:
+            if c == "\\":
+                i += 2
+                continue
+            if cmd.startswith("$'", i):
+                dec = _ansi_c(cmd, i + 2)
+                i = n if dec is None else dec[1]
+                continue
+            if c == "'":
+                j = cmd.find("'", i + 1)
+                i = n if j == -1 else j + 1
+                continue
+            if c == '"':
+                in_dq = True
+            i += 1
+            continue
+        if c == "\\":
+            i += 2
+            continue
+        if c == '"':
+            in_dq = False
+            i += 1
+            continue
+        if c == "$":
+            m = _NAME_RE.match(cmd, i + 1)
+            if m and m.end() + 1 < n and cmd[m.end()] == '"' and (
+                cmd[m.end() + 1] == '"' or cmd[m.end() + 1:m.end() + 3] == '$"'
+            ):
+                if m.group(0) not in _SAFE_CLI_ARG_VARS:
+                    return True
+        i += 1
+    return False
+
+
+def _has_unsafe_cli_var(w: str, k: str) -> bool:
+    """True if CLI argument `w` (quoting kinds `k`) contains `.claude/verify-state` or any
+    shell expansion (`$`, backtick in `udl` quoting) other than simple `_SAFE_CLI_ARG_VARS`
+    references (`$TMPDIR`, `${TMPDIR}`, `$HOME`, `${HOME}`, `$PWD`, `${PWD}`)."""
+    if ".claude/verify-state" in w.lower():
+        return True
+    kinds = k or "u" * len(w)
+    i = 0
+    n = len(w)
+    while i < n:
+        c, q = w[i], kinds[i]
+        if q not in "udl":
+            i += 1
+            continue
+        if c == "`":
+            return True
+        if c == "$":
+            if i + 1 >= n:
+                return True
+            m = _NAME_RE.match(w, i + 1)
+            if m:
+                name, end = m.group(0), m.end()
+            elif w[i + 1] == "{":
+                mb = _BRACED_NAME_RE.match(w, i + 1)
+                if not mb:
+                    return True
+                name, end = mb.group(1), mb.end()
+            else:
+                return True
+            if name not in _SAFE_CLI_ARG_VARS:
+                return True
+            if set(kinds[i:end]) != {q}:
+                return True
+            if end < n and w[end] == "[":
+                return True
+            i = end
+            continue
+        i += 1
+    return False
 
 
 def _canonical_cli_subcmd(sub: Optional[str]) -> Optional[str]:
@@ -1104,7 +1189,7 @@ def ledger_cli_ticket_info(
     Rejects substitutions, subshells, assignments/wrappers, non-/dev/null output redirects,
     mixed mutating+restore/init/deactivate commands, and arbitrary scripts or interpreters.
     """
-    if not isinstance(cmd, str) or not cmd.strip() or "\0" in cmd:
+    if not isinstance(cmd, str) or not cmd.strip() or "\0" in cmd or _has_split_dq_var(cmd):
         return None, None, None
     if any(m in cmd for m in ("$(", "`", "<(", ">(")):
         try:
@@ -1149,7 +1234,7 @@ def ledger_cli_ticket_info(
                 script = 1 if (_PYTHON_RE.fullmatch(seg.argv[0])
                                or seg.argv[0] in ("bash", "sh", "zsh")) else 0
                 for i, (w, k) in enumerate(zip(seg.argv, seg.argv_kinds)):
-                    if i != script and any(c in "$`" and q in "udl" for c, q in zip(w, k)):
+                    if i != script and _has_unsafe_cli_var(w, k):
                         return None, None, None
                     if ".claude/verify-state" in w.lower():
                         return None, None, None
@@ -1191,19 +1276,26 @@ def ledger_cli_ticket_info(
 
         if not cli_calls:
             return None, None, None
-        mutating = [(s, argv) for s, argv in cli_calls if s not in _READONLY_TICKET_SUBS]
-        if len(mutating) > 1:
-            return None, None, None
-        chosen_sub, chosen_argv = mutating[0] if mutating else cli_calls[-1]
-        if chosen_sub in ("init", "deactivate", "restore-ledger", "record-verdict"):
+        if any(s in _EXCLUSIVE_TICKET_SUBS for s, _ in cli_calls) and len(cli_calls) > 1:
             # Do not combine lifecycle/verdict operations with other CLI calls.
-            if len(cli_calls) > 1:
+            return None, None, None
+        mutating = [(s, argv) for s, argv in cli_calls if s not in _READONLY_TICKET_SUBS]
+        transitions = [_parse_transition_args(argv) for s, argv in mutating if s == "transition-phase"]
+        if any(st == "completed" for _ph, st in transitions):
+            if len(mutating) > 1:
                 return None, None, None
-        t_phase: Optional[str] = None
-        t_status: Optional[str] = None
-        if chosen_sub == "transition-phase":
-            t_phase, t_status = _parse_transition_args(chosen_argv)
-        readings.append((chosen_sub, t_status, t_phase))
+            t_phase, t_status = transitions[0]
+            readings.append(("transition-phase", t_status, t_phase))
+        elif len(mutating) == 1:
+            chosen_sub, _chosen_argv = mutating[0]
+            t_phase, t_status = transitions[0] if transitions else (None, None)
+            readings.append((chosen_sub, t_status, t_phase))
+        elif len(mutating) > 1:
+            t_phase, t_status = transitions[-1] if transitions else (None, None)
+            readings.append(("chained", t_status, t_phase))
+        else:
+            chosen_sub, _chosen_argv = cli_calls[-1]
+            readings.append((chosen_sub, None, None))
 
     if readings[0] != readings[1]:
         return None, None, None
@@ -1218,6 +1310,284 @@ def ledger_cli_ticket_subcmd(
 ) -> Optional[str]:
     sub, _target, _phase = ledger_cli_ticket_info(cmd, cwd, state_dir, agent_type)
     return sub
+
+
+def _strip_cli_wrappers(argv: Sequence[str], unk: Sequence[bool]) -> Tuple[List[str], List[bool]]:
+    out_a = list(argv)
+    out_u = list(unk)
+    while out_a and not out_u[0]:
+        base = os.path.basename(out_a[0])
+        if base in WRAPPERS:
+            out_a.pop(0)
+            out_u.pop(0)
+            while out_a and not out_u[0]:
+                w = out_a[0]
+                if w == "--":
+                    out_a.pop(0)
+                    out_u.pop(0)
+                    break
+                if w in ("-u", "-C", "-n", "-g", "-p"):
+                    out_a.pop(0)
+                    out_u.pop(0)
+                    if out_a:
+                        out_a.pop(0)
+                        out_u.pop(0)
+                    continue
+                if w.startswith("-") or "=" in w:
+                    out_a.pop(0)
+                    out_u.pop(0)
+                    continue
+                break
+            continue
+        if base == "timeout":
+            out_a.pop(0)
+            out_u.pop(0)
+            while out_a and not out_u[0]:
+                w = out_a[0]
+                if w == "--":
+                    out_a.pop(0)
+                    out_u.pop(0)
+                    break
+                if w in ("-k", "-s", "--kill-after", "--signal"):
+                    out_a.pop(0)
+                    out_u.pop(0)
+                    if out_a:
+                        out_a.pop(0)
+                        out_u.pop(0)
+                    continue
+                if w.startswith("-"):
+                    out_a.pop(0)
+                    out_u.pop(0)
+                    continue
+                if re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", w):
+                    out_a.pop(0)
+                    out_u.pop(0)
+                break
+            continue
+        break
+    return out_a, out_u
+
+
+def _cli_args_may_mutate(rest: Sequence[str], rest_unk: Sequence[bool]) -> bool:
+    i = 0
+    while i < len(rest):
+        if rest_unk[i]:
+            return True
+        t = rest[i]
+        if not t.startswith("-"):
+            canon = _canonical_cli_subcmd(t)
+            if canon is not None:
+                return canon not in _READONLY_TICKET_SUBS
+            return any(m.startswith(t) for m in _MUTATING_CLI_SUBS)
+        name, eq, _v = t.partition("=")
+        if len(name) >= 3 and "--cwd".startswith(name):
+            i += 1 if eq else 2
+            continue
+        if name in ("-h", "--help"):
+            return False
+        return False
+    return False
+
+
+def _is_cli_target_word(w: str, cwds: Sequence[Optional[str]]) -> bool:
+    if not w or "\0" in w:
+        return False
+    if _is_installed(w, "ledger-cli.py") or os.path.basename(w) == "ledger-cli.py":
+        return True
+    installed = _installed_paths("ledger-cli.py")
+    for c in cwds:
+        if c is None:
+            continue
+        try:
+            if resolve(w, c) in installed:
+                return True
+        except (OSError, ValueError):
+            return True
+    return False
+
+
+def _candidate_argvs(
+    seg: Segment, env: Env, cwds: Sequence[Optional[str]]
+) -> List[Tuple[List[str], List[bool]]]:
+    words = seg.wrappers + seg.argv
+    kinds = (seg.wrapper_kinds or [""] * len(seg.wrappers)) + (seg.argv_kinds or [""] * len(seg.argv))
+    per_word: List[List[Tuple[List[str], List[bool]]]] = []
+    for w, k in zip(words, kinds):
+        wk = k or "u" * len(w)
+        if SUBST_WORD in w:
+            per_word.append([([w.replace(SUBST_WORD, "$(...)")], [True])])
+            continue
+        exp = _param_expand(w, wk, env, cwds)
+        if exp is None:
+            per_word.append([([w], [True])])
+            continue
+        opts: List[Tuple[List[str], List[bool]]] = []
+        non_empty = [(v, vk) for v, vk in exp if v != ""]
+        items = non_empty if non_empty else exp[:1]
+        for v, vk in items:
+            if not v:
+                if set(wk) - {"u"}:
+                    opts.append(([""], [False]))
+                continue
+            if any(ch in " \t\n" and vkc == "x" for ch, vkc in zip(v, vk)):
+                parts = v.split()
+                if parts:
+                    opts.append((parts, [False] * len(parts)))
+            opts.append(([v], [False]))
+        if not opts:
+            opts.append(([], []))
+        dedup: List[Tuple[List[str], List[bool]]] = []
+        seen: Set[Tuple[Tuple[str, ...], Tuple[bool, ...]]] = set()
+        for vs, us in opts:
+            key = (tuple(vs), tuple(us))
+            if key not in seen:
+                seen.add(key)
+                dedup.append((vs, us))
+        per_word.append(dedup)
+    if not per_word:
+        return []
+    combos: List[Tuple[List[str], List[bool]]] = [([], [])]
+    for opts in per_word:
+        nxt: List[Tuple[List[str], List[bool]]] = []
+        for a_vs, a_us in combos:
+            for o_vs, o_us in opts:
+                nxt.append((a_vs + o_vs, a_us + o_us))
+                if len(nxt) >= 64:
+                    break
+            if len(nxt) >= 64:
+                break
+        combos = nxt
+    return combos
+
+
+def _argv_invokes_mutating_cli(
+    argv: List[str],
+    unk: List[bool],
+    cwds: List[Optional[str]],
+    state_dir: Optional[str],
+    depth: int,
+) -> bool:
+    argv, unk = _strip_cli_wrappers(argv, unk)
+    if not argv:
+        return False
+    base = os.path.basename(argv[0]) if not unk[0] else ""
+    if base not in DATA_ONLY_CMDS:
+        for i in range(len(argv)):
+            if unk[i]:
+                continue
+            name = os.path.basename(argv[i])
+            code: Optional[str] = None
+            if name == "eval":
+                if all(not u for u in unk[i + 1:]):
+                    code = " ".join(argv[i + 1:])
+            elif name in SHELLS:
+                j, has_c = i + 1, False
+                while j < len(argv):
+                    if unk[j]:
+                        break
+                    x = argv[j]
+                    if x in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file"):
+                        j += 2
+                        continue
+                    if x == "--":
+                        j += 1
+                        break
+                    if x.startswith("--"):
+                        j += 1
+                        continue
+                    if len(x) > 1 and x[0] in "-+":
+                        has_c = has_c or (x[0] == "-" and "c" in x[1:])
+                        j += 1
+                        continue
+                    break
+                if has_c and j < len(argv) and not unk[j]:
+                    code = argv[j]
+            if code is not None and depth < CHECK_BASH_MAX_DEPTH:
+                if _mentions_mutating_cli_text(code, cwds, state_dir, depth + 1):
+                    return True
+    for idx in _program_positions(argv):
+        if unk[idx]:
+            continue
+        w = argv[idx]
+        is_mod = (
+            idx >= 2
+            and not unk[idx - 1]
+            and argv[idx - 1].startswith("-")
+            and not argv[idx - 1].startswith("--")
+            and argv[idx - 1].endswith("m")
+            and w in ("plan_engine", "plan_engine.cli")
+        ) or (
+            idx >= 1
+            and not unk[idx - 1]
+            and _PYTHON_RE.fullmatch(os.path.basename(argv[idx - 1])) is not None
+            and w.startswith("-m")
+            and w[2:] in ("plan_engine", "plan_engine.cli")
+        )
+        if is_mod or _is_cli_target_word(w, cwds):
+            if _cli_args_may_mutate(argv[idx + 1:], unk[idx + 1:]):
+                return True
+    return False
+
+
+def _mentions_mutating_cli_text(
+    cmd: str,
+    cwds: List[Optional[str]],
+    state_dir: Optional[str],
+    depth: int,
+) -> bool:
+    if not isinstance(cmd, str) or not cmd.strip() or "\0" in cmd:
+        return False
+    text = cmd
+    if any(m in cmd for m in ("$(", "`", "<(", ">(")):
+        try:
+            text, inners = substitutions(cmd, 0, lenient=True)
+        except ValueError:
+            text, inners = cmd, []
+        if depth < CHECK_BASH_MAX_NESTING:
+            body_cwds = cwds
+            lx = lex(text)
+            if lx is not None:
+                segs = segments(lx.toks)
+                for seg in segs:
+                    _strip_keywords(seg)
+                body_cwds = _cd_candidates(segs, cwds, _shell_env(segs, cwds))
+            for body in inners:
+                if _mentions_mutating_cli_text(body, body_cwds, state_dir, depth + 1):
+                    return True
+    for comments in (True, False):
+        lexed = lex(text, comments=comments)
+        if lexed is None:
+            continue
+        segs = segments(lexed.toks)
+        for seg in segs:
+            _strip_keywords(seg)
+        env = _shell_env(segs, cwds)
+        seg_cwds = _cd_candidates(segs, cwds, env)
+        env = _shell_env(segs, seg_cwds)
+        for seg in segs:
+            if not seg.argv:
+                continue
+            for argv, unk in _candidate_argvs(seg, env, seg_cwds):
+                if _argv_invokes_mutating_cli(argv, unk, seg_cwds, state_dir, depth):
+                    return True
+                stripped, stripped_unk = _strip_cli_wrappers(argv, unk)
+                if (
+                    len(stripped) == 1
+                    and not stripped_unk[0]
+                    and os.path.basename(stripped[0]) in SHELLS
+                    and lexed.heredocs
+                    and depth < CHECK_BASH_MAX_DEPTH
+                ):
+                    for _d, _q, body in lexed.heredocs:
+                        if _mentions_mutating_cli_text(body, seg_cwds, state_dir, depth + 1):
+                            return True
+    return False
+
+
+def mentions_mutating_ledger_cli(cmd: str, cwd: str, state_dir: Optional[str]) -> bool:
+    """True if `cmd` invokes `ledger-cli.py` (or `plan_engine`) with a subcommand outside
+    `_READONLY_TICKET_SUBS` (including via shell variable aliases or mixed compound commands)."""
+    return _mentions_mutating_cli_text(cmd, [os.path.realpath(cwd)], state_dir, 0)
 
 
 def sanctioned_command(cmd: str, agent_type: str = "") -> bool:
