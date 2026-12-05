@@ -13,10 +13,10 @@ Every deterministic and live benchmark evaluates up to five configurations built
 | **`C0`** | `--only none` | None (empty baseline) | `0` | `0` |
 | **`C1`** | `--only none --with-python-hooks` | `python-hooks` | `2` | `0` |
 | **`C2`** | `--only verification --with-python-hooks` | `verification`, `verification-kit`, `python-hooks` | `7` | `1` (`blind-reviewer`) |
-| **`C3`** | `--only plan-engine --with-python-hooks` | `plan-engine`, `python-hooks` | `11` | `1` (`phase-verifier`) |
-| **`C4`** | `--with-python-hooks` | `verification`, `verification-kit`, `plan-engine`, `python-hooks` | `16` | `2` (`blind-reviewer`, `phase-verifier`) |
+| **`C3`** | `--only plan-engine --with-python-hooks` | `plan-engine`, `python-hooks` | `12` | `1` (`phase-verifier`) |
+| **`C4`** | `--with-python-hooks` | `verification`, `verification-kit`, `plan-engine`, `python-hooks` | `17` | `2` (`blind-reviewer`, `phase-verifier`) |
 
-> **Note on Historical Baseline Reports:** Earlier pre-monorepo `claude-stack-bench` reports ran in legacy 3-repo mode where hook counts were `0 / 2 / 5 / 10 / 13` because `verification` had 3 settings hooks (before `SessionStart` and `UserPromptSubmit` `verify_session.py` were added) and `plan-engine` had 8 settings hooks (before `post-bash-scope-audit.sh` was added). In `claude-harness` (`BENCH_MODE=harness`), the current counts are `0 / 2 / 7 / 11 / 16` settings hooks plus `2` agent-frontmatter hooks (`blind-reviewer.md` and `phase-verifier.md`).
+> **Note on Historical Baseline Reports:** Earlier pre-monorepo `claude-stack-bench` reports ran in legacy 3-repo mode where hook counts were `0 / 2 / 5 / 10 / 13` because `verification` had 3 settings hooks (before `SessionStart` and `UserPromptSubmit` `verify_session.py` were added) and `plan-engine` had 8 settings hooks (before `post-bash-scope-audit.sh` on `PostToolUse` and `PostToolUseFailure` was added). In `claude-harness` (`BENCH_MODE=harness`), the current counts are `0 / 2 / 7 / 12 / 17` settings hooks plus `2` agent-frontmatter hooks (`blind-reviewer.md` and `phase-verifier.md`).
 
 ---
 

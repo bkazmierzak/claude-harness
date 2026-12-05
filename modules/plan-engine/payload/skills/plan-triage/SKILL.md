@@ -33,12 +33,16 @@ under their own source (`task_notification`, `agent_message`) and never count as
 
 `--trigger` must be one of `human_decision`, `emergent_requirement`, `scope_change` or
 `invariant_amendment`.
-- Weakening patch operations (`retire_criterion`, `amend_criterion`, `expand_allowed_paths`,
-  `retire_invariant`, `amend_invariant`, `allow_test_changes`) MUST cite a verified non-empty
-  `AskUserQuestion` answer from `prompts.jsonl` (`--prompt <seq|latest>` or `--excerpt-stdin`
-  matching an `ask_user_question` record; never `--unverified-verbatim` or a plain chat prompt).
-  Abandoning a plan (`ledger-cli deactivate --abandon`) likewise requires `--prompt` or `--adr`
-  citing an `AskUserQuestion` authorization.
+- Weakening patch operations use tiered authorization (never `--unverified-verbatim`):
+  - **Tier 1** (non-wildcard `expand_allowed_paths`, `allow_test_changes`, and non-trivial
+    `amend_criterion`): may cite **either** a verified post-`init` `user_prompt` (`--prompt latest`
+    or `--prompt <seq>` / `--excerpt-stdin` matching a user prompt sent after plan `init`) **or**
+    a verified non-empty `AskUserQuestion` answer from `prompts.jsonl`.
+  - **Tier 2** (`retire_criterion`, `retire_invariant`, `amend_invariant`, wildcard
+    `expand_allowed_paths`, empty/trivial `amend_criterion` `verify_cmd`, and
+    `ledger-cli deactivate --abandon`): MUST cite a verified non-empty `AskUserQuestion` answer
+    from `prompts.jsonl` (`--prompt <seq|latest>` or `--excerpt-stdin` matching an
+    `ask_user_question` record; `--adr` backed by an `AskUserQuestion` record for `--abandon`).
 - Invariant changes (`add_invariant`, `amend_invariant`, `retire_invariant`) need
   `invariant_amendment` and the user's explicit words.
 - `retire_criterion` needs `scope_change`.
