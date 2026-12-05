@@ -12,10 +12,23 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
+_HOOK_DIR = os.path.dirname(os.path.abspath(__file__))
+_RUNTIME_HOOKS_DIR = os.path.normpath(
+    os.path.join(_HOOK_DIR, "..", "..", "..", "core", "runtime", "hooks")
+)
+if os.path.isdir(_RUNTIME_HOOKS_DIR) and _RUNTIME_HOOKS_DIR not in sys.path:
+    sys.path.append(_RUNTIME_HOOKS_DIR)
+if _HOOK_DIR not in sys.path:
+    sys.path.insert(0, _HOOK_DIR)
+
+import _harness_contain  # noqa: E402
+
+ABSENT_CHECK_FAST = "__ABSENT__"
 STATE_ERRORS = (OSError, ValueError)
 SUBPROCESS_ERRORS = (OSError, subprocess.SubprocessError)
 JUSTFILE_NAMES = ("justfile", "Justfile", ".justfile")
@@ -30,6 +43,7 @@ _LEADING_WS = re.compile(r"\s*")
 _RECIPE_HEADER_RE = re.compile(
     r"^(?:@[A-Za-z_][A-Za-z0-9_-]*\s+)*([A-Za-z_][A-Za-z0-9_-]*)(?:\s+[^:=#]*)?:(?!=)\s*(.*)$"
 )
+_DIRECTIVE_RE = re.compile(r"^(?:(?:set|alias|export)\b|[A-Za-z_][A-Za-z0-9_-]*\s*:=)")
 _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
 _IMPORT_OR_MOD_RE = re.compile(r"^\s*(?:import|mod)\b", re.M)
 
@@ -105,12 +119,48 @@ def find_justfile(root: str) -> Path | None:
     return None
 
 
-def _parse_just_recipes(text: str) -> dict[str, tuple[str, str]]:
-    """Return {recipe_name: (deps_header, normalized_block)} for top-level recipes."""
+def _bracket_delta(line: str) -> int:
+    in_sq = False
+    in_dq = False
+    delta = 0
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if in_sq:
+            if ch == "'":
+                in_sq = False
+        elif in_dq:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_dq = False
+        else:
+            if ch == "'":
+                in_sq = True
+            elif ch == '"':
+                in_dq = True
+            elif ch == "#":
+                break
+            elif ch in "([{":
+                delta += 1
+            elif ch in ")]}":
+                delta -= 1
+        i += 1
+    return delta
+
+
+def _parse_justfile(text: str) -> tuple[dict[str, tuple[str, str]], list[str]]:
+    """Return ({recipe_name: (deps_header, normalized_block)}, top_level_directives)."""
     recipes: dict[str, tuple[str, list[str]]] = {}
+    directives: list[str] = []
     current_name: str | None = None
     current_deps = ""
     current_lines: list[str] = []
+    in_directive = False
+    directive_depth = 0
+    directive_cont = False
 
     def flush() -> None:
         nonlocal current_name
@@ -125,6 +175,17 @@ def _parse_just_recipes(text: str) -> dict[str, tuple[str, str]]:
         if current_name is not None and (not line or line[0] in (" ", "\t")):
             current_lines.append(line)
             continue
+        if in_directive and (
+            directive_depth > 0 or directive_cont or (line and line[0] in (" ", "\t"))
+        ):
+            directives.append(line)
+            directive_depth = max(0, directive_depth + _bracket_delta(line))
+            directive_cont = line.endswith("\\")
+            continue
+        in_directive = False
+        directive_depth = 0
+        directive_cont = False
+
         stripped = line.lstrip()
         if not line:
             flush()
@@ -137,9 +198,13 @@ def _parse_just_recipes(text: str) -> dict[str, tuple[str, str]]:
         flush()
         if line[0] in (" ", "\t"):
             continue
-        if re.match(r"^(?:set|alias|export|import|mod)\b", line):
+        if re.match(r"^(?:import|mod)\b", line):
             continue
-        if re.match(r"^[A-Za-z_][A-Za-z0-9_-]*\s*:=", line):
+        if _DIRECTIVE_RE.match(line):
+            directives.append(line)
+            directive_depth = max(0, _bracket_delta(line))
+            directive_cont = line.endswith("\\")
+            in_directive = True
             continue
         m = _RECIPE_HEADER_RE.match(line)
         if m:
@@ -148,30 +213,30 @@ def _parse_just_recipes(text: str) -> dict[str, tuple[str, str]]:
             current_deps = deps_raw
             current_lines = [line]
     flush()
-    return {name: (deps, "\n".join(lines)) for name, (deps, lines) in recipes.items()}
+    return {name: (deps, "\n".join(lines)) for name, (deps, lines) in recipes.items()}, directives
 
 
-def compute_check_fast_hash(root: str) -> str | None:
-    """SHA-256 of normalized `check-fast` recipe + transitive dependencies, or None."""
+def compute_check_fast_hash(root: str) -> str:
+    """SHA-256 of normalized `check-fast` recipe, transitive deps, and directives, or '__ABSENT__'."""
     jf = find_justfile(root)
     if jf is None:
-        return None
+        return ABSENT_CHECK_FAST
     try:
         text = jf.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return None
+        return ABSENT_CHECK_FAST
     if _IMPORT_OR_MOD_RE.search(text):
         if "check-fast" not in text:
-            return None
+            return ABSENT_CHECK_FAST
         normalized = "\n".join(ln.rstrip() for ln in text.splitlines()).strip()
         return sha256_text(normalized)
-    recipes = _parse_just_recipes(text)
+    recipes, directives = _parse_justfile(text)
     alias_m = re.search(r"^alias\s+check-fast\s*:=\s*([A-Za-z_][A-Za-z0-9_-]*)", text, re.M)
     entry = "check-fast"
     if entry not in recipes and alias_m and alias_m.group(1) in recipes:
         entry = alias_m.group(1)
     if entry not in recipes:
-        return None
+        return ABSENT_CHECK_FAST
     visited: set[str] = set()
     queue = [entry]
     while queue:
@@ -184,6 +249,8 @@ def compute_check_fast_hash(root: str) -> str | None:
             if tok in recipes and tok not in visited:
                 queue.append(tok)
     parts = [f"## {name}\n{recipes[name][1]}" for name in sorted(visited)]
+    if directives:
+        parts.append("## directives\n" + "\n".join(directives))
     if alias_m:
         parts.append(f"## alias\n{alias_m.group(0)}")
     return sha256_text("\n\n".join(parts))
@@ -207,14 +274,198 @@ def git_head_and_stash(
     run_fn: Callable[[list[str], str], subprocess.CompletedProcess[str]] | None = None,
 ) -> tuple[str, str]:
     runner = run_fn or _default_run
-    head_res = runner(["git", "rev-parse", "--verify", "-q", "HEAD"], root)
+    git_prefix = ["git", *_harness_contain.SAFE_GIT_ARGS]
+    head_res = runner([*git_prefix, "rev-parse", "--verify", "-q", "HEAD"], root)
     head = head_res.stdout.strip() if head_res.returncode == 0 else ""
-    has_stash = runner(["git", "rev-parse", "--verify", "-q", "refs/stash"], root)
+    has_stash = runner([*git_prefix, "rev-parse", "--verify", "-q", "refs/stash"], root)
     if has_stash.returncode != 0:
         return head, ""
-    stash_res = runner(["git", "stash", "list", "--format=%H"], root)
+    stash_res = runner([*git_prefix, "stash", "list", "--format=%H"], root)
     stash = stash_res.stdout.strip() if stash_res.returncode == 0 else ""
     return head, stash
+
+
+def _parse_porcelain_v2_z(
+    stdout: str,
+) -> tuple[str, int, bool, list[str], str, list[str], list[str]]:
+    """Parse `git status --porcelain=v2 --branch --show-stash -z` output."""
+    tokens = stdout.split("\0")
+    head = ""
+    stash_count = 0
+    status_tokens: list[str] = []
+    raw_paths: list[str] = []
+    all_changed: list[str] = []
+    all_deleted: list[str] = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        i += 1
+        if not tok:
+            continue
+        if tok.startswith("# "):
+            if tok.startswith("# branch.oid "):
+                oid = tok[len("# branch.oid ") :].strip()
+                head = "" if oid == "(initial)" else oid
+            elif tok.startswith("# stash "):
+                raw_n = tok[len("# stash ") :].strip()
+                if raw_n.isdigit():
+                    stash_count = int(raw_n)
+            continue
+        status_tokens.append(tok)
+        kind = tok[0]
+        if kind == "1":
+            parts = tok.split(" ", 8)
+            if len(parts) == 9:
+                p = parts[8]
+                raw_paths.append(p)
+                all_changed.append(p)
+        elif kind == "u":
+            parts = tok.split(" ", 10)
+            if len(parts) == 11:
+                p = parts[10]
+                raw_paths.append(p)
+                all_changed.append(p)
+        elif kind == "2":
+            parts = tok.split(" ", 9)
+            if len(parts) == 10:
+                p = parts[9]
+                raw_paths.append(p)
+                all_changed.append(p)
+            if i < n:
+                orig = tokens[i]
+                status_tokens.append(orig)
+                if orig:
+                    raw_paths.append(orig)
+                    all_deleted.append(orig)
+                i += 1
+        elif kind == "?":
+            p = tok[2:]
+            raw_paths.append(p)
+            all_changed.append(p)
+
+    changed_paths = [
+        p
+        for p in dict.fromkeys(raw_paths)
+        if p and not any(part in ("node_modules", ".venv") for part in p.rstrip("/").split("/"))
+    ]
+    dirty = bool(status_tokens)
+    status_fingerprint = sha256_text("\0".join(status_tokens))
+    return head, stash_count, dirty, changed_paths, status_fingerprint, all_changed, all_deleted
+
+
+def git_status_and_meta(
+    root: str,
+    run_fn: Callable[[list[str], str], subprocess.CompletedProcess[str]] | None = None,
+) -> tuple[str, int, bool, list[str], str]:
+    """Run one `git status --porcelain=v2 --branch --show-stash -z` call and extract metadata.
+
+    Returns `(head, stash_count, dirty, changed_paths, status_fingerprint)`.
+    On git error (`returncode != 0`), returns `("", 0, False, [], "")`.
+    """
+    runner = run_fn or _default_run
+    res = runner(
+        [
+            "git",
+            *_harness_contain.SAFE_GIT_ARGS,
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "--show-stash",
+            "-z",
+            "--untracked-files=normal",
+        ],
+        root,
+    )
+    if res.returncode != 0:
+        return "", 0, False, [], ""
+    head, stash_count, dirty, changed_paths, status_fp, _chg, _del = _parse_porcelain_v2_z(
+        res.stdout
+    )
+    return head, stash_count, dirty, changed_paths, status_fp
+
+
+def git_stash_list(
+    root: str,
+    stash_count: int = 1,
+    run_fn: Callable[[list[str], str], subprocess.CompletedProcess[str]] | None = None,
+) -> str:
+    """Return newline-joined stash commit hashes; runs git only when `stash_count > 0`."""
+    if stash_count <= 0:
+        return ""
+    runner = run_fn or _default_run
+    res = runner(["git", *_harness_contain.SAFE_GIT_ARGS, "stash", "list", "--format=%H"], root)
+    return res.stdout.strip() if res.returncode == 0 else ""
+
+
+def _excluded_rel(rel: str) -> bool:
+    for prefix in (".claude/plan-state/", ".claude/settings.local.json"):
+        p = prefix.rstrip("/")
+        if rel == p or rel.startswith(p + "/"):
+            return True
+    return False
+
+
+def compute_tree_fingerprint(
+    root: str,
+    run_fn: Callable[[list[str], str], subprocess.CompletedProcess[str]] | None = None,
+) -> str:
+    """Compute git tree content fingerprint matching `plan_engine.gitops.fingerprint(root, True)`."""
+    runner = run_fn or _default_run
+    git_prefix = ["git", *_harness_contain.SAFE_GIT_ARGS]
+    blobs: dict[str, str] = {}
+    ls = runner([*git_prefix, "ls-files", "-s", "-z"], root)
+    if ls.returncode != 0:
+        return "unavailable"
+    for entry in ls.stdout.split("\0"):
+        if not entry or "\t" not in entry:
+            continue
+        meta, path = entry.split("\t", 1)
+        parts = meta.split(" ")
+        if len(parts) < 3:
+            continue
+        sha, stage = parts[1], parts[2]
+        if stage == "0" or path not in blobs:
+            blobs[path] = sha
+
+    st = runner([*git_prefix, "status", "--porcelain=v2", "-z", "-uall"], root)
+    if st.returncode != 0:
+        return "unavailable"
+    _h, _sc, _d, _cp, _sfp, changed, deleted = _parse_porcelain_v2_z(st.stdout)
+    for path in deleted:
+        blobs.pop(path, None)
+    to_hash: list[str] = []
+    for path in changed:
+        full = os.path.join(root, path)
+        if os.path.isfile(full):
+            to_hash.append(path)
+        elif not os.path.lexists(full):
+            blobs.pop(path, None)
+    if to_hash:
+        try:
+            proc = subprocess.run(
+                [*git_prefix, "hash-object", "--no-filters", "--stdin-paths"],
+                cwd=root,
+                input="\n".join(to_hash) + "\n",
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=10.0,
+                check=False,
+            )
+        except SUBPROCESS_ERRORS:
+            return "unavailable"
+        shas = proc.stdout.split()
+        if proc.returncode != 0 or len(shas) != len(to_hash):
+            return "unavailable"
+        blobs.update(zip(to_hash, shas))
+
+    h = hashlib.sha256()
+    for path in sorted(blobs):
+        if _excluded_rel(path):
+            continue
+        h.update(f"{path}\0{blobs[path]}\n".encode("utf-8", "surrogateescape"))
+    return "git:" + h.hexdigest()
 
 
 def record_baseline(
@@ -223,11 +474,19 @@ def record_baseline(
     session_id: str,
     run_fn: Callable[[list[str], str], subprocess.CompletedProcess[str]] | None = None,
     force: bool = False,
+    *,
+    head: str | None = None,
+    stash: str | None = None,
 ) -> dict[str, object]:
     existing = read_state(root, home)
     if not force and existing is not None:
         return existing
-    head, stash = git_head_and_stash(root, run_fn)
+    if head is None or stash is None:
+        g_head, g_stash = git_head_and_stash(root, run_fn)
+        if head is None:
+            head = g_head
+        if stash is None:
+            stash = g_stash
     cf_hash = compute_check_fast_hash(root)
     verified: list[object] = []
     retries: dict[str, object] = {}
@@ -263,7 +522,7 @@ def ensure_baseline_fast(start_dir: str, home: str, session_id: str) -> None:
         if state_path(start_dir, home).is_file():
             return
         top = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"],
+            ["git", *_harness_contain.SAFE_GIT_ARGS, "rev-parse", "--show-toplevel"],
             cwd=start_dir,
             stdin=subprocess.DEVNULL,
             capture_output=True,

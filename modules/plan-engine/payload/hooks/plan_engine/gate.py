@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
+import os
 import subprocess
+import sys
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -13,21 +16,57 @@ from .ledger import live_criteria, live_invariants
 from .guards import path_allowed
 
 TOTAL_BUDGET_S = 1700
+_CONTAIN_NOTED: List[bool] = []
+
+
+def _check_fast_hash(root: str) -> str:
+    """Compute justfile check-fast hash via _verify_state when installed, else empty string (C3)."""
+    ver_hooks_dir = os.path.normpath(
+        os.path.join(core.HOOKS_DIR, "..", "..", "..", "verification", "hooks")
+    )
+    if core.HOOKS_DIR not in sys.path:
+        sys.path.insert(0, core.HOOKS_DIR)
+    if os.path.isdir(ver_hooks_dir) and ver_hooks_dir not in sys.path:
+        sys.path.append(ver_hooks_dir)
+    try:
+        vs = importlib.import_module("_verify_state")
+    except ImportError:
+        return ""
+    try:
+        return str(vs.compute_check_fast_hash(root) or "")
+    except (OSError, ValueError):
+        return ""
 
 
 def run_cmd(cmd: str, root: str, timeout: float) -> Dict[str, Any]:
     start = time.monotonic()
-    try:
-        proc = subprocess.run(["/bin/bash", "-c", cmd], cwd=root, capture_output=True, text=True,
-                              timeout=max(1.0, timeout), check=False)
-        rc, out = proc.returncode, (proc.stdout or "") + (proc.stderr or "")
-    except subprocess.TimeoutExpired as exc:
-        rc = 124
-        raw = exc.stdout or b""
-        out = (raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw) + \
-            f"\n[timed out after {timeout:.0f}s]"
-    except OSError as exc:
-        rc, out = 127, str(exc)
+    hc = core.harness_contain()
+    if hc is None:
+        rc = 127
+        out = "containment unavailable: _harness_contain helper could not be loaded"
+    else:
+        try:
+            proc = hc.run_contained(
+                ["/bin/bash", "-c", cmd],
+                cwd=root,
+                root=root,
+                home=core.home(),
+                timeout=max(1.0, timeout),
+                noted=_CONTAIN_NOTED,
+            )
+            rc, out = proc.returncode, (proc.stdout or "") + (proc.stderr or "")
+        except hc.ContainmentUnavailable:
+            rc = 127
+            out = "containment unavailable: neither outer sandbox, sandbox-exec, nor bwrap is available"
+        except subprocess.TimeoutExpired as exc:
+            rc = 124
+            raw_out = exc.stdout or b""
+            raw_err = exc.stderr or b""
+            s_out = raw_out.decode("utf-8", "replace") if isinstance(raw_out, bytes) else raw_out
+            s_err = raw_err.decode("utf-8", "replace") if isinstance(raw_err, bytes) else raw_err
+            out = s_out + s_err + f"\n[timed out after {timeout:.0f}s]"
+        except OSError as exc:
+            rc, out = 127, str(exc)
     return {
         "cmd": cmd, "exit": rc, "seconds": round(time.monotonic() - start, 2),
         "output_sha256": hashlib.sha256(out.encode("utf-8", "replace")).hexdigest(),
@@ -47,7 +86,8 @@ def latest_verdict(proj: Project, phase_id: str) -> Optional[Dict[str, Any]]:
     return found
 
 
-def verdict_problem(proj: Project, phase: Dict[str, Any], fp: str) -> Optional[str]:
+def verdict_problem(proj: Project, phase: Dict[str, Any], fp: str,
+                    *, require_verdict_hmac: bool = False) -> Optional[str]:
     verdict = latest_verdict(proj, phase["id"])
     if verdict is None:
         return (f"no independent verifier verdict for {phase['id']}: dispatch @agent-phase-verifier "
@@ -62,44 +102,60 @@ def verdict_problem(proj: Project, phase: Dict[str, Any], fp: str) -> Optional[s
     missing = sorted(set(manual) - set(verdict.get("manual_criteria_confirmed") or []))
     if missing:
         return f"verifier did not confirm manual criteria {missing}."
+    hs = core.harness_state()
+    home = core.home()
+    if require_verdict_hmac or (hs is not None and hs.has_state(home, proj.state_dir)):
+        if hs is None or not hs.verify_verdict_hmac(home, proj.state_dir, verdict):
+            return (f"verifier verdict for {phase['id']} lacks host attestation from "
+                    "@agent-phase-verifier (or was forged/modified outside ledger-cli). "
+                    "Re-run @agent-phase-verifier.")
     return None
 
 
 def cached_pass(proj: Project, phase_id: str, fp: str, ledger_digest: str) -> bool:
-    for rec in reversed(core.progress(proj)):
-        if rec.get("type") == "gate_pass" and rec.get("phase_id") == phase_id:
-            return rec.get("fingerprint") == fp and rec.get("ledger_digest") == ledger_digest
-        if rec.get("type") in ("gate_result",) and rec.get("phase_id") == phase_id:
-            return False
-    return False
+    if not fp or fp == "unavailable":
+        return False
+    hs = core.harness_state()
+    if hs is None:
+        return False
+    return bool(hs.lookup_gate_pass(core.home(), proj.state_dir, phase_id, fp, ledger_digest))
+
+
+def record_cmd_pass(proj: Project, cmd: str, fp: str, output_sha256: str) -> None:
+    if not fp or fp == "unavailable":
+        return
+    hs = core.harness_state()
+    if hs is None:
+        return
+    hs.record_check_pass(core.home(), proj.root, cmd, fp, _check_fast_hash(proj.root), output_sha256)
 
 
 def cached_cmd_pass(proj: Project, cmd: str, fp: str, ledger_digest: str) -> Optional[Dict[str, Any]]:
-    """Return a cached passing result for `cmd` at the current `(fp, ledger_digest)` if recorded."""
+    """Return a host-attested cached passing result for `cmd` at `(fp, cf_hash)`, never from progress-log."""
     if not fp or fp == "unavailable":
         return None
-    for rec in reversed(core.progress(proj)):
-        rtype = rec.get("type")
-        if rtype not in ("checks_run", "gate_result"):
+    hs = core.harness_state()
+    if hs is None:
+        return None
+    return hs.lookup_check_pass(core.home(), proj.root, cmd, fp, _check_fast_hash(proj.root))
+
+
+def deduplicate_commands(commands: Sequence[Tuple[str, str]]) -> List[Tuple[str, str]]:
+    """Keep first-seen (label, cmd) for each unique command string."""
+    seen = set()
+    out: List[Tuple[str, str]] = []
+    for label, cmd in commands:
+        if cmd in seen:
             continue
-        rec_fp = rec.get("tree_fingerprint") or rec.get("fingerprint")
-        if rec_fp != fp:
-            continue
-        if rtype == "checks_run" and rec.get("ledger_digest") != ledger_digest:
-            continue
-        for res in reversed(rec.get("results") or []):
-            if res.get("cmd") == cmd:
-                if res.get("exit") == 0:
-                    return {
-                        "cmd": cmd, "exit": 0, "seconds": 0.0,
-                        "output_sha256": res.get("output_sha256", ""), "tail": "", "cached": True,
-                    }
-                return None
-    return None
+        seen.add(cmd)
+        out.append((label, cmd))
+    return out
 
 
 def run_gate(proj: Project, ledger: Dict[str, Any], phase: Dict[str, Any],
-             tampered: bool = False) -> Tuple[bool, List[str], str, List[Dict[str, Any]]]:
+             tampered: bool = False,
+             *, require_verdict_hmac: bool = False,
+             use_cache: bool = True) -> Tuple[bool, List[str], str, List[Dict[str, Any]]]:
     """Return (ok, failures, fingerprint, command_results). Cheap checks first."""
     failures: List[str] = []
     results: List[Dict[str, Any]] = []
@@ -115,7 +171,7 @@ def run_gate(proj: Project, ledger: Dict[str, Any], phase: Dict[str, Any],
         fp = "unavailable"
         failures.append(f"could not fingerprint the working tree: {exc}")
     if fp != "unavailable":
-        problem = verdict_problem(proj, phase, fp)
+        problem = verdict_problem(proj, phase, fp, require_verdict_hmac=require_verdict_hmac)
         if problem:
             failures.append(problem)
     base = phase.get("base_commit")
@@ -138,11 +194,13 @@ def run_gate(proj: Project, ledger: Dict[str, Any], phase: Dict[str, Any],
     commands += [("baseline regression", c) for c in ledger.get("baseline_regression_commands", [])]
     commands += [(f"{i['id']} check_cmd", i["check_cmd"]) for i in live_invariants(ledger)
                  if i.get("check_cmd")]
+    commands = deduplicate_commands(commands)
     dig = core.ledger_digest(ledger)
     per_cmd = float(ledger.get("command_timeout_s", 900))
     deadline = time.monotonic() + TOTAL_BUDGET_S
+    fresh_passes: List[Tuple[str, str]] = []
     for label, cmd in commands:
-        hit = cached_cmd_pass(proj, cmd, fp, dig)
+        hit = cached_cmd_pass(proj, cmd, fp, dig) if use_cache else None
         if hit is not None:
             hit["label"] = label
             results.append(hit)
@@ -158,4 +216,18 @@ def run_gate(proj: Project, ledger: Dict[str, Any], phase: Dict[str, Any],
         if res["exit"] != 0:
             tail = res["tail"].strip().splitlines()[-8:]
             failures.append(f"{label} failed (exit {res['exit']}): `{cmd}`\n    " + "\n    ".join(tail))
+        else:
+            fresh_passes.append((cmd, res["output_sha256"]))
+    if fresh_passes:
+        try:
+            fp_after = fingerprint(proj, phase.get("allowed_paths"))
+        except Exception:  # noqa: BLE001
+            fp_after = "unavailable"
+        if fp_after == fp:
+            for pcmd, psha in fresh_passes:
+                record_cmd_pass(proj, pcmd, fp, psha)
+    if not failures:
+        hs = core.harness_state()
+        if hs is not None:
+            hs.record_gate_pass(core.home(), proj.state_dir, phase["id"], fp, dig)
     return not failures, failures, fp, results

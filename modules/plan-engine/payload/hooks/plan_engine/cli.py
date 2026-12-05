@@ -8,14 +8,14 @@ import os
 import re
 import shutil
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 from . import ENGINE_VERSION, core, gate, gitops, render
 from .core import EngineError, Lock, Project
 from .ledger import (
-    DISCREPANCIES, DISPOSITIONS, TRIGGERS, WEAKENING_OPS, apply_patch, build_ledger, deps_done,
-    find_criterion, find_phase, live_criteria, live_invariants, next_ready_phase, require_phase,
-    unpassed, validate_spec,
+    DISCREPANCIES, DISPOSITIONS, TIER1_USER_PROMPT_OPS, TRIGGERS, WEAKENING_OPS, apply_patch,
+    build_ledger, deps_done, find_criterion, find_phase, live_criteria, live_invariants,
+    next_ready_phase, require_phase, unpassed, validate_spec,
 )
 
 
@@ -91,11 +91,14 @@ def cmd_status(args: argparse.Namespace) -> int:
             print(f"plan-engine: warning: {bad} corrupt/unparseable JSONL line(s) skipped in {name}",
                   file=sys.stderr)
     if core.reanchor_corrupt(proj):
-        with Lock(proj.state_dir):
-            if core.reanchor_corrupt(proj):
-                core.set_reanchor(proj, ledger.get("active_phase_id"), "repaired corrupt .needs-reanchor")
-                print("plan-engine: warning: corrupt .needs-reanchor repaired with a fresh nonce; "
-                      "read checkpoint and run ack-reanchor", file=sys.stderr)
+        try:
+            with Lock(proj.state_dir):
+                if core.reanchor_corrupt(proj):
+                    core.set_reanchor(proj, ledger.get("active_phase_id"), "repaired corrupt .needs-reanchor")
+                    print("plan-engine: warning: corrupt .needs-reanchor repaired with a fresh nonce; "
+                          "read checkpoint and run ack-reanchor", file=sys.stderr)
+        except (OSError, EngineError) as exc:
+            print(f"plan-engine: warning: could not repair corrupt .needs-reanchor ({exc})", file=sys.stderr)
     phase = find_phase(ledger, ledger.get("active_phase_id"))
     fp = None
     if phase and phase.get("status") == "awaiting_verification":
@@ -104,8 +107,15 @@ def cmd_status(args: argparse.Namespace) -> int:
         except Exception:  # noqa: BLE001
             fp = None
     if ledger.get("active_phase_id") and not tampered and not os.path.exists(proj.registry_file):
-        core.register(proj)  # e.g. the registry entry was removed
-    text = render.write_checkpoint(proj, ledger, tampered, fp)
+        try:
+            core.register(proj)  # e.g. the registry entry was removed
+        except OSError as exc:
+            print(f"plan-engine: warning: could not refresh registry ({exc})", file=sys.stderr)
+    try:
+        text = render.write_checkpoint(proj, ledger, tampered, fp)
+    except OSError as exc:
+        print(f"plan-engine: warning: could not write checkpoint ({exc})", file=sys.stderr)
+        text = render.checkpoint(proj, ledger, tampered, fp)
     if args.json:
         out({
             "plan_id": ledger["plan_id"], "active_phase_id": ledger.get("active_phase_id"),
@@ -130,9 +140,11 @@ def cmd_detect_baseline(args: argparse.Namespace) -> int:
         runner = ("pnpm" if has("pnpm-lock.yaml") else "yarn" if has("yarn.lock")
                   else "bun" if has("bun.lockb", "bun.lock") else "npm")
         found.append(f"{runner} test")
-    if has("pytest.ini", "conftest.py", "tox.ini") or (
-            has("pyproject.toml") and "pytest" in open(os.path.join(root, "pyproject.toml"),
-                                                       errors="ignore").read()) or has("tests"):
+    pyproject_has_pytest = False
+    if has("pyproject.toml"):
+        with open(os.path.join(root, "pyproject.toml"), errors="ignore") as fh:
+            pyproject_has_pytest = "pytest" in fh.read()
+    if has("pytest.ini", "conftest.py", "tox.ini") or pyproject_has_pytest or has("tests"):
         if has("pyproject.toml", "setup.py", "setup.cfg", "pytest.ini", "requirements.txt"):
             found.append("python -m pytest -q")
     if has("Cargo.toml"):
@@ -141,12 +153,15 @@ def cmd_detect_baseline(args: argparse.Namespace) -> int:
         found.append("go test ./...")
     for mk in ("Makefile", "makefile", "GNUmakefile"):
         p = os.path.join(root, mk)
-        if os.path.exists(p) and re.search(r"^test\s*:", open(p, errors="ignore").read(), re.M):
-            found.append("make test")
+        if os.path.exists(p):
+            with open(p, errors="ignore") as fh:
+                if re.search(r"^test\s*:", fh.read(), re.M):
+                    found.append("make test")
     for jf in ("justfile", "Justfile", ".justfile"):
         p = os.path.join(root, jf)
         if os.path.exists(p):
-            text = open(p, errors="ignore").read()
+            with open(p, errors="ignore") as fh:
+                text = fh.read()
             for recipe in ("check-fast", "check", "test"):
                 if re.search(rf"^{re.escape(recipe)}\b[^\n]*:", text, re.M):
                     found.append(f"just {recipe}")
@@ -170,8 +185,21 @@ def cmd_detect_baseline(args: argparse.Namespace) -> int:
 
 # ---------------------------------------------------------------- init / deactivate
 
+def _max_prompt_seq(proj: Project) -> int:
+    try:
+        with open(proj.path(core.PROMPTS_LOG), "rb") as fh:
+            content = fh.read()
+    except OSError:
+        return 0
+    return max(0, core.next_prompt_seq(content) - 1)
+
+
 def cmd_init(args: argparse.Namespace) -> int:
-    raw = sys.stdin.read() if args.spec == "-" else open(args.spec, encoding="utf-8").read()
+    if args.spec == "-":
+        raw = sys.stdin.read()
+    else:
+        with open(args.spec, encoding="utf-8") as fh:
+            raw = fh.read()
     try:
         spec = json.loads(raw)
     except ValueError as exc:
@@ -199,7 +227,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         for r in red:
             print(f"- `{r['cmd']}` exit {r['exit']}\n{r['tail']}", file=sys.stderr)
         return 1
-    ledger = build_ledger(spec, proj.root)
+    ledger = build_ledger(spec, proj.root, init_prompt_seq=_max_prompt_seq(proj))
     summary = {
         "plan_id": ledger["plan_id"], "project_root": proj.root, "state_dir": proj.state_dir,
         "phases": [f"{p['id']} {p['title']} (blocked_by {p['blocked_by']})" for p in ledger["phases"]],
@@ -217,12 +245,12 @@ def cmd_init(args: argparse.Namespace) -> int:
             "is_git": proj.is_git, "engine_version": ENGINE_VERSION,
         })
         for name in (core.ADR_LOG, core.PROGRESS_LOG, core.PROMPTS_LOG):
-            open(proj.path(name), "a").close()
+            with open(proj.path(name), "a", encoding="utf-8"):
+                pass
         core.log(proj, "init", plan_id=ledger["plan_id"], phases=[p["id"] for p in ledger["phases"]])
         core.register(proj)
     render.write_checkpoint(proj, ledger)
-    summary["next"] = ("Ask the user to relaunch Claude Code with the launch_command in this project, "
-                       "then mirror phases into Tasks (see `status`).")
+    summary["next"] = render.next_step(proj, ledger, False, None)
     out(summary)
     return 0
 
@@ -273,7 +301,7 @@ def cmd_deactivate(args: argparse.Namespace) -> int:
             src = proj.path(name)
             if os.path.exists(src):
                 shutil.move(src, os.path.join(archive, name))
-        for name in (core.NEEDS_REANCHOR, core.GATE_RETRIES, core.ALLOW_DIRTY):
+        for name in (core.NEEDS_REANCHOR, core.GATE_RETRIES, core.ALLOW_DIRTY, core.LAST_REMINDER_STATE):
             core.remove(proj.path(name))
         core.unregister(proj)
     out({"archived_to": archive, "hooks": "standing down for this project",
@@ -307,6 +335,248 @@ def _prompt_entry(proj: Project, ref: str) -> Dict[str, Any]:
         raise EngineError(f"prompt seq {ref} is a {kind} record, not user-authored input; "
                           "quote the user's own prompt or answer instead")
     return user[-1]
+
+
+_TRIVIAL_NOOP_CMDS = frozenset({"true", ":", "/bin/true", "/usr/bin/true", "echo", "printf"})
+_FALSE_NOOP_CMDS = frozenset({"false", "/bin/false", "/usr/bin/false"})
+_SHELL_CONT_OPS = frozenset({";", "&", "&&", "||", "|", "|&", "("})
+
+
+def _is_bare_root_wildcard(raw: Any) -> bool:
+    if not isinstance(raw, str):
+        return True
+    p = raw.strip()
+    while p.startswith("./"):
+        p = p[2:]
+    p_noslash = p.rstrip("/")
+    return p in ("", ".", "*", "**", "**/*", "/") or p_noslash in ("", ".", "*", "**", "**/*")
+
+
+def _strip_trailing_semis(toks: Sequence[Any]) -> List[Any]:
+    out = list(toks)
+    while out and out[-1].punct and out[-1].value == ";":
+        out.pop()
+    return out
+
+
+def _next_cmd_start(tok: Any, at_cmd_start: bool) -> bool:
+    if tok.punct and tok.value in _SHELL_CONT_OPS:
+        return True
+    return (not tok.punct) and tok.value == "!" and at_cmd_start and set(tok.kinds) <= {"u"}
+
+
+def _update_group_state(tok: Any, stack: List[str], at_cmd_start: bool) -> Optional[Tuple[bool, bool]]:
+    """Advance paren/brace stack on tok; returns (consumed_group_delim, next_at_cmd_start) or None."""
+    unquoted = (not tok.punct) and (set(tok.kinds) <= {"u"})
+    if tok.punct and tok.value == "(":
+        stack.append(")")
+        return True, True
+    if tok.punct and tok.value == ")":
+        if not stack or stack[-1] != ")":
+            return None
+        stack.pop()
+        return True, False
+    if unquoted and tok.value == "{" and at_cmd_start:
+        stack.append("}")
+        return True, True
+    if unquoted and tok.value == "}" and at_cmd_start and stack and stack[-1] == "}":
+        stack.pop()
+        return True, False
+    return False, _next_cmd_start(tok, at_cmd_start)
+
+
+def _normalize_shell_toks(toks: Sequence[Any]) -> List[Any]:
+    """Drop redundant ';' tokens (emitted by guards.lex for newlines) directly after continuing tokens."""
+    out: List[Any] = []
+    after_cont = True
+    for tok in toks:
+        if tok.punct and tok.value == ";" and after_cont:
+            continue
+        out.append(tok)
+        if tok.punct and tok.value in _SHELL_CONT_OPS:
+            after_cont = True
+        elif not tok.punct and tok.value == "{" and set(tok.kinds) <= {"u"} and after_cont:
+            after_cont = True
+        else:
+            after_cont = False
+    return _strip_trailing_semis(out)
+
+
+def _split_top_level(
+    toks: Sequence[Any], ops: FrozenSet[str]
+) -> Optional[Tuple[List[List[Any]], List[str]]]:
+    parts: List[List[Any]] = []
+    found_ops: List[str] = []
+    cur: List[Any] = []
+    stack: List[str] = []
+    at_cmd_start = True
+    for tok in toks:
+        state = _update_group_state(tok, stack, at_cmd_start)
+        if state is None:
+            return None
+        handled, next_start = state
+        if not handled and not stack and tok.punct and tok.value in ops:
+            parts.append(cur)
+            found_ops.append(tok.value)
+            cur = []
+            at_cmd_start = True
+        else:
+            cur.append(tok)
+            at_cmd_start = next_start
+    if stack:
+        return None
+    parts.append(cur)
+    return parts, found_ops
+
+
+def _find_group_end(toks: Sequence[Any]) -> Optional[int]:
+    stack: List[str] = []
+    at_cmd_start = True
+    for idx, tok in enumerate(toks):
+        state = _update_group_state(tok, stack, at_cmd_start)
+        if state is None:
+            return None
+        _handled, at_cmd_start = state
+        if not stack:
+            return idx
+    return None
+
+
+def _is_trivial_verify_cmd(vc: Any, depth: int = 0) -> bool:
+    if vc is None or not isinstance(vc, str) or not vc.strip():
+        return True
+    if depth >= 3:
+        return True
+    from . import guards
+
+    lexed = guards.lex(vc, comments=True)
+    if lexed is None:
+        return True
+    toks = _normalize_shell_toks(lexed.toks)
+    if not toks:
+        return True
+
+    def _seg_is_trivial(seg: Any) -> bool:
+        if not seg.argv:
+            return True
+        cmd0 = seg.argv[0]
+        b0 = os.path.basename(cmd0)
+        if cmd0 in _TRIVIAL_NOOP_CMDS or b0 in ("true", ":", "echo", "printf"):
+            return True
+        if b0 == "exit" and (len(seg.argv) == 1 or seg.argv[1] == "0"):
+            return True
+        if b0 in ("sh", "bash", "zsh"):
+            has_c = False
+            j = 1
+            while j < len(seg.argv):
+                arg = seg.argv[j]
+                if arg == "--":
+                    j += 1
+                    break
+                if arg in ("-o", "+o", "--rcfile", "--init-file"):
+                    j += 2
+                    continue
+                if not arg.startswith(("-", "+")) or arg in ("-", "+"):
+                    break
+                if arg == "-c" or (not arg.startswith("--") and "c" in arg[1:]):
+                    has_c = True
+                j += 1
+            if has_c and j < len(seg.argv):
+                return _is_trivial_verify_cmd(seg.argv[j], depth + 1)
+        return False
+
+    def _seg_always_nonzero(seg: Any) -> bool:
+        if not seg.argv:
+            return False
+        cmd0 = seg.argv[0]
+        b0 = os.path.basename(cmd0)
+        if cmd0 in _FALSE_NOOP_CMDS or b0 == "false":
+            return True
+        return b0 == "exit" and len(seg.argv) >= 2 and seg.argv[1] != "0"
+
+    def _eval_stage(ts: Sequence[Any]) -> bool:
+        if not ts:
+            return True
+        t0 = ts[0]
+        if (t0.punct and t0.value == "(") or (not t0.punct and t0.value == "{" and set(t0.kinds) <= {"u"}):
+            end = _find_group_end(ts)
+            if end is None:
+                return True
+            tail_segs = guards.segments(ts[end + 1:])
+            if any(s.argv or s.assignments for s in tail_segs):
+                return True
+            return _eval_list(_normalize_shell_toks(ts[1:end]))
+        segs = guards.segments(ts)
+        if not segs:
+            return True
+        return all(_seg_is_trivial(seg) for seg in segs)
+
+    def _eval_pipeline(ts: Sequence[Any]) -> bool:
+        negated = bool(ts and not ts[0].punct and ts[0].value == "!" and set(ts[0].kinds) <= {"u"})
+        if negated:
+            ts = ts[1:]
+        if not ts:
+            return True
+        split = _split_top_level(ts, frozenset({"|", "|&"}))
+        if split is None:
+            return True
+        stages, _ops = split
+        if any(not st for st in stages):
+            return True
+        if negated:
+            last = stages[-1]
+            # Parenthesized/braced negation falls back conservatively; check simple false/exit N stages.
+            segs = guards.segments(last)
+            return bool(segs) and all(_seg_always_nonzero(seg) for seg in segs)
+        return _eval_stage(stages[-1])
+
+    def _eval_and_or(ts: Sequence[Any]) -> bool:
+        split = _split_top_level(ts, frozenset({"&&", "||"}))
+        if split is None:
+            return True
+        parts, ops = split
+        if any(not p for p in parts):
+            return True
+        res = _eval_pipeline(parts[0])
+        for op, part in zip(ops, parts[1:]):
+            rhs = _eval_pipeline(part)
+            res = (res and rhs) if op == "&&" else (res or rhs)
+        return res
+
+    def _eval_list(ts: Sequence[Any]) -> bool:
+        clean = _strip_trailing_semis(ts)
+        if not clean:
+            return True
+        if clean[-1].punct and clean[-1].value == "&":
+            return True
+        split = _split_top_level(clean, frozenset({";", "&"}))
+        if split is None:
+            return True
+        parts, _ops = split
+        non_empty = [p for p in parts if p]
+        if not non_empty:
+            return True
+        return _eval_and_or(non_empty[-1])
+
+    return _eval_list(toks)
+
+
+def _tier1_rejection_reason(ops: List[Dict[str, Any]], weak: List[str]) -> Optional[str]:
+    if not set(weak).issubset(TIER1_USER_PROMPT_OPS):
+        disallowed = sorted(set(weak) - TIER1_USER_PROMPT_OPS)
+        return f"tier-2 weakening ops {disallowed} always require AskUserQuestion"
+    for op in ops:
+        if not isinstance(op, dict):
+            continue
+        name = op.get("op")
+        if name == "expand_allowed_paths":
+            paths = op.get("paths")
+            if not isinstance(paths, list) or any(_is_bare_root_wildcard(p) for p in paths):
+                return "expand_allowed_paths with bare root wildcards requires AskUserQuestion"
+        elif name == "amend_criterion" and "verify_cmd" in op:
+            if _is_trivial_verify_cmd(op.get("verify_cmd")):
+                return "amend_criterion with empty/trivial verify_cmd requires AskUserQuestion"
+    return None
 
 
 def cmd_log_adr(args: argparse.Namespace) -> int:
@@ -344,8 +614,14 @@ def cmd_log_adr(args: argparse.Namespace) -> int:
         raise EngineError("pass --prompt latest|<seq> or --excerpt-stdin")
     ops: List[Dict[str, Any]] = []
     if args.patch:
-        ops = json.load(open(args.patch, encoding="utf-8")) if args.patch != "-" else json.load(sys.stdin)
+        if args.patch == "-":
+            ops = json.load(sys.stdin)
+        else:
+            with open(args.patch, encoding="utf-8") as fh:
+                ops = json.load(fh)
     weak = sorted({o.get("op") for o in ops if isinstance(o, dict) and o.get("op") in WEAKENING_OPS})
+    has_auq = False
+    prompt_seq = 0
     if weak:
         has_auq = (
             verified
@@ -354,14 +630,36 @@ def cmd_log_adr(args: argparse.Namespace) -> int:
             and bool(core.prompt_user_text(matched_entry).strip())
         )
         if not has_auq:
-            raise EngineError(
-                f"weakening ADR patch ops {weak} require a verified non-empty AskUserQuestion answer "
-                "from prompts.jsonl (pass --prompt <seq|latest> or --excerpt-stdin matching an "
-                "ask_user_question record)"
-            )
+            reason: Optional[str] = None
+            if (
+                verified
+                and prompt_source == "user_prompt"
+                and matched_entry is not None
+                and bool(core.prompt_user_text(matched_entry).strip())
+            ):
+                seq_val = matched_entry.get("seq")
+                prompt_seq = int(seq_val) if isinstance(seq_val, int) and not isinstance(seq_val, bool) else 0
+                init_seq = int(ledger.get("init_prompt_seq") or 0)
+                if prompt_seq <= init_seq:
+                    reason = f"prompt seq {prompt_seq} <= init_prompt_seq {init_seq} (must be post-init)"
+                else:
+                    reason = _tier1_rejection_reason(ops, weak)
+            else:
+                reason = "requires a verified AskUserQuestion answer or post-init user_prompt for Tier 1 ops"
+            if reason is not None:
+                raise EngineError(
+                    f"weakening ADR patch ops {weak} rejected ({reason}): requires a verified non-empty "
+                    "AskUserQuestion answer from prompts.jsonl (pass --prompt <seq|latest> or "
+                    "--excerpt-stdin matching an ask_user_question record)"
+                )
     affected = [a for a in (args.affected or "").split(",") if a]
     with Lock(proj.state_dir):
         current = fresh(proj)
+        if weak and not has_auq and prompt_seq <= int(current.get("init_prompt_seq") or 0):
+            raise EngineError(
+                f"weakening ADR patch ops {weak} require a post-init prompt or verified non-empty "
+                "AskUserQuestion answer from prompts.jsonl"
+            )
         adr_id = core.next_adr_id(proj)
         new, changes = apply_patch(current, ops, args.trigger, args.disposition, adr_id)
         st = gitops.status(proj.root, proj.is_git)
@@ -690,8 +988,11 @@ def cmd_log_event(args: argparse.Namespace) -> int:
 def cmd_run_checks(args: argparse.Namespace) -> int:
     proj, ledger, tampered = load(args, allow_tampered=args.gate)
     phase = require_phase(ledger, args.phase or ledger.get("active_phase_id"))
+    no_cache = bool(getattr(args, "no_cache", False))
     if args.gate:
-        ok, failures, fp, results = gate.run_gate(proj, ledger, phase, tampered)
+        ok, failures, fp, results = gate.run_gate(
+            proj, ledger, phase, tampered, use_cache=not no_cache
+        )
         core.log(proj, "gate_result", phase_id=phase["id"], ok=ok, fingerprint=fp, via="run-checks",
                  failures=[f[:500] for f in failures],
                  results=[{k: r.get(k) for k in ("label", "cmd", "exit", "seconds", "output_sha256")}
@@ -706,16 +1007,20 @@ def cmd_run_checks(args: argparse.Namespace) -> int:
     checks += [("composition", c) for c in phase.get("composition_checks", [])]
     checks += [("baseline", c) for c in ledger.get("baseline_regression_commands", [])]
     checks += [(i["id"], i["check_cmd"]) for i in live_invariants(ledger) if i.get("check_cmd")]
+    checks = gate.deduplicate_commands(checks)
     timeout = float(ledger.get("command_timeout_s", 900))
     fp_before = gate.fingerprint(proj, phase.get("allowed_paths"))
     dig = core.ledger_digest(ledger)
     failed = 0
     summary = []
+    passed_cmds: List[Tuple[str, str]] = []
     for label, cmd in checks:
         res = gate.run_cmd(cmd, proj.root, timeout)
         ok = res["exit"] == 0
         failed += not ok
         summary.append({"label": label, "cmd": cmd, "exit": res["exit"], "output_sha256": res["output_sha256"]})
+        if ok:
+            passed_cmds.append((cmd, res["output_sha256"]))
         print(f"[{'PASS' if ok else 'FAIL'}] {label}: `{cmd}` (exit {res['exit']}, {res['seconds']}s)")
         if not ok:
             print("    " + "\n    ".join(res["tail"].strip().splitlines()[-15:]))
@@ -723,6 +1028,8 @@ def cmd_run_checks(args: argparse.Namespace) -> int:
     if gate.fingerprint(proj, phase.get("allowed_paths")) == fp_before:
         extra["tree_fingerprint"] = fp_before
         extra["ledger_digest"] = dig
+        for pcmd, psha in passed_cmds:
+            gate.record_cmd_pass(proj, pcmd, fp_before, psha)
     core.log(proj, "checks_run", phase_id=phase["id"], results=summary, **extra)
     return 1 if failed else 0
 
@@ -779,7 +1086,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--evidence")
     s.set_defaults(fn=cmd_mark_criterion)
     sub.add_parser("record-verdict", parents=[common]).set_defaults(fn=cmd_record_verdict)
-    s = sub.add_parser("transition-phase", parents=[common])
+    s = sub.add_parser("transition-phase", parents=[common], allow_abbrev=False)
     s.add_argument("phase")
     s.add_argument("--status", required=True,
                    choices=("in_progress", "awaiting_verification", "completed", "blocked"))
@@ -806,6 +1113,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("run-checks", parents=[common])
     s.add_argument("--phase")
     s.add_argument("--gate", action="store_true")
+    s.add_argument("--no-cache", action="store_true")
     s.set_defaults(fn=cmd_run_checks)
     sub.add_parser("restore-ledger", parents=[common]).set_defaults(fn=cmd_restore)
     s = sub.add_parser("hook", parents=[common])

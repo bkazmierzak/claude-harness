@@ -9,11 +9,25 @@ returned to Claude as additional context. Never fails the tool call.
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
+from contextlib import suppress
 from pathlib import Path
 from typing import List, Optional
+
+_HOOK_DIR = os.path.dirname(os.path.abspath(__file__))
+_RUNTIME_HOOKS_DIR = os.path.normpath(
+    os.path.join(_HOOK_DIR, "..", "..", "..", "core", "runtime", "hooks")
+)
+if os.path.isdir(_RUNTIME_HOOKS_DIR) and _RUNTIME_HOOKS_DIR not in sys.path:
+    sys.path.append(_RUNTIME_HOOKS_DIR)
+if _HOOK_DIR not in sys.path:
+    sys.path.insert(0, _HOOK_DIR)
+
+import _harness_contain  # noqa: E402
 
 try:
     import tomllib  # Python 3.11+
@@ -395,25 +409,97 @@ def _uv_lock_ruff_version_fallback(text: str) -> Optional[str]:
     return None
 
 
-def _uv_lock_ruff_version(uv_lock: Path) -> Optional[str]:
-    if not uv_lock.is_file():
+_UVLOCK_CACHE_ERRORS = (OSError, ValueError, TypeError)
+_UVLOCK_CACHE_MAX = 64
+
+
+def _uvlock_cache_path() -> Optional[Path]:
+    tmp = os.environ.get("TMPDIR") or tempfile.gettempdir()
+    if not tmp:
         return None
+    uid = str(os.getuid()) if hasattr(os, "getuid") else "user"
+    return Path(tmp) / f"claude-harness-uvlock-{uid}.json"
+
+
+def _read_uvlock_cache(cache_path: Path) -> dict:
+    try:
+        st = cache_path.lstat()
+        if os.path.islink(str(cache_path)):
+            return {}
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            return {}
+        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except _UVLOCK_CACHE_ERRORS:
+        return {}
+
+
+def _write_uvlock_cache(cache_path: Path, data: dict) -> None:
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        trimmed = dict(list(data.items())[-_UVLOCK_CACHE_MAX:])
+        fd, tmp = tempfile.mkstemp(prefix=".uvlock-cache-", dir=str(cache_path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(trimmed, fh, sort_keys=True)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, str(cache_path))
+        except BaseException:
+            with suppress(OSError):
+                os.remove(tmp)
+            raise
+    except _UVLOCK_CACHE_ERRORS:
+        return
+
+
+def _uv_lock_ruff_version(uv_lock: Path) -> Optional[str]:
+    try:
+        st = uv_lock.stat()
+        if not uv_lock.is_file():
+            return None
+        key = os.path.realpath(str(uv_lock))
+        mtime_ns = int(st.st_mtime_ns)
+        size = int(st.st_size)
+    except OSError:
+        return None
+
+    cache_path = _uvlock_cache_path()
+    cache_data: dict = {}
+    if cache_path is not None:
+        cache_data = _read_uvlock_cache(cache_path)
+        entry = cache_data.get(key)
+        if (
+            isinstance(entry, dict)
+            and entry.get("mtime_ns") == mtime_ns
+            and entry.get("size") == size
+            and "version" in entry
+        ):
+            cached_ver = entry.get("version")
+            return cached_ver if isinstance(cached_ver, str) or cached_ver is None else None
+
     try:
         text = uv_lock.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return None
+    ver: Optional[str] = None
     if tomllib is not None:
         try:
             data = tomllib.loads(text)
             for pkg in data.get("package", []):
                 if isinstance(pkg, dict) and pkg.get("name") == "ruff":
-                    ver = pkg.get("version")
-                    if isinstance(ver, str) and ver:
-                        return ver
-            return None
+                    raw_ver = pkg.get("version")
+                    if isinstance(raw_ver, str) and raw_ver:
+                        ver = raw_ver
+                        break
         except Exception:
-            return None
-    return _uv_lock_ruff_version_fallback(text)
+            ver = None
+    else:
+        ver = _uv_lock_ruff_version_fallback(text)
+
+    if cache_path is not None:
+        cache_data[key] = {"mtime_ns": mtime_ns, "size": size, "version": ver}
+        _write_uvlock_cache(cache_path, cache_data)
+    return ver
 
 
 def find_ruff_config(start: Path) -> Optional[Path]:
@@ -445,6 +531,102 @@ def resolve_ruff(start: Path) -> Optional[List[str]]:
     return [path_ruff] if path_ruff else None
 
 
+def _find_git_root(start: Path) -> Optional[Path]:
+    for folder in (start, *start.parents):
+        if (folder / ".git").exists():
+            return folder
+    return None
+
+
+def _is_under(path: str, base: str) -> bool:
+    b = base.rstrip("/") or "/"
+    return path == b or path.startswith(b + "/")
+
+
+def _which_trusted(name: str, root: Path) -> Optional[str]:
+    if not name or "/" in name or "\\" in name:
+        return None
+    try:
+        root_real = os.path.realpath(str(root))
+    except OSError:
+        return None
+    trusted: List[str] = []
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        if not entry or not os.path.isabs(entry):
+            continue
+        try:
+            entry_real = os.path.realpath(entry)
+        except OSError:
+            continue
+        if _is_under(entry_real, root_real):
+            continue
+        trusted.append(entry)
+    if not trusted:
+        return None
+    return shutil.which(name, path=os.pathsep.join(trusted))
+
+
+def _expected_ruff_version(start: Path, ruff_cmd: List[str]) -> Optional[str]:
+    for folder in (start, *start.parents):
+        ver = _uv_lock_ruff_version(folder / "uv.lock")
+        if ver is not None:
+            return ver
+        if (folder / ".git").exists():
+            break
+    exe = Path(ruff_cmd[0])
+    if exe.name.startswith("ruff") and exe.parent.name in ("bin", "Scripts"):
+        venv_root = exe.parent.parent
+        for meta in venv_root.glob("lib/python*/site-packages/ruff-*.dist-info/METADATA"):
+            try:
+                for line in meta.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if line.startswith("Version:"):
+                        val = line.split(":", 1)[1].strip()
+                        if val:
+                            return val
+            except OSError:
+                continue
+    return None
+
+
+def _trusted_matching_path_ruff(start: Path, root: Path, ruff_cmd: List[str]) -> Optional[str]:
+    expected = _expected_ruff_version(start, ruff_cmd)
+    if not expected:
+        return None
+    candidate = _which_trusted("ruff", root)
+    if not candidate:
+        return None
+    try:
+        out = subprocess.run(
+            [candidate, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0:
+        return None
+    m = re.search(r"\b(\d+\.\d+\.\d+)\b", out.stdout or "")
+    if m and m.group(1) == expected:
+        return candidate
+    return None
+
+
+def _needs_containment(ruff_cmd: List[str], root: Path) -> bool:
+    exe_name = Path(ruff_cmd[0]).name.lower()
+    if exe_name in ("uv", "uv.exe") or len(ruff_cmd) > 1:
+        return True
+    try:
+        exe_real = os.path.realpath(ruff_cmd[0])
+        root_real = os.path.realpath(str(root))
+    except OSError:
+        return True
+    if _is_under(exe_real, root_real):
+        return True
+    return ".venv" in Path(ruff_cmd[0]).parts
+
+
 def run(ruff_cmd: List[str], *args: str, cwd: Optional[str] = None) -> subprocess.CompletedProcess:
     return subprocess.run(
         [*ruff_cmd, *args],
@@ -452,6 +634,37 @@ def run(ruff_cmd: List[str], *args: str, cwd: Optional[str] = None) -> subproces
         text=True,
         timeout=9,
         cwd=cwd,
+    )
+
+
+def _run_step(
+    ruff_cmd: List[str],
+    *args: str,
+    cwd: str,
+    root: Path,
+    resolved: Path,
+    contained_flag: bool,
+) -> subprocess.CompletedProcess:
+    if not contained_flag:
+        return run(ruff_cmd, *args, cwd=cwd)
+    home = os.path.expanduser("~")
+    tmp = os.environ.get("TMPDIR") or tempfile.gettempdir()
+    uv_cache = os.environ.get("UV_CACHE_DIR") or os.path.join(home, ".cache", "uv")
+    ruff_cache = os.environ.get("RUFF_CACHE_DIR") or os.path.join(home, ".cache", "ruff")
+    extra_deny = [
+        str(Path(cwd) / name)
+        for name in ("ruff.toml", ".ruff.toml", "pyproject.toml", "uv.lock", ".venv")
+    ]
+    return _harness_contain.run_contained(
+        [*ruff_cmd, *args],
+        cwd=cwd,
+        root=str(root),
+        home=home,
+        timeout=9.0,
+        allow_write=[str(resolved.parent), tmp, uv_cache, ruff_cache],
+        extra_deny_write=extra_deny,
+        extra_env={"RUFF_CACHE_DIR": ruff_cache, "UV_CACHE_DIR": uv_cache},
+        noted=[True],
     )
 
 
@@ -471,22 +684,60 @@ def main() -> None:
             return
 
         cwd = str(config_root)
-        first = run(ruff_cmd, "check", "--fix", "--force-exclude", "--quiet", str(resolved), cwd=cwd)
+        repo_root = _find_git_root(config_root) or config_root
+        use_contain = _needs_containment(ruff_cmd, repo_root)
+
+        try:
+            first = _run_step(
+                ruff_cmd,
+                "check",
+                "--fix",
+                "--force-exclude",
+                "--quiet",
+                "--output-format",
+                "concise",
+                str(resolved),
+                cwd=cwd,
+                root=repo_root,
+                resolved=resolved,
+                contained_flag=use_contain,
+            )
+        except _harness_contain.ContainmentUnavailable:
+            trusted = _trusted_matching_path_ruff(resolved.parent, repo_root, ruff_cmd)
+            if not trusted:
+                return
+            ruff_cmd = [trusted]
+            use_contain = False
+            first = _run_step(
+                ruff_cmd,
+                "check",
+                "--fix",
+                "--force-exclude",
+                "--quiet",
+                "--output-format",
+                "concise",
+                str(resolved),
+                cwd=cwd,
+                root=repo_root,
+                resolved=resolved,
+                contained_flag=False,
+            )
+
         if first.returncode == 2 and not first.stdout.strip():
             return
-        run(ruff_cmd, "format", "--force-exclude", "--quiet", str(resolved), cwd=cwd)
-        remaining = run(
+        _run_step(
             ruff_cmd,
-            "check",
+            "format",
             "--force-exclude",
             "--quiet",
-            "--output-format",
-            "concise",
             str(resolved),
             cwd=cwd,
+            root=repo_root,
+            resolved=resolved,
+            contained_flag=use_contain,
         )
-        report = remaining.stdout.strip()
-        if remaining.returncode != 0 and report:
+        report = first.stdout.strip()
+        if first.returncode != 0 and report:
             lines = report.splitlines()
             if len(lines) > MAX_REPORT_LINES:
                 lines = lines[:MAX_REPORT_LINES] + [f"... ({len(lines) - MAX_REPORT_LINES} more)"]

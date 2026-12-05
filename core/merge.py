@@ -18,7 +18,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-HARNESS_VERSION = "0.1.0"
+HARNESS_VERSION = "0.2.0"
 MANIFEST_FILENAME = ".claude-harness-manifest.json"
 CANONICAL_ORDER = ("verification", "verification-kit", "plan-engine", "python-hooks")
 VOLATILE_MANIFEST_KEYS = frozenset({"installed_at"})
@@ -154,7 +154,7 @@ def load_protected_paths(harness_dir: str) -> dict[str, list[str]]:
     if data.get("schema") != 2:
         raise UsageError(f"core/protected-paths.json must have schema == 2 (got {data.get('schema')!r})")
     out: dict[str, list[str]] = {}
-    for key in ("edit_write_deny", "sandbox_deny_write"):
+    for key in ("edit_write_deny", "sandbox_deny_write", "sandbox_deny_read"):
         val = data.get(key, [])
         if not isinstance(val, list) or not all(isinstance(item, str) for item in val):
             raise UsageError(f"core/protected-paths.json '{key}' must be a list of strings")
@@ -190,8 +190,9 @@ def resolve_modules(
     manifest: dict[str, Any] | None = None,
     for_check: bool = False,
 ) -> list[str]:
+    _ = for_check  # kept for caller compatibility; manifest modules always apply when spec is None
     if spec is None:
-        if for_check and isinstance(manifest, dict) and isinstance(manifest.get("modules"), list):
+        if isinstance(manifest, dict) and isinstance(manifest.get("modules"), list):
             raw_mods = manifest["modules"]
             if all(isinstance(m, str) and m in available for m in raw_mods):
                 return sorted(set(raw_mods), key=module_sort_key)
@@ -321,15 +322,19 @@ def build_module_settings(
     if uses_prot:
         deny_list = merged.setdefault("permissions", {}).setdefault("deny", [])
         for pat in protected_paths.get("edit_write_deny", []):
-            for op in ("Edit", "Write"):
-                rule = f"{op}({pat})"
+            rule = f"Edit({pat})"
+            if rule not in deny_list:
+                deny_list.append(rule)
+        fs = merged.setdefault("sandbox", {}).setdefault("filesystem", {})
+        sb_deny_read = fs.setdefault("denyRead", [])
+        for pat in protected_paths.get("sandbox_deny_read", []):
+            if pat not in sb_deny_read:
+                sb_deny_read.append(pat)
+            clean = pat.rstrip("/")
+            for rule in (f"Read({clean})", f"Read({clean}/**)"):
                 if rule not in deny_list:
                     deny_list.append(rule)
-        sb_deny = (
-            merged.setdefault("sandbox", {})
-            .setdefault("filesystem", {})
-            .setdefault("denyWrite", [])
-        )
+        sb_deny = fs.setdefault("denyWrite", [])
         for pat in protected_paths.get("sandbox_deny_write", []):
             if pat not in sb_deny:
                 sb_deny.append(pat)
@@ -339,6 +344,7 @@ def build_module_settings(
 def collect_module_artifacts(
     selected: list[str],
     available: dict[str, dict[str, Any]],
+    harness_dir: str | None = None,
 ) -> tuple[dict[str, tuple[str, int, str]], list[str], dict[str, str]]:
     files: dict[str, tuple[str, int, str]] = {}
     runtime_dirs: list[str] = []
@@ -383,6 +389,27 @@ def collect_module_artifacts(
             with open(block_abs, encoding="utf-8") as fh:
                 raw_block = fh.read().replace("\r\n", "\n").strip() + "\n"
             claude_md_blocks[marker] = raw_block
+
+    if selected:
+        eff_harness = harness_dir
+        if eff_harness is None:
+            first_dir = available.get(selected[0], {}).get("_dir")
+            if isinstance(first_dir, str) and first_dir:
+                eff_harness = os.path.dirname(os.path.dirname(first_dir))
+            else:
+                eff_harness = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        runtime_hooks_dir = os.path.join(eff_harness, "core", "runtime", "hooks")
+        if os.path.isdir(runtime_hooks_dir):
+            for fn in sorted(os.listdir(runtime_hooks_dir)):
+                if not fn.endswith(".py") or fn.startswith("."):
+                    continue
+                src_abs = os.path.join(runtime_hooks_dir, fn)
+                if not os.path.isfile(src_abs):
+                    continue
+                dest_rel = f"hooks/{fn}"
+                if dest_rel in files:
+                    raise UsageError(f"duplicate file destination '{dest_rel}' across enabled modules")
+                files[dest_rel] = (src_abs, 0o644, sha256_file(src_abs))
 
     return files, runtime_dirs, claude_md_blocks
 
@@ -1136,7 +1163,9 @@ def cmd_apply(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     selected = resolve_modules(args.modules, available, manifest=old_manifest, for_check=False)
     base_path, base_hash, base_dict = _resolve_base(args.base)
 
-    new_files, runtime_dirs, claude_md_blocks = collect_module_artifacts(selected, available)
+    new_files, runtime_dirs, claude_md_blocks = collect_module_artifacts(
+        selected, available, harness_dir=harness_dir
+    )
     module_settings = build_module_settings(selected, available, protected, claude_dir)
 
     settings_path = os.path.join(claude_dir, "settings.json")
@@ -1190,7 +1219,9 @@ def cmd_apply(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     # Strip old harness ownership
     stripped = copy.deepcopy(live_settings)
     if isinstance(old_manifest, dict) and isinstance(old_manifest.get("owned_settings"), dict):
-        stripped = _strip_owned_layer(stripped, old_manifest["owned_settings"])
+        stripped = _strip_owned_layer(
+            stripped, old_manifest["owned_settings"], only_if_unchanged=not args.force
+        )
 
     if base_dict is not None:
         if isinstance(old_manifest, dict) and isinstance(old_manifest.get("owned_base"), dict):
@@ -1319,7 +1350,9 @@ def _compute_drift(
     selected = resolve_modules(modules_spec, available, manifest=old_manifest, for_check=True)
     base_path, base_hash, base_dict = _resolve_base(base_arg)
 
-    new_files, runtime_dirs, claude_md_blocks = collect_module_artifacts(selected, available)
+    new_files, runtime_dirs, claude_md_blocks = collect_module_artifacts(
+        selected, available, harness_dir=harness_dir
+    )
     module_settings = build_module_settings(selected, available, protected, claude_dir)
 
     drift_items: list[str] = []
@@ -1521,6 +1554,7 @@ def cmd_uninstall(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     removed_files: list[str] = []
     skipped_modified: list[str] = []
     removed_markers: list[str] = []
+    skipped_markers: list[str] = []
     purged_paths: list[str] = []
     claude_md_action = "unchanged"
     settings_action = "unchanged"
@@ -1548,6 +1582,7 @@ def cmd_uninstall(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             "removed_files": removed_files,
             "skipped_modified": skipped_modified,
             "removed_markers": removed_markers,
+            "skipped_markers": skipped_markers,
             "claude_md_action": claude_md_action,
             "settings_action": settings_action,
             "purged_paths": purged_paths,
@@ -1606,7 +1641,9 @@ def cmd_uninstall(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 raise
             settings_action = f"skipped invalid JSON ({exc})"
         else:
-            stripped = _strip_owned_layer(live_settings, manifest["owned_settings"])
+            stripped = _strip_owned_layer(
+                live_settings, manifest["owned_settings"], only_if_unchanged=not args.force
+            )
             if stripped != live_settings:
                 settings_action = "stripped_owned"
                 if not args.dry_run:
@@ -1615,6 +1652,12 @@ def cmd_uninstall(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                         json.dumps(stripped, indent=2, ensure_ascii=False) + "\n",
                         mode=0o600,
                     )
+            elif not args.force:
+                forced_stripped = _strip_owned_layer(
+                    live_settings, manifest["owned_settings"], only_if_unchanged=False
+                )
+                if forced_stripped != live_settings:
+                    settings_action = "preserved_modified"
 
     # Strip CLAUDE.md markers
     claude_md_path = os.path.join(claude_dir, "CLAUDE.md")
@@ -1624,8 +1667,20 @@ def cmd_uninstall(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             orig_md = fh.read().replace("\r\n", "\n")
         cur_md = orig_md
         for marker in sorted(markers):
-            if extract_marker_block(cur_md, marker) is not None:
-                removed_markers.append(marker)
+            live_block = extract_marker_block(cur_md, marker)
+            if live_block is None:
+                continue
+            expected_hash = markers.get(marker)
+            live_hash = sha256_bytes(live_block.encode("utf-8"))
+            if (
+                not args.force
+                and isinstance(expected_hash, str)
+                and expected_hash
+                and live_hash != expected_hash
+            ):
+                skipped_markers.append(marker)
+                continue
+            removed_markers.append(marker)
             cur_md = strip_marker_block(cur_md, marker)
         if removed_markers:
             if not cur_md.strip():
@@ -1636,6 +1691,8 @@ def cmd_uninstall(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 claude_md_action = "stripped_markers"
                 if not args.dry_run:
                     atomic_write_text(claude_md_path, cur_md.rstrip("\n") + "\n", mode=0o644)
+        elif skipped_markers:
+            claude_md_action = "preserved_modified"
 
     if not args.dry_run and os.path.lexists(manifest_path):
         os.unlink(manifest_path)
@@ -1663,6 +1720,7 @@ def cmd_uninstall(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "removed_files": removed_files,
         "skipped_modified": skipped_modified,
         "removed_markers": removed_markers,
+        "skipped_markers": skipped_markers,
         "claude_md_action": claude_md_action,
         "settings_action": settings_action,
         "purged_paths": purged_paths,

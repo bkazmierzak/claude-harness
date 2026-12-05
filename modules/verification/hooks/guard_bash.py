@@ -94,17 +94,37 @@ GIT_GREP_VAL_OPTS = frozenset(
     {"-e", "-f", "-m", "-A", "-B", "-C", "--threads", "--parent-basename"}
 )
 
+DANGEROUS_GIT_CONFIG_EXACT = frozenset(
+    {
+        "core.fsmonitor",
+        "core.sshcommand",
+        "core.hookspath",
+        "core.pager",
+        "credential.helper",
+        "diff.external",
+    }
+)
+DANGEROUS_GIT_CONFIG_PREFIXES = ("filter.", "alias.")
+GIT_REMOTE_EXEC_SUBS = frozenset({"push", "fetch", "pull", "clone", "ls-remote", "archive"})
+
 PROT_ALWAYS_PATTERN = (
     r"\.claude/settings(?:\.local)?\.json(?=$|[^A-Za-z0-9_.-])"
+    r"|\.claude/CLAUDE\.md(?=$|[^A-Za-z0-9_.-])"
     r"|\.claude/hooks(?:/|$|[^A-Za-z0-9_.-])"
+    r"|\.claude/agents(?:/|$|[^A-Za-z0-9_.-])"
+    r"|\.claude/skills(?:/|$|[^A-Za-z0-9_.-])"
+    r"|\.claude/verification-kit(?:/|$|[^A-Za-z0-9_.-])"
     r"|\.claude/verify-state(?:/|$|[^A-Za-z0-9_.-])"
+    r"|\.claude/\.claude-harness-manifest\.json(?=$|[^A-Za-z0-9_.-])"
+    r"|\.local/share/claude-harness(?:/|$|[^A-Za-z0-9_.-])"
+    r"|\.local/bin/claude-harness(?=$|[^A-Za-z0-9_.-])"
     r"|\.git/hooks(?:/|$|[^A-Za-z0-9_.-])"
 )
+VERIFY_STATE_RE = re.compile(r"(?:^|/)\.claude/verify-state(?:/|$|[^A-Za-z0-9_.-])", re.IGNORECASE)
 PROT_OPTIN_PATTERN = (
     r"(?:justfile|lefthook\.yml|sgconfig\.yml|ruff\.toml|pyrightconfig\.json|pytest\.ini"
     r"|\.basedpyright(?:/|$|[^A-Za-z0-9_.-])|scripts/hooks(?:/|$|[^A-Za-z0-9_.-])"
     r"|scripts/blind-diff-review\.sh|scripts/verify-selftest\.sh"
-    r"|\.claude/agents(?:/|$|[^A-Za-z0-9_.-])|\.claude/skills(?:/|$|[^A-Za-z0-9_.-])"
     r"|\.claude/verification\.lock|rules(?:/|$|[^A-Za-z0-9_.-]))"
 )
 PROT_ALWAYS_RE = re.compile(r"(?:^|/)" + PROT_ALWAYS_PATTERN, re.IGNORECASE)
@@ -263,11 +283,14 @@ def _tokenize_segments(prepared: str) -> list[list[str]]:
     return segments
 
 
+_GIT_TEXT_OPT_RE = re.compile(r"^-[A-Za-z]*m$")
+
 def _parse_segment(
     tokens: list[str],
-) -> tuple[list[str], list[str], list[str]]:
-    """Return (assignments, argv, write_redirect_targets) for one command segment."""
+) -> tuple[list[str], list[str], list[str], list[str]]:
+    """Return (assignments, argv, write_redirect_targets, path_redirect_targets) for one command segment."""
     write_targets: list[str] = []
+    path_redirect_targets: list[str] = []
     clean: list[str] = []
     i = 0
     n = len(tokens)
@@ -280,6 +303,12 @@ def _parse_segment(
         if tok in (">", ">>", ">|", "&>", "&>>", "<>", "<", "<<", "<<<", "<&", ">&"):
             if i + 1 < n:
                 target = tokens[i + 1]
+                if (
+                    tok in (">", ">>", ">|", "&>", "&>>", "<>", "<")
+                    and target not in ("/dev/null", "-")
+                    and not target.startswith("&")
+                ):
+                    path_redirect_targets.append(target)
                 if (
                     ">" in tok
                     and tok != ">&"
@@ -332,7 +361,7 @@ def _parse_segment(
             break
         idx = j
 
-    return assignments, clean[idx:], write_targets
+    return assignments, clean[idx:], write_targets, path_redirect_targets
 
 
 def _norm_path_token(tok: str) -> str:
@@ -355,6 +384,27 @@ def _is_protected_token(tok: str, optin: bool) -> bool:
     return bool(optin and PROT_OPTIN_RE.search(p))
 
 
+def _dangerous_git_config_key(raw: str) -> str | None:
+    key = raw.split("=", 1)[0].strip().lower()
+    if key in DANGEROUS_GIT_CONFIG_EXACT:
+        return key
+    for prefix in DANGEROUS_GIT_CONFIG_PREFIXES:
+        if key.startswith(prefix):
+            return key
+    return None
+
+
+def _is_git_remote_exec_flag(tok: str) -> bool:
+    if not tok.startswith("--"):
+        return False
+    opt_name = tok.split("=", 1)[0]
+    if opt_name in ("--exec", "--receive-pack", "--upload-pack"):
+        return True
+    if len(opt_name) >= 6 and "--receive-pack".startswith(opt_name):
+        return True
+    return len(opt_name) >= 8 and "--upload-pack".startswith(opt_name)
+
+
 def _check_assignments(assignments: list[str]) -> None:
     for item in assignments:
         if ENV_BYPASS_RE.match(item):
@@ -362,11 +412,16 @@ def _check_assignments(assignments: list[str]) -> None:
         if item.startswith("LEFTHOOK_EXCLUDE="):
             deny("LEFTHOOK_EXCLUDE skips git hook jobs.")
         name, _, val = item.partition("=")
-        if (
-            name in ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_KEY_0", "GIT_CONFIG_KEY_1")
-            and "core.hookspath" in val.lower()
-        ):
-            deny("changing core.hooksPath disables the git hooks.")
+        low_val = val.lower()
+        if name == "GIT_CONFIG_PARAMETERS" or re.fullmatch(r"GIT_CONFIG_KEY_\d+", name):
+            if "core.hookspath" in low_val:
+                deny("changing core.hooksPath disables the git hooks.")
+            for key in DANGEROUS_GIT_CONFIG_EXACT:
+                if key in low_val:
+                    deny(f"{name} setting '{key}' can execute arbitrary programs.")
+            for pfx in DANGEROUS_GIT_CONFIG_PREFIXES:
+                if pfx in low_val:
+                    deny(f"{name} setting '{pfx}*' can execute arbitrary programs.")
 
 
 def _split_git(argv: list[str]) -> tuple[list[tuple[str, str]], str | None, list[str]]:
@@ -433,15 +488,79 @@ def _check_hook_bypass_options(sub: str, args: list[str]) -> None:
         i += 1
 
 
+_GIT_MESSAGE_SUBCMDS = frozenset({"commit", "tag", "merge", "notes", "stash"})
+
+
+def _has_verify_state_git_arg(sub: str, args: list[str]) -> bool:
+    allow_msg_opt = sub in _GIT_MESSAGE_SUBCMDS
+    i = 0
+    saw_dd = False
+    while i < len(args):
+        tok = args[i]
+        if not saw_dd and tok == "--":
+            saw_dd = True
+            i += 1
+            continue
+        if allow_msg_opt and not saw_dd:
+            if tok in ("-m", "--message") or _GIT_TEXT_OPT_RE.match(tok):
+                i += 2
+                continue
+            if tok.startswith("--message=") or (tok.startswith("-m") and len(tok) > 2):
+                i += 1
+                continue
+        if VERIFY_STATE_RE.search(tok.replace("\\", "/")):
+            return True
+        i += 1
+    return False
+
+
 def _check_git(argv: list[str], optin: bool, history_blocked: bool) -> None:
     gopts, sub, args = _split_git(argv)
     for opt, val in gopts:
-        if opt in ("-c", "--config-env") and "core.hookspath" in val.lower():
-            deny("changing core.hooksPath disables the git hooks.")
+        if VERIFY_STATE_RE.search(opt.replace("\\", "/")) or VERIFY_STATE_RE.search(val.replace("\\", "/")):
+            deny("~/.claude/verify-state is host-only verification state and cannot be accessed.")
+        if opt in ("-c", "--config-env"):
+            key = _dangerous_git_config_key(val)
+            if key == "core.hookspath":
+                deny("changing core.hooksPath disables the git hooks.")
+            if key is not None:
+                deny(f"git {opt} setting '{key}' can execute arbitrary programs.")
     if sub is None:
         return
-    if sub == "config" and any("core.hookspath" in a.lower() for a in args):
-        deny("changing core.hooksPath disables the git hooks.")
+    if VERIFY_STATE_RE.search(sub.replace("\\", "/")) or _has_verify_state_git_arg(sub, args):
+        deny("~/.claude/verify-state is host-only verification state and cannot be accessed.")
+    if sub == "config":
+        is_readonly = any(
+            a
+            in (
+                "--get",
+                "--get-all",
+                "--get-regexp",
+                "--get-urlmatch",
+                "--get-color",
+                "--get-colorbool",
+                "--list",
+                "-l",
+            )
+            for a in args
+        ) or (bool(args) and args[0] in ("get", "list"))
+        has_mutating = any(
+            a in ("--add", "--replace-all", "--unset", "--unset-all", "set", "unset")
+            for a in args
+        )
+        if not is_readonly or has_mutating:
+            for a in args:
+                key = _dangerous_git_config_key(a)
+                if key == "core.hookspath":
+                    deny("changing core.hooksPath disables the git hooks.")
+                if key is not None:
+                    deny(f"git config mutating '{key}' can execute arbitrary programs.")
+    if sub in GIT_REMOTE_EXEC_SUBS:
+        for tok in args:
+            if tok == "--":
+                break
+            if _is_git_remote_exec_flag(tok):
+                deny(f"git {sub} '{tok}' overrides the remote helper program.")
     if sub in HOOK_GIT_SUBS:
         _check_hook_bypass_options(sub, args)
     if sub in GIT_WRITE_SUBS and any(_is_protected_token(a, optin) for a in args if a != "--"):
@@ -496,13 +615,19 @@ def _inline_scripts(argv: list[str]) -> list[str]:
 
 
 def _check_segment(tokens: list[str], optin: bool, history_blocked: bool, depth: int) -> None:
-    assignments, argv, write_targets = _parse_segment(tokens)
+    assignments, argv, write_targets, redirect_targets = _parse_segment(tokens)
     _check_assignments(assignments)
+    for target in redirect_targets:
+        if VERIFY_STATE_RE.search(target.replace("\\", "/")):
+            deny("~/.claude/verify-state is host-only verification state and cannot be accessed.")
     for target in write_targets:
         if _is_protected_token(target, optin):
             deny("redirection: " + OWNED)
     if not argv:
         return
+
+    if VERIFY_STATE_RE.search(argv[0].replace("\\", "/")):
+        deny("~/.claude/verify-state is host-only verification state and cannot be accessed.")
 
     base = os.path.basename(argv[0])
     stem = base.rstrip("0123456789.")
@@ -510,15 +635,19 @@ def _check_segment(tokens: list[str], optin: bool, history_blocked: bool, depth:
 
     if base == "git":
         _check_git(argv, optin, history_blocked)
-    elif base in WRITE_VERBS:
-        if any(_is_protected_token(a, optin) for a in args if not a.startswith("-")):
-            deny(OWNED)
-    elif (
-        base in ("sed", "perl")
-        and any(INPLACE_OPT_RE.match(a) for a in args)
-        and any(_is_protected_token(a, optin) for a in args if not a.startswith("-"))
-    ):
-        deny(f"{base} -i: " + OWNED)
+    else:
+        for tok in args:
+            if VERIFY_STATE_RE.search(tok.replace("\\", "/")):
+                deny("~/.claude/verify-state is host-only verification state and cannot be accessed.")
+        if base in WRITE_VERBS:
+            if any(_is_protected_token(a, optin) for a in args if not a.startswith("-")):
+                deny(OWNED)
+        elif (
+            base in ("sed", "perl")
+            and any(INPLACE_OPT_RE.match(a) for a in args)
+            and any(_is_protected_token(a, optin) for a in args if not a.startswith("-"))
+        ):
+            deny(f"{base} -i: " + OWNED)
 
     if stem in INTERPRETERS:
         for code in _inline_scripts(argv):
@@ -552,8 +681,15 @@ def _check_fallback_regex(flat: str, optin: bool) -> None:
     """Fail-safe fallback when unbalanced quotes prevent full shlex tokenization."""
     if re.search(r"(?:^|\s)--no-v(?:erify|erif|eri|er|e)?(?=\s|=|$)", flat):
         deny("--no-verify skips the git hooks. Fix the failing check instead of bypassing it.")
-    if "core.hookspath" in flat.lower() and "git" in flat:
-        deny("changing core.hooksPath disables the git hooks.")
+    low = flat.lower()
+    if "git" in low:
+        if "core.hookspath" in low:
+            deny("changing core.hooksPath disables the git hooks.")
+        for key in DANGEROUS_GIT_CONFIG_EXACT:
+            if key in low:
+                deny(f"git config setting '{key}' can execute arbitrary programs.")
+        if re.search(r"(?:^|\s)--(?:receive-pack|upload-pack|exec)(?:\s|=|$)", low):
+            deny("git remote helper override (--receive-pack/--upload-pack/--exec) is blocked.")
     if re.search(r"(?:^|[^A-Za-z0-9_])(?:LEFTHOOK|HUSKY)=[\"']?(?:0|false)", flat, re.IGNORECASE):
         deny("LEFTHOOK=0 / HUSKY=0 disables the git hooks. Fix the failing check instead.")
     norm = flat.replace("\\", "/")

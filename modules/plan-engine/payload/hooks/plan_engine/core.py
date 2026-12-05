@@ -5,11 +5,13 @@ from __future__ import annotations
 import datetime
 import fcntl
 import hashlib
+import importlib
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -17,6 +19,9 @@ from typing import Any, Dict, List, Optional, Tuple
 from . import ENGINE_VERSION
 
 HOOKS_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+_RUNTIME_HOOKS_DIR = os.path.normpath(
+    os.path.join(HOOKS_DIR, "..", "..", "..", "..", "core", "runtime", "hooks")
+)
 CLI_PATH = os.path.join(HOOKS_DIR, "ledger-cli.py")
 ACK_PATH = os.path.join(HOOKS_DIR, "ack-reanchor.sh")
 
@@ -29,6 +34,7 @@ META = "project-meta.json"
 NEEDS_REANCHOR = ".needs-reanchor"
 GATE_RETRIES = ".gate-retries.json"
 ALLOW_DIRTY = ".allow-dirty-compact"
+LAST_REMINDER_STATE = ".last-reminder-state.json"
 DIGEST = ".ledger-digest"
 LAST_GOOD = ".ledger.last-good.json"
 LOCK = ".lock"
@@ -413,6 +419,36 @@ def canonical(obj: Any) -> str:
 
 def ledger_digest(ledger: Dict[str, Any]) -> str:
     return sha256_text(canonical(ledger))
+
+
+def read_ledger_bytes(proj: Project) -> Optional[bytes]:
+    try:
+        with open(proj.path(LEDGER), "rb") as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
+def _load_runtime_module(name: str) -> Any:
+    if HOOKS_DIR not in sys.path:
+        sys.path.insert(0, HOOKS_DIR)
+    if os.path.isdir(_RUNTIME_HOOKS_DIR) and _RUNTIME_HOOKS_DIR not in sys.path:
+        sys.path.append(_RUNTIME_HOOKS_DIR)
+    return importlib.import_module(name)
+
+
+def harness_contain() -> Any:
+    try:
+        return _load_runtime_module("_harness_contain")
+    except ImportError:
+        return None
+
+
+def harness_state() -> Any:
+    try:
+        return _load_runtime_module("_harness_state")
+    except ImportError:
+        return None
 
 
 def load_ledger(proj: Project) -> Tuple[Optional[Dict[str, Any]], bool]:

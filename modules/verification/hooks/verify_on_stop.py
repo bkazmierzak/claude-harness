@@ -51,68 +51,38 @@ available, the hook blocks (exit 2) with instructions to run the checks via the 
 
 from __future__ import annotations
 
-import contextlib
-import ctypes
 import json
 import os
 import re
 import shutil
-import signal
 import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
 
 _HOOK_DIR = os.path.dirname(os.path.abspath(__file__))
+_RUNTIME_HOOKS_DIR = os.path.normpath(
+    os.path.join(_HOOK_DIR, "..", "..", "..", "core", "runtime", "hooks")
+)
+if os.path.isdir(_RUNTIME_HOOKS_DIR) and _RUNTIME_HOOKS_DIR not in sys.path:
+    sys.path.append(_RUNTIME_HOOKS_DIR)
 if _HOOK_DIR not in sys.path:
     sys.path.insert(0, _HOOK_DIR)
 
+import _harness_contain  # noqa: E402
 import _verify_state  # noqa: E402
+
+try:
+    import _harness_state
+except ImportError:
+    _harness_state = None  # type: ignore[assignment]
 
 DEFAULT_TIMEOUT_SECONDS = 110  # below the hook's 120 s timeout in settings.json
 TAIL_LINES = 40
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
-DENY_READ = (
-    "~/.ssh",
-    "~/.aws",
-    "~/.gnupg",
-    "~/.config/gh",
-    "~/.kube",
-    "~/.npmrc",
-    "~/.netrc",
-)
-ALLOW_WRITE = ("~/.cache/uv", "~/.npm", "~/.cache/huggingface")
-SANDBOX_CHECK_ERRORS = (OSError, AttributeError, ValueError)
-SETTINGS_ERRORS = (OSError, ValueError)
-SECRET_ENV_TOKENS = frozenset(
-    {
-        "TOKEN",
-        "SECRET",
-        "PASSWORD",
-        "PASSWD",
-        "PASSPHRASE",
-        "CREDENTIAL",
-        "CREDENTIALS",
-        "APIKEY",
-        "AUTH",
-        "COOKIE",
-    }
-)
-KEY_PREFIX_TOKENS = frozenset(
-    {
-        "API",
-        "ACCESS",
-        "PRIVATE",
-        "SECRET",
-        "SESSION",
-        "SIGNING",
-    }
-)
-SECRET_ENV_PREFIXES = ("AWS_", "AZURE_", "GCP_", "ANTHROPIC_", "OPENAI_")
-INHERIT_NOTE = (
-    "verify: checks ran inside the existing sandbox (nested sandbox-exec is not possible)"
-)
+DENY_READ = _harness_contain.DENY_READ
+ALLOW_WRITE = _harness_contain.ALLOW_WRITE_DEFAULT
+INHERIT_NOTE = _harness_contain.INHERIT_NOTE
 OPT_OUT_VALUES = {"0", "false", "no", "off"}
 PYTHON_MARKERS = ("pyproject.toml", "uv.lock", "setup.py", "setup.cfg")
 JS_MARKER = "package.json"
@@ -147,74 +117,29 @@ OPT_OUT_HINT = (
 )
 
 
-class ContainmentUnavailable(Exception):
-    """Raised when neither an outer sandbox nor sandbox-exec is available."""
+ContainmentUnavailable = _harness_contain.ContainmentUnavailable
+is_secret_env = _harness_contain.is_secret_env
+sanitized_env = _harness_contain.sanitized_env
+in_sandbox = _harness_contain.in_sandbox
+expand_home = _harness_contain.expand_home
+add_path_variants = _harness_contain.add_path_variants
+deny_read_paths = _harness_contain.deny_read_paths
 
 
-def is_secret_env(name: str) -> bool:
-    upper = name.upper()
-    if upper == "NETRC" or upper.startswith(SECRET_ENV_PREFIXES):
-        return True
-    tokens = [tok for tok in upper.split("_") if tok]
-    for index, tok in enumerate(tokens):
-        if tok in SECRET_ENV_TOKENS:
-            return True
-        if tok == "KEY" and index > 0 and tokens[index - 1] in KEY_PREFIX_TOKENS:
-            return True
-    return False
-
-
-def sanitized_env(extra: dict[str, str] | None = None) -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if not is_secret_env(k)}
-    if extra:
-        env.update(extra)
-    return env
-
-
-def in_sandbox() -> bool:
-    try:
-        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
-        fn = libc.sandbox_check
-        fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
-        fn.restype = ctypes.c_int
-        return int(fn(os.getpid(), None, 0)) == 1
-    except SANDBOX_CHECK_ERRORS:
-        return False
-
-
-def expand_home(raw: str, home: str) -> str:
-    if raw == "~":
-        return home
-    if raw.startswith("~/"):
-        return os.path.join(home, raw[2:])
-    return raw
-
-
-def add_path_variants(out: list[str], seen: set[str], raw: str) -> None:
-    for candidate in (os.path.abspath(raw), os.path.realpath(raw)):
-        if candidate not in seen:
-            seen.add(candidate)
-            out.append(candidate)
-
-
-def deny_read_paths(home: str) -> list[str]:
-    entries: list[str] = list(DENY_READ)
-    settings_path = Path(home) / ".claude" / "settings.json"
-    try:
-        data = json.loads(settings_path.read_text(encoding="utf-8"))
-    except SETTINGS_ERRORS:
-        data = None
-    if isinstance(data, dict):
-        sandbox = data.get("sandbox")
-        fs = sandbox.get("filesystem") if isinstance(sandbox, dict) else None
-        extra = fs.get("denyRead") if isinstance(fs, dict) else None
-        if isinstance(extra, list):
-            entries.extend(item for item in extra if isinstance(item, str) and item)
-    out: list[str] = []
-    seen: set[str] = set()
-    for entry in entries:
-        add_path_variants(out, seen, expand_home(entry, home))
-    return out
+def _resolve_git_common_dir(
+    root: str,
+    deadline: float | None = None,
+    budget: int = DEFAULT_TIMEOUT_SECONDS,
+) -> str | None:
+    args = ["git", *_harness_contain.SAFE_GIT_ARGS, "rev-parse", "--git-common-dir"]
+    timeout = remaining_budget(deadline, args, budget) if deadline is not None else 3.0
+    common = run(args, root, timeout=timeout)
+    if common.returncode != 0:
+        return None
+    raw_common = common.stdout.strip()
+    if not raw_common:
+        return None
+    return raw_common if os.path.isabs(raw_common) else os.path.join(root, raw_common)
 
 
 def allow_write_paths(
@@ -223,28 +148,8 @@ def allow_write_paths(
     deadline: float | None = None,
     budget: int = DEFAULT_TIMEOUT_SECONDS,
 ) -> list[str]:
-    out: list[str] = []
-    seen: set[str] = set()
-    add_path_variants(out, seen, root)
-    common = run(
-        ["git", "rev-parse", "--git-common-dir"],
-        root,
-        timeout=remaining_budget(deadline, ["git", "rev-parse", "--git-common-dir"], budget)
-        if deadline is not None
-        else 3.0,
-    )
-    if common.returncode == 0:
-        raw_common = common.stdout.strip()
-        if raw_common:
-            common_path = (
-                raw_common if os.path.isabs(raw_common) else os.path.join(root, raw_common)
-            )
-            add_path_variants(out, seen, common_path)
-    tmp = os.environ.get("TMPDIR") or tempfile.gettempdir()
-    add_path_variants(out, seen, tmp)
-    for entry in ALLOW_WRITE:
-        add_path_variants(out, seen, expand_home(entry, home))
-    return out
+    common_dir = _resolve_git_common_dir(root, deadline=deadline, budget=budget)
+    return _harness_contain.allow_write_paths(root, home, git_common_dir=common_dir)
 
 
 def sandbox_profile_args(
@@ -253,33 +158,8 @@ def sandbox_profile_args(
     deadline: float | None = None,
     budget: int = DEFAULT_TIMEOUT_SECONDS,
 ) -> list[str]:
-    params: list[str] = []
-    deny_clauses: list[str] = []
-    for index, path in enumerate(deny_read_paths(home)):
-        key = f"DR{index}"
-        params.extend(["-D", f"{key}={path}"])
-        deny_clauses.append(f'(subpath (param "{key}"))')
-    allow_clauses: list[str] = []
-    for index, path in enumerate(allow_write_paths(root, home, deadline=deadline, budget=budget)):
-        key = f"AW{index}"
-        params.extend(["-D", f"{key}={path}"])
-        allow_clauses.append(f'(subpath (param "{key}"))')
-    allow_clauses.extend(
-        [
-            '(literal "/dev/null")',
-            '(literal "/dev/zero")',
-            '(literal "/dev/tty")',
-            '(literal "/dev/dtracehelper")',
-            '(regex #"^/dev/fd/")',
-        ]
-    )
-    profile = (
-        "(version 1)(allow default)(deny network*)"
-        f"(deny file-read* {' '.join(deny_clauses)})"
-        "(deny file-write*)"
-        f"(allow file-write* {' '.join(allow_clauses)})"
-    )
-    return ["-p", profile, *params]
+    common_dir = _resolve_git_common_dir(root, deadline=deadline, budget=budget)
+    return _harness_contain.sandbox_profile_args(root, home, git_common_dir=common_dir)
 
 
 def contained(
@@ -292,21 +172,18 @@ def contained(
     deadline: float | None = None,
     budget: int = DEFAULT_TIMEOUT_SECONDS,
 ) -> subprocess.CompletedProcess[str]:
-    env = sanitized_env(extra_env)
-    if in_sandbox():
-        if noted is None or not noted:
-            print(INHERIT_NOTE, file=sys.stderr)
-            if noted is not None:
-                noted.append(True)
-        step_timeout = remaining_budget(deadline, args, budget) if deadline is not None else timeout
-        return run(args, cwd, timeout=step_timeout, env=env)
-    if os.path.isfile(SANDBOX_EXEC) and os.access(SANDBOX_EXEC, os.X_OK):
-        home = env.get("HOME") or os.path.expanduser("~")
-        sb_args = sandbox_profile_args(root, home, deadline=deadline, budget=budget)
-        step_timeout = remaining_budget(deadline, args, budget) if deadline is not None else timeout
-        cmd = [SANDBOX_EXEC, *sb_args, *args]
-        return run(cmd, cwd, timeout=step_timeout, env=env)
-    raise ContainmentUnavailable
+    step_timeout = remaining_budget(deadline, args, budget) if deadline is not None else timeout
+    home = (extra_env or {}).get("HOME") or os.environ.get("HOME") or os.path.expanduser("~")
+    return _harness_contain.run_contained(
+        args,
+        cwd=cwd,
+        root=root,
+        home=home,
+        timeout=step_timeout,
+        extra_env=extra_env,
+        noted=noted,
+        sandbox_exec=SANDBOX_EXEC,
+    )
 
 
 def containment_blocked_message(commands: list[str]) -> str:
@@ -326,28 +203,7 @@ def print_containment_blocked(commands: list[str]) -> int:
 def run(
     args: list[str], cwd: str, timeout: float = 3.0, env: dict[str, str] | None = None
 ) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.Popen(
-        args,
-        cwd=cwd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        errors="replace",
-        env=env,
-        start_new_session=True,
-    )
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            proc.kill()
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            proc.communicate(timeout=5)
-        raise
-    return subprocess.CompletedProcess(args, proc.returncode, stdout, stderr)
+    return _harness_contain.run_with_pgkill(args, cwd, timeout=timeout, env=env)
 
 
 def check_timeout() -> int:
@@ -441,7 +297,7 @@ def auto_verify_disabled(
 ) -> bool:
     if os.environ.get("CLAUDE_AUTO_VERIFY", "").strip().lower() in OPT_OUT_VALUES:
         return True
-    args = ["git", "config", "--bool", "--get", "claude.autoVerify"]
+    args = ["git", *_harness_contain.SAFE_GIT_ARGS, "config", "--bool", "--get", "claude.autoVerify"]
     timeout = remaining_budget(deadline, args, budget) if deadline is not None else 3.0
     cfg = run(args, root, timeout=timeout)
     return cfg.returncode == 0 and cfg.stdout.strip() == "false"
@@ -742,12 +598,27 @@ def _run_checks(
     paths: list[str],
     budget: int,
     deadline: float,
+    *,
+    home: str = "",
+    current_cf: str | None = None,
 ) -> tuple[int, str]:
     just = check_fast_runner(root, deadline=deadline, budget=budget)
     if just is None:
         if auto_verify_disabled(root, deadline=deadline, budget=budget):
             return 0, ""
         return run_fallback(root, budget, paths, deadline=deadline)
+
+    tree_fp = ""
+    cf_hash = current_cf or ""
+    if _harness_state is not None and home:
+        if not cf_hash:
+            cf_hash = _verify_state.compute_check_fast_hash(root)
+        tree_fp = _verify_state.compute_tree_fingerprint(root)
+        if tree_fp and tree_fp != "unavailable":
+            hit = _harness_state.lookup_check_pass(home, root, "just check-fast", tree_fp, cf_hash)
+            if hit is not None:
+                return 0, ""
+
     result = contained(
         [just, "check-fast"],
         root,
@@ -757,6 +628,13 @@ def _run_checks(
         budget=budget,
     )
     if result.returncode == 0:
+        if _harness_state is not None and home and tree_fp and tree_fp != "unavailable":
+            tree_fp_after = _verify_state.compute_tree_fingerprint(root)
+            if tree_fp_after == tree_fp:
+                out_sha = _verify_state.sha256_text((result.stdout or "") + (result.stderr or ""))
+                _harness_state.record_check_pass(
+                    home, root, "just check-fast", tree_fp, cf_hash, out_sha
+                )
         return 0, ""
     msg = f"Blocked completion: deterministic checks failed. Fix before finishing:\n{tail(result)}"
     return 2, msg
@@ -841,9 +719,18 @@ def _committed_changed_paths(
     if not head or head == start_head:
         return []
     args = (
-        ["git", "diff", "-z", "--name-only", f"{start_head}..{head}"]
+        ["git", *_harness_contain.SAFE_GIT_ARGS, "diff", "-z", "--name-only", f"{start_head}..{head}"]
         if start_head
-        else ["git", "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", head]
+        else [
+            "git",
+            *_harness_contain.SAFE_GIT_ARGS,
+            "diff-tree",
+            "--no-commit-id",
+            "--name-only",
+            "-r",
+            "-z",
+            head,
+        ]
     )
     res = run(args, root, timeout=remaining_budget(deadline, args, budget))
     if res.returncode != 0:
@@ -879,34 +766,51 @@ def main() -> int:
         return run(args, cwd, timeout=remaining_budget(deadline, args, budget))
 
     try:
-        top = d_run(["git", "rev-parse", "--show-toplevel"], start)
-        if top.returncode != 0:
+        if os.path.isdir(start) and os.path.lexists(os.path.join(start, ".git")):
+            root = os.path.realpath(start)
+        else:
+            top = d_run(["git", *_harness_contain.SAFE_GIT_ARGS, "rev-parse", "--show-toplevel"], start)
+            if top.returncode != 0:
+                return 0
+            root = top.stdout.strip()
+        if not root:
             return 0
-        root = top.stdout.strip()
         repo_root = root
-        status = d_run(["git", "status", "--porcelain", "-z", "--untracked-files=normal"], root)
-        if status.returncode != 0:
+        head, stash_count, dirty, paths, status_fp = _verify_state.git_status_and_meta(
+            root, run_fn=d_run
+        )
+        if not status_fp:
             return 0
-        dirty = bool(status.stdout.strip("\0\n "))
 
         if not session_id:
             if not dirty:
                 return 0
-            rc, msg = _run_checks(root, changed_paths(status.stdout), budget, deadline)
+            rc, msg = _run_checks(root, paths, budget, deadline, home=home)
             if rc != 0 and msg:
                 print(msg, file=sys.stderr)
             return rc
 
-        state = _verify_state.record_baseline(root, home, session_id, run_fn=d_run, force=False)
-        head, stash = _verify_state.git_head_and_stash(root, run_fn=d_run)
+        stash = _verify_state.git_stash_list(root, stash_count, run_fn=d_run)
+        state = _verify_state.record_baseline(
+            root, home, session_id, run_fn=d_run, force=False, head=head, stash=stash
+        )
         start_head = str(state.get("start_head") or "")
         start_stash = str(state.get("start_stash") or "")
-        state_key = f"{head}:{_verify_state.sha256_text(status.stdout)}:{stash}"
+        state_key = f"{head}:{status_fp}:{stash}"
 
         pinned_cf = state.get("check_fast_hash")
+        current_cf: str | None = None
         if isinstance(pinned_cf, str) and pinned_cf:
             current_cf = _verify_state.compute_check_fast_hash(root)
             if current_cf != pinned_cf:
+                cf_msg = (
+                    "Blocked completion: a justfile `check-fast` recipe was created during this "
+                    "session; ask the user to confirm the change or remove justfile."
+                    if pinned_cf == _verify_state.ABSENT_CHECK_FAST
+                    else "Blocked completion: the justfile `check-fast` recipe changed or was "
+                    "removed during this session; ask the user to confirm the change or "
+                    "restore justfile."
+                )
                 return _handle_block(
                     root,
                     home,
@@ -914,9 +818,7 @@ def main() -> int:
                     session_id,
                     stop_hook_active,
                     state_key,
-                    "Blocked completion: the justfile `check-fast` recipe changed or was "
-                    "removed during this session; ask the user to confirm the change or "
-                    "restore justfile.",
+                    cf_msg,
                 )
 
         head_moved = head != start_head
@@ -935,12 +837,12 @@ def main() -> int:
             _record_clean_pass(root, home, state, session_id, state_key, add_verified=False)
             return 0
 
-        paths = (
-            changed_paths(status.stdout)
+        check_paths = (
+            paths
             if dirty
             else _committed_changed_paths(root, start_head, head, deadline, budget)
         )
-        rc, msg = _run_checks(root, paths, budget, deadline)
+        rc, msg = _run_checks(root, check_paths, budget, deadline, home=home, current_cf=current_cf)
         if rc != 0:
             return _handle_block(root, home, state, session_id, stop_hook_active, state_key, msg)
         if stash_changed:

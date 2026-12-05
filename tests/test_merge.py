@@ -146,8 +146,8 @@ class TestModuleCountsAndProtectedPaths(BaseMergeTest):
             ("none", 0),
             ("python-hooks", 2),
             ("verification,verification-kit,python-hooks", 7),
-            ("plan-engine,python-hooks", 11),
-            ("verification,verification-kit,plan-engine,python-hooks", 16),
+            ("plan-engine,python-hooks", 12),
+            ("verification,verification-kit,plan-engine,python-hooks", 17),
         ]
         for mod_spec, expected_count in matrix:
             with self.subTest(mod_spec=mod_spec):
@@ -169,7 +169,7 @@ class TestModuleCountsAndProtectedPaths(BaseMergeTest):
         self.assertEqual(res.returncode, 0, res.stderr)
         settings = self.read_settings()
         pairs = _hook_pairs(settings)
-        self.assertEqual(len(pairs), 14)
+        self.assertEqual(len(pairs), 15)
 
         session_cmds = [c for ev, c in pairs if ev == "SessionStart"]
         prompt_cmds = [c for ev, c in pairs if ev == "UserPromptSubmit"]
@@ -184,14 +184,37 @@ class TestModuleCountsAndProtectedPaths(BaseMergeTest):
 
         deny = settings["permissions"]["deny"]
         self.assertEqual(len(deny), len(set(deny)))
+        self.assertEqual([r for r in deny if r.startswith("Write(")], [])
+        self.assertNotIn("Edit(~/.claude/plan-state/**)", deny)
         for pat in prot["edit_write_deny"]:
             self.assertIn(f"Edit({pat})", deny)
-            self.assertIn(f"Write({pat})", deny)
+        for pat in (
+            "~/.claude/.claude-harness-manifest.json",
+            "~/.local/share/claude-harness/**",
+            "~/.local/bin/claude-harness",
+        ):
+            self.assertIn(f"Edit({pat})", deny)
+
+        deny_read = settings["sandbox"]["filesystem"]["denyRead"]
+        for pat in prot.get("sandbox_deny_read", []):
+            self.assertIn(pat, deny_read)
+            clean = pat.rstrip("/")
+            self.assertIn(f"Read({clean})", deny)
+            self.assertIn(f"Read({clean}/**)", deny)
+        self.assertIn("~/.claude/verify-state", deny_read)
+        self.assertIn("Read(~/.claude/verify-state)", deny)
+        self.assertIn("Read(~/.claude/verify-state/**)", deny)
 
         self.assertEqual(
             settings["sandbox"]["filesystem"]["denyWrite"],
             prot["sandbox_deny_write"],
         )
+        for pat in (
+            "~/.claude/.claude-harness-manifest.json",
+            "~/.local/share/claude-harness",
+            "~/.local/bin/claude-harness",
+        ):
+            self.assertIn(pat, settings["sandbox"]["filesystem"]["denyWrite"])
         self.assertIn("~/.claude/plan-state", settings["sandbox"]["filesystem"]["allowWrite"])
 
 
@@ -332,7 +355,14 @@ class TestNonDestructiveOverlayAndBase(BaseMergeTest):
         self.assertEqual(self.read_settings()["model"], "base-v3")
 
     def test_base_overlapping_module_scalar_env_and_hook_precedence(self) -> None:
-        pip_cmd = 'python3 "$HOME/.claude/hooks/pip_guard.py"'
+        pip_cmd = (
+            r'[ ! -f "$HOME/.claude/hooks/pip_guard.py" ] && exit 0; _in=$(cat); '
+            r'case "$_in" in *[Pp][Ii][Pp]*|*[Uu][Vv]*|*[Cc][Oo][Nn][Dd][Aa]*|*[Pp][Yy][Tt][Hh][Oo][Nn]*|'
+            r'*[Pp][Yy][Pp][Yy]*|*[Pp][Oo][Ee][Tt][Rr][Yy]*|*[Pp][Dd][Mm]*|*[Rr][Yy][Ee]*|'
+            r'*[Hh][Aa][Tt][Cc][Hh]*|*[Mm][Aa][Mm][Bb][Aa]*|*easy_install*|*\\*) '
+            "printf '%s' "
+            r'"$_in" | exec python3 -I "$HOME/.claude/hooks/pip_guard.py" ;; *) exit 0 ;; esac'
+        )
         base_file = self.tmp_root / "settings.base.json"
         base_data = {
             "model": "base-custom",
@@ -510,7 +540,14 @@ class TestNonDestructiveOverlayAndBase(BaseMergeTest):
         )
 
     def test_module_layers_over_unmodified_base_hook_but_refuses_tampered_mod_hook_matching_base(self) -> None:
-        pip_cmd = 'python3 "$HOME/.claude/hooks/pip_guard.py"'
+        pip_cmd = (
+            r'[ ! -f "$HOME/.claude/hooks/pip_guard.py" ] && exit 0; _in=$(cat); '
+            r'case "$_in" in *[Pp][Ii][Pp]*|*[Uu][Vv]*|*[Cc][Oo][Nn][Dd][Aa]*|*[Pp][Yy][Tt][Hh][Oo][Nn]*|'
+            r'*[Pp][Yy][Pp][Yy]*|*[Pp][Oo][Ee][Tt][Rr][Yy]*|*[Pp][Dd][Mm]*|*[Rr][Yy][Ee]*|'
+            r'*[Hh][Aa][Tt][Cc][Hh]*|*[Mm][Aa][Mm][Bb][Aa]*|*easy_install*|*\\*) '
+            "printf '%s' "
+            r'"$_in" | exec python3 -I "$HOME/.claude/hooks/pip_guard.py" ;; *) exit 0 ;; esac'
+        )
         base_file = self.tmp_root / "pip.base.json"
         base_file.write_text(
             json.dumps(
@@ -631,8 +668,8 @@ class TestDropRefusalAndConflicts(BaseMergeTest):
         self.assertIsInstance(self.read_settings(), dict)
 
     def test_force_hook_override_matcher_changes_and_shared_group_preservation(self) -> None:
-        guard_cmd = 'python3 "$HOME/.claude/hooks/guard_bash.py"'
-        verify_cmd = 'python3 "$HOME/.claude/hooks/verify_session.py"'
+        guard_cmd = 'python3 -I "$HOME/.claude/hooks/guard_bash.py"'
+        verify_cmd = '[ ! -f "$HOME/.claude/hooks/verify_session.py" ] && exit 0; exec python3 -I "$HOME/.claude/hooks/verify_session.py"'
         self.claude_dir.mkdir(parents=True, exist_ok=True)
 
         # Case 1: Identical hook dict, matcher differs ("Edit" -> "Bash") AND matcher -> None ("Custom" -> None)
@@ -804,7 +841,7 @@ class TestDropRefusalAndConflicts(BaseMergeTest):
         self.assertEqual(post3["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"], 7)
 
     def test_owned_module_hook_live_edit_refuses_without_force_and_overwrites_with_force(self) -> None:
-        guard_cmd = 'python3 "$HOME/.claude/hooks/guard_bash.py"'
+        guard_cmd = 'python3 -I "$HOME/.claude/hooks/guard_bash.py"'
         res = _run_merge(
             ["apply", "--claude-dir", str(self.claude_dir), "--modules", "verification,verification-kit"],
             home_dir=self.home_dir,
@@ -941,8 +978,23 @@ class TestClaudeMdMarkers(BaseMergeTest):
         app_refuse = _run_merge(["apply", "--claude-dir", str(self.claude_dir)], home_dir=self.home_dir)
         self.assertEqual(app_refuse.returncode, 1)
 
-        # Uninstall strips only marker block, preserving user header
-        ures = _run_merge(["uninstall", "--claude-dir", str(self.claude_dir)], home_dir=self.home_dir)
+        # Uninstall without --force preserves modified marker blocks; --force strips only the block
+        ures_preserve = _run_merge(["uninstall", "--claude-dir", str(self.claude_dir)], home_dir=self.home_dir)
+        self.assertEqual(ures_preserve.returncode, 0, ures_preserve.stderr)
+        self.assertIn("Tampered header", md_path.read_text(encoding="utf-8"))
+
+        # Re-install with --force to re-create manifest, then uninstall --force strips marker keeping notes
+        self.assertEqual(
+            _run_merge(["apply", "--claude-dir", str(self.claude_dir), "--force"], home_dir=self.home_dir).returncode,
+            0,
+        )
+        md_path.write_text(
+            md_path.read_text(encoding="utf-8").replace("Multi-phase plan engine", "Tampered header"),
+            encoding="utf-8",
+        )
+        ures = _run_merge(
+            ["uninstall", "--claude-dir", str(self.claude_dir), "--force"], home_dir=self.home_dir
+        )
         self.assertEqual(ures.returncode, 0, ures.stderr)
         self.assertIn("User edited outside.", md_path.read_text(encoding="utf-8"))
         self.assertNotIn("plan-engine:begin", md_path.read_text(encoding="utf-8"))
@@ -1061,6 +1113,257 @@ class TestUninstallDryRunPurgeStatus(BaseMergeTest):
         self.assertEqual(ures2.returncode, 0, ures2.stderr)
         self.assertFalse((self.claude_dir / "verify-state").exists())
         self.assertFalse((self.claude_dir / "plan-state").exists())
+
+
+class TestPhase5LifecycleAndUpgrade(BaseMergeTest):
+    def test_bare_apply_preserves_manifest_selected_modules(self) -> None:
+        mods = "verification,verification-kit,python-hooks"
+        res1 = _run_merge(
+            ["apply", "--claude-dir", str(self.claude_dir), "--modules", mods],
+            home_dir=self.home_dir,
+        )
+        self.assertEqual(res1.returncode, 0, res1.stderr)
+        self.assertEqual(
+            self.read_manifest()["modules"],
+            ["verification", "verification-kit", "python-hooks"],
+        )
+
+        # Bare apply without --modules must preserve manifest["modules"], not reset to defaults
+        res2 = _run_merge(["apply", "--claude-dir", str(self.claude_dir)], home_dir=self.home_dir)
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        self.assertEqual(
+            self.read_manifest()["modules"],
+            ["verification", "verification-kit", "python-hooks"],
+        )
+        self.assertFalse((self.claude_dir / "hooks" / "ledger-cli.py").exists())
+        self.assertTrue((self.claude_dir / "hooks" / "pip_guard.py").is_file())
+
+    def test_v010_to_v020_upgrade_strips_legacy_write_and_plan_state_rules_without_force(self) -> None:
+        import hashlib
+
+        self.claude_dir.mkdir(parents=True, exist_ok=True)
+        legacy_patterns = [
+            "~/.claude/CLAUDE.md",
+            "~/.claude/settings.json",
+            "~/.claude/hooks/**",
+            "~/.claude/agents/**",
+            "~/.claude/skills/**",
+            "~/.claude/verification-kit/**",
+            "~/.claude/verify-state/**",
+            "~/.claude/plan-state/**",
+            "**/.claude/settings.json",
+            "**/.claude/settings.local.json",
+            "**/.git/hooks/**",
+            "**/.git/config",
+        ]
+        legacy_deny = ["Read(**/.env)", "Edit(~/.claude/settings.json)"]
+        for pat in legacy_patterns:
+            legacy_deny.append(f"Edit({pat})")
+            legacy_deny.append(f"Write({pat})")
+
+        legacy_hooks = {
+            "PreToolUse": [
+                {
+                    "matcher": "Bash",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": 'python3 "$HOME/.claude/hooks/guard_bash.py"',
+                            "timeout": 10,
+                            "onFailure": "block",
+                        }
+                    ],
+                },
+                {
+                    "matcher": "Bash",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": 'python3 "$HOME/.claude/hooks/pip_guard.py"',
+                            "timeout": 10,
+                        }
+                    ],
+                },
+            ]
+        }
+        v010_settings = {
+            "theme": "user-keep",
+            "env": {"CLAUDE_CODE_ENABLE_TODO_TOOLS": "1"},
+            "sandbox": {
+                "enabled": True,
+                "failIfUnavailable": False,
+                "allowUnsandboxedCommands": False,
+                "filesystem": {
+                    "denyRead": ["~/.ssh"],
+                    "denyWrite": ["~/.claude/hooks", "~/.claude/verify-state"],
+                    "allowWrite": ["~/.claude/plan-state"],
+                },
+            },
+            "permissions": {"deny": list(legacy_deny), "ask": ["Bash(git push *)"]},
+            "hooks": legacy_hooks,
+        }
+        (self.claude_dir / "settings.json").write_text(
+            json.dumps(v010_settings, indent=2), encoding="utf-8"
+        )
+        v010_block = "<!-- plan-engine:begin v1 -->\n## Multi-phase plan engine (global)\n- legacy block\n<!-- plan-engine:end -->\n"
+        (self.claude_dir / "CLAUDE.md").write_text(
+            "# User Header\n\n" + v010_block, encoding="utf-8"
+        )
+        block_sha = hashlib.sha256(v010_block.encode("utf-8")).hexdigest()
+        (self.claude_dir / "hooks").mkdir(parents=True, exist_ok=True)
+        (self.claude_dir / "hooks" / "guard_bash.py").write_text("# v0.1.0\n", encoding="utf-8")
+
+        v010_manifest = {
+            "schema": 1,
+            "version": "0.1.0",
+            "harness_ref": "v0.1.0",
+            "installed_at": "2026-12-01T00:00:00Z",
+            "modules": ["verification", "verification-kit", "plan-engine", "python-hooks"],
+            "base_path": None,
+            "base_hash": None,
+            "owned_files": {
+                "hooks/guard_bash.py": hashlib.sha256(b"# v0.1.0\n").hexdigest(),
+            },
+            "runtime_dirs": ["plan-state/active", "plan-state/projects"],
+            "claude_md_markers": {"plan-engine": block_sha},
+            "owned_settings": {
+                "env": {
+                    "CLAUDE_CODE_ENABLE_TODO_TOOLS": {"value": "1", "existed": False, "previous": None}
+                },
+                "scalars": {
+                    "sandbox.enabled": {"value": True, "existed": False, "previous": None},
+                    "sandbox.failIfUnavailable": {"value": False, "existed": False, "previous": None},
+                    "sandbox.allowUnsandboxedCommands": {"value": False, "existed": False, "previous": None},
+                },
+                "lists": {
+                    "permissions.deny": list(legacy_deny),
+                    "permissions.ask": ["Bash(git push *)"],
+                    "sandbox.filesystem.denyRead": ["~/.ssh"],
+                    "sandbox.filesystem.denyWrite": ["~/.claude/hooks", "~/.claude/verify-state"],
+                    "sandbox.filesystem.allowWrite": ["~/.claude/plan-state"],
+                },
+                "hooks": {
+                    "PreToolUse": [
+                        {
+                            "command": 'python3 "$HOME/.claude/hooks/guard_bash.py"',
+                            "matcher": "Bash",
+                            "hook": {
+                                "type": "command",
+                                "command": 'python3 "$HOME/.claude/hooks/guard_bash.py"',
+                                "timeout": 10,
+                                "onFailure": "block",
+                            },
+                            "existed": False,
+                        },
+                        {
+                            "command": 'python3 "$HOME/.claude/hooks/pip_guard.py"',
+                            "matcher": "Bash",
+                            "hook": {
+                                "type": "command",
+                                "command": 'python3 "$HOME/.claude/hooks/pip_guard.py"',
+                                "timeout": 10,
+                            },
+                            "existed": False,
+                        },
+                    ]
+                },
+            },
+            "owned_base": {"env": {}, "scalars": {}, "lists": {}, "hooks": {}},
+        }
+        (self.claude_dir / ".claude-harness-manifest.json").write_text(
+            json.dumps(v010_manifest, indent=2), encoding="utf-8"
+        )
+
+        # Upgrade without --force must succeed cleanly and strip all 0.1.0 Write(...) + plan-state Edit rules
+        res = _run_merge(["apply", "--claude-dir", str(self.claude_dir)], home_dir=self.home_dir)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        upgraded = self.read_settings()
+        self.assertEqual(upgraded["theme"], "user-keep")
+        deny = upgraded["permissions"]["deny"]
+        self.assertEqual([r for r in deny if r.startswith("Write(")], [])
+        self.assertNotIn("Edit(~/.claude/plan-state/**)", deny)
+        self.assertEqual(self.read_manifest()["version"], "0.2.0")
+        self.assertEqual(
+            self.read_manifest()["modules"],
+            ["verification", "verification-kit", "plan-engine", "python-hooks"],
+        )
+        self.assertIn("# User Header", (self.claude_dir / "CLAUDE.md").read_text(encoding="utf-8"))
+        self.assertEqual(
+            _run_merge(["check", "--claude-dir", str(self.claude_dir)], home_dir=self.home_dir).returncode,
+            0,
+        )
+
+    def test_uninstall_preserves_modified_claude_md_marker_and_settings_without_force(self) -> None:
+        res = _run_merge(["apply", "--claude-dir", str(self.claude_dir)], home_dir=self.home_dir)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+        # User edits inside CLAUDE.md marker block and modifies an owned hook + scalar
+        md_path = self.claude_dir / "CLAUDE.md"
+        md_path.write_text(
+            "# User Header\n\n"
+            + md_path.read_text(encoding="utf-8").replace(
+                "Multi-phase plan engine", "Custom Modified Plan Header"
+            ),
+            encoding="utf-8",
+        )
+        s = self.read_settings()
+        s["sandbox"]["enabled"] = False
+        for g in s["hooks"]["PreToolUse"]:
+            for h in g.get("hooks", []):
+                if "guard_bash.py" in h.get("command", ""):
+                    h["timeout"] = 777
+        (self.claude_dir / "settings.json").write_text(json.dumps(s, indent=2), encoding="utf-8")
+
+        # Uninstall without --force must preserve modified CLAUDE.md block AND modified owned settings
+        u1 = _run_merge(["uninstall", "--claude-dir", str(self.claude_dir), "--json"], home_dir=self.home_dir)
+        self.assertEqual(u1.returncode, 0, u1.stderr)
+        u1_data = json.loads(u1.stdout)
+        self.assertNotIn("plan-engine", u1_data["removed_markers"])
+        self.assertIn("plan-engine", u1_data["skipped_markers"])
+        self.assertEqual(u1_data["claude_md_action"], "preserved_modified")
+        self.assertEqual(u1_data["settings_action"], "stripped_owned")
+        self.assertIn("Custom Modified Plan Header", md_path.read_text(encoding="utf-8"))
+        after1 = self.read_settings()
+        self.assertFalse(after1["sandbox"]["enabled"])
+        guard_timeouts = [
+            h["timeout"]
+            for g in after1.get("hooks", {}).get("PreToolUse", [])
+            for h in g.get("hooks", [])
+            if "guard_bash.py" in h.get("command", "")
+        ]
+        self.assertEqual(guard_timeouts, [777])
+
+        # On a fresh install, --force strips user-modified CLAUDE.md block AND modified owned settings
+        (self.claude_dir / "settings.json").unlink()
+        md_path.unlink()
+        self.assertEqual(
+            _run_merge(["apply", "--claude-dir", str(self.claude_dir)], home_dir=self.home_dir).returncode,
+            0,
+        )
+        md_path.write_text(
+            "# User Header\n\n"
+            + md_path.read_text(encoding="utf-8").replace("Multi-phase plan engine", "Custom Force Test"),
+            encoding="utf-8",
+        )
+        s2 = self.read_settings()
+        s2["sandbox"]["enabled"] = False
+        for g in s2["hooks"]["PreToolUse"]:
+            for h in g.get("hooks", []):
+                if "guard_bash.py" in h.get("command", ""):
+                    h["timeout"] = 777
+        (self.claude_dir / "settings.json").write_text(json.dumps(s2, indent=2), encoding="utf-8")
+
+        u2 = _run_merge(
+            ["uninstall", "--claude-dir", str(self.claude_dir), "--force", "--json"],
+            home_dir=self.home_dir,
+        )
+        self.assertEqual(u2.returncode, 0, u2.stderr)
+        u2_data = json.loads(u2.stdout)
+        self.assertIn("plan-engine", u2_data["removed_markers"])
+        self.assertEqual(u2_data["claude_md_action"], "stripped_markers")
+        self.assertEqual(md_path.read_text(encoding="utf-8"), "# User Header\n")
+        self.assertNotIn("plan-engine:begin", md_path.read_text(encoding="utf-8"))
+        self.assertEqual(self.read_settings(), {})
 
 
 if __name__ == "__main__":

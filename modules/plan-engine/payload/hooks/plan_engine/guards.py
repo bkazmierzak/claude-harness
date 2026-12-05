@@ -139,36 +139,50 @@ def path_allowed(rel: str, patterns: Sequence[str]) -> bool:
     return False
 
 
-def protected_reason(abs_path: str, state_dir: Optional[str]) -> Optional[str]:
-    claude = os.path.join(home(), ".claude")
+def _protected_entries(state_dir: Optional[str]) -> Tuple[List[Tuple[str, str]], List[Tuple[str, str]], str]:
+    h = home()
+    claude = os.path.join(h, ".claude")
     dirs = [
         (plan_home(), "plan state (mutate it only through ledger-cli.py)"),
         (os.path.join(claude, "hooks"), "Claude Code hook scripts"),
-        (os.path.realpath(HOOKS_DIR), "plan-engine code"),
+        (HOOKS_DIR, "plan-engine code"),
         (os.path.join(claude, "skills", "plan-init"), "plan-engine skill"),
         (os.path.join(claude, "skills", "plan-triage"), "plan-engine skill"),
+        (os.path.join(claude, "verify-state"), "host-only verification state"),
+        (os.path.join(claude, "verification-kit"), "verification-kit templates"),
+        (os.path.join(h, ".local", "share", "claude-harness"), "claude-harness installation"),
     ]
     if state_dir:
-        dirs.insert(0, (os.path.realpath(state_dir), "plan state (mutate it only through ledger-cli.py)"))
+        dirs.insert(0, (state_dir, "plan state (mutate it only through ledger-cli.py)"))
+    files = [
+        (os.path.join(claude, "settings.json"), "global Claude Code settings"),
+        (os.path.join(claude, "CLAUDE.md"), "global Claude Code instructions"),
+        (os.path.join(claude, ".claude-harness-manifest.json"), "claude-harness install manifest"),
+        (os.path.join(h, ".local", "bin", "claude-harness"), "claude-harness CLI"),
+    ]
+    agents_dir = os.path.join(claude, "agents")
+    return dirs, files, agents_dir
+
+
+def protected_reason(abs_path: str, state_dir: Optional[str]) -> Optional[str]:
+    dirs, files, agents_dir = _protected_entries(state_dir)
     for base, what in dirs:
-        if under(abs_path, base):
+        if under(abs_path, base) or under(abs_path, os.path.realpath(base)):
             return what
-    if abs_path == os.path.join(claude, "settings.json"):
-        return "global Claude Code settings"
-    if fnmatch.fnmatchcase(abs_path, os.path.join(claude, "agents", "phase-*.md")):
-        return "plan-engine agent definition"
+    for fpath, what in files:
+        if abs_path == fpath or abs_path == os.path.realpath(fpath):
+            return what
+    for adir in (agents_dir, os.path.realpath(agents_dir)):
+        if fnmatch.fnmatchcase(abs_path, os.path.join(adir, "phase-*.md")):
+            return "plan-engine agent definition"
     return None
 
 
 def protected_roots(state_dir: Optional[str]) -> List[str]:
     """The paths protected_reason() protects, as real paths (for the agents/phase-*.md pattern,
     its directory). Deleting, moving or overwriting any ancestor of one of them destroys it too."""
-    claude = os.path.join(home(), ".claude")
-    roots = [plan_home(), os.path.join(claude, "hooks"), HOOKS_DIR,
-             os.path.join(claude, "skills", "plan-init"), os.path.join(claude, "skills", "plan-triage"),
-             os.path.join(claude, "settings.json"), os.path.join(claude, "agents")]
-    if state_dir:
-        roots.insert(0, state_dir)
+    dirs, files, agents_dir = _protected_entries(state_dir)
+    roots = [p for p, _ in dirs] + [p for p, _ in files] + [agents_dir]
     return [os.path.realpath(r) for r in roots]
 
 
@@ -668,6 +682,22 @@ def _symbolic_protected_matches(abs_pat: str) -> List[str]:
     return hits
 
 
+def _realpath_glob_prefix(abs_pat: str) -> str:
+    """Resolve symlinks (e.g. macOS /var -> /private/var) on the non-glob prefix of abs_pat."""
+    parts = abs_pat.split("/")
+    split_at = len(parts)
+    for idx, part in enumerate(parts):
+        if any(ch in part for ch in GLOB_CHARS):
+            split_at = idx
+            break
+    prefix = "/".join(parts[:split_at]) or "/"
+    real_prefix = os.path.realpath(prefix)
+    if split_at >= len(parts):
+        return real_prefix
+    suffix = "/".join(parts[split_at:])
+    return real_prefix.rstrip("/") + "/" + suffix
+
+
 def _glob_matches(word: str, kinds: str, cwd: str) -> List[str]:
     """What the shell's pathname expansion of word gives in cwd (quoted characters literal,
     [^...] read as [!...] like bash/zsh, ** recursive like zsh), as the shell would pass them."""
@@ -688,9 +718,7 @@ def _glob_matches(word: str, kinds: str, cwd: str) -> List[str]:
         matches = list(itertools.islice(glob.iglob(pattern, root_dir=cwd, recursive=True),
                                        GLOB_MATCH_LIMIT))
     except (OSError, ValueError, re.error):
-        return []
-    if matches:
-        return matches
+        matches = []
     if sym_pat is None:
         exp_home = os.path.expanduser("~")
         if pattern == exp_home or pattern.startswith(exp_home + "/"):
@@ -699,7 +727,11 @@ def _glob_matches(word: str, kinds: str, cwd: str) -> List[str]:
             sym_pat = pattern
         else:
             sym_pat = os.path.join(os.path.realpath(cwd), pattern)
-    return _symbolic_protected_matches(sym_pat)
+    sym_pat = _realpath_glob_prefix(sym_pat)
+    sym_matches = _symbolic_protected_matches(sym_pat)
+    if not sym_matches:
+        return matches
+    return list(dict.fromkeys(matches + sym_matches))
 
 
 def _extglob_candidates(word: str, kinds: str, cwd: str) -> List[str]:
@@ -711,18 +743,19 @@ def _extglob_candidates(word: str, kinds: str, cwd: str) -> List[str]:
     base = expand(dir_part) if dir_part else "."
     if not os.path.isabs(base):
         base = os.path.join(cwd, base)
+    real_base = os.path.realpath(base).rstrip("/")
+    prefix_s = real_base + "/"
+    sym: Set[str] = set()
+    for root in protected_roots(None):
+        if root.startswith(prefix_s):
+            child = root[len(prefix_s):].split("/", 1)[0]
+            if child:
+                sym.add(child)
     try:
-        names = sorted(os.listdir(base))[:GLOB_MATCH_LIMIT]
+        disk = sorted(set(os.listdir(base)) - sym)[:max(0, GLOB_MATCH_LIMIT - len(sym))]
     except OSError:
-        real_base = os.path.realpath(base).rstrip("/")
-        prefix_s = real_base + "/"
-        sym: Set[str] = set()
-        for root in protected_roots(None):
-            if root.startswith(prefix_s):
-                child = root[len(prefix_s):].split("/", 1)[0]
-                if child:
-                    sym.add(child)
-        names = sorted(sym)
+        disk = []
+    names = sorted(sym | set(disk))[:GLOB_MATCH_LIMIT]
     return [dir_part + name for name in names]
 
 
@@ -746,6 +779,7 @@ def shell_words(word: str, kinds: str, cwd: str) -> Optional[List[str]]:
 
 
 _PYTHON_RE = re.compile(r"python(\d+(\.\d+)*)?")
+_INTERP_WORD_RE = re.compile(r"\b(?:python|node|ruby|perl)(?:\d+(?:\.\d+)*)?\b")
 
 
 def _installed_paths(name: str) -> Set[str]:
@@ -882,14 +916,25 @@ def _program_positions(argv: Sequence[str]) -> List[int]:
                     j += 2 if w in _PY_VALUE_OPTS | _SHELL_VALUE_OPTS else 1
                     continue
                 letters = w[1:]
-                if "c" in letters or (not python and "e" in letters and base in ("node", "perl",
-                                                                                 "ruby")):
+                if python:
+                    handled_val = False
+                    for li, ch in enumerate(letters):
+                        if ch in ("W", "X"):
+                            j += 1 if li + 1 < len(letters) else 2
+                            handled_val = True
+                            break
+                        if ch == "c":
+                            return pos
+                        if ch == "m":
+                            if li + 1 == len(letters) and j + 1 < len(argv):
+                                pos.append(j + 1)
+                            return pos
+                    if not handled_val:
+                        j += 1
+                    continue
+                if "c" in letters or ("e" in letters and base in ("node", "perl", "ruby")):
                     return pos   # inline code, not a script (checked for markers on its own)
-                if python and "m" in letters:
-                    if letters.endswith("m") and j + 1 < len(argv):
-                        pos.append(j + 1)
-                    return pos
-                j += 2 if (w in _PY_VALUE_OPTS if python else w in _SHELL_VALUE_OPTS) else 1
+                j += 2 if w in _SHELL_VALUE_OPTS else 1
                 continue
             break   # the script operand (already recorded)
         if j < len(argv):
@@ -968,6 +1013,1094 @@ def command_may_record_verdict(argvs: Sequence[Sequence[str]], cwd: Optional[str
 
 _INPUT_REDIRECTS = frozenset({"<", "<<", "<<-", "<<<"})
 _OUTPUT_REDIRECTS = frozenset({">", ">>", "&>", "&>>", ">|"})
+
+
+SAFE_TICKET_PLUMBING = frozenset({
+    "cd", "pwd", "true", "false", "echo", "printf", "cat", "head", "tail", "wc", "jq", "test", "[", "ls",
+})
+_CLI_SUBCOMMANDS = (
+    "resolve-dir",
+    "status",
+    "detect-baseline",
+    "init",
+    "log-adr",
+    "mark-criterion",
+    "record-verdict",
+    "transition-phase",
+    "deactivate",
+    "ack-reanchor",
+    "link-task",
+    "log-event",
+    "run-checks",
+    "restore-ledger",
+    "hook",
+)
+_READONLY_TICKET_SUBS = frozenset({
+    "resolve-dir", "status", "detect-baseline", "run-checks", "log-event", "ack-reanchor",
+})
+_EXCLUSIVE_TICKET_SUBS = frozenset({"init", "deactivate", "restore-ledger", "record-verdict"})
+_SAFE_CLI_ARG_VARS = frozenset({"TMPDIR", "HOME", "PWD"})
+_MUTATING_CLI_SUBS = frozenset(_CLI_SUBCOMMANDS) - _READONLY_TICKET_SUBS
+
+
+def _has_split_var(cmd: str) -> bool:
+    """True if cmd has a `$NAME` (outside `'...'` / `$'...'`) split from following identifier chars
+    by quote boundaries (`""`, `''`, `$""`, `$''`, `"`+`"`/`'`/`$`) or `\\<newline>`, e.g.
+    `"$T""MPDIR"`, `"$T"''"MPDIR"`, `$T''MPDIR`, `$T""MPDIR`, `$T$''MPDIR`, or `$T\\\nMPDIR`."""
+    i, n = 0, len(cmd)
+    in_dq = False
+    while i < n:
+        c = cmd[i]
+        if not in_dq:
+            if c == "\\":
+                i += 2
+                continue
+            if cmd.startswith("$'", i):
+                dec = _ansi_c(cmd, i + 2)
+                i = n if dec is None else dec[1]
+                continue
+            if c == "'":
+                j = cmd.find("'", i + 1)
+                i = n if j == -1 else j + 1
+                continue
+            if c == '"':
+                in_dq = True
+                i += 1
+                continue
+        else:
+            if c == "\\":
+                i += 2
+                continue
+            if c == '"':
+                in_dq = False
+                i += 1
+                continue
+        if c == "$":
+            m = _NAME_RE.match(cmd, i + 1)
+            if m and m.group(0) not in _SAFE_CLI_ARG_VARS:
+                j = m.end()
+                cur_dq = in_dq
+                saw_split = False
+                while j < n:
+                    if cur_dq:
+                        if cmd.startswith("\\\n", j):
+                            j += 2
+                            saw_split = True
+                            continue
+                        if cmd[j] == '"':
+                            cur_dq = False
+                            j += 1
+                            saw_split = True
+                            continue
+                        break
+                    if cmd.startswith("\\\n", j):
+                        j += 2
+                        saw_split = True
+                        continue
+                    if cmd.startswith(("''", '""'), j):
+                        j += 2
+                        saw_split = True
+                        continue
+                    if cmd.startswith(("$''", '$""'), j):
+                        j += 3
+                        saw_split = True
+                        continue
+                    if cmd[j] == '"':
+                        cur_dq = True
+                        j += 1
+                        saw_split = True
+                        continue
+                    if cmd[j] == "'" and j + 1 < n:
+                        k = cmd.find("'", j + 1)
+                        if k != -1 and any(ch.isalnum() or ch == "_" for ch in cmd[j + 1:k]):
+                            return True
+                    break
+                if saw_split and j < n and (cmd[j].isalnum() or cmd[j] == "_"):
+                    return True
+        i += 1
+    return False
+
+
+def _expand_cli_arg(token: str, cwd: str) -> str:
+    val = expand(token)
+    tmp = os.environ.get("TMPDIR") or "/tmp"
+    for var, repl in (("${PWD}", cwd), ("$PWD", cwd), ("${TMPDIR}", tmp), ("$TMPDIR", tmp)):
+        val = val.replace(var, repl)
+    return val
+
+
+def _token_mentions_verify_state(w: str, cwds: Sequence[str], state_dir: Optional[str]) -> bool:
+    cands = [w]
+    if "=" in w:
+        cands.append(w.split("=", 1)[1])
+    vdir_real = os.path.realpath(os.path.join(home(), ".claude", "verify-state"))
+    for raw in cands:
+        if not raw:
+            continue
+        for c in cwds:
+            for cand in (raw, _expand_cli_arg(raw, c)):
+                norm = os.path.normpath(cand).replace("\\", "/")
+                if ".claude/verify-state" in cand.lower() or ".claude/verify-state" in norm.lower():
+                    return True
+                if not any(ch in cand for ch in "$`*?[\n"):
+                    try:
+                        real = os.path.realpath(cand if os.path.isabs(cand) else os.path.join(c, cand))
+                    except (OSError, ValueError):
+                        return True
+                    if under(real, vdir_real):
+                        return True
+                    if state_dir and ".claude/verify-state" in real.lower():
+                        return True
+    return False
+
+
+def _expand_safe_vars_with_kinds(w: str, k: str, cwd: str) -> Tuple[str, str]:
+    kinds = k or "u" * len(w)
+    out_w: List[str] = []
+    out_k: List[str] = []
+    i, n = 0, len(w)
+    tmp = os.environ.get("TMPDIR") or "/tmp"
+    vals = {"HOME": home(), "PWD": cwd, "TMPDIR": tmp}
+    while i < n:
+        c, q = w[i], kinds[i]
+        if c == "$" and q in "udl":
+            m = _NAME_RE.match(w, i + 1)
+            mb = _BRACED_NAME_RE.match(w, i + 1) if (not m and i + 1 < n and w[i + 1] == "{") else None
+            name = m.group(0) if m else (mb.group(1) if mb else None)
+            end = m.end() if m else (mb.end() if mb else i + 1)
+            if name in vals and set(kinds[i:end]) == {q}:
+                rep = vals[name]
+                out_w.append(rep)
+                out_k.append(("s" if q in "dl" else "u") * len(rep))
+                i = end
+                continue
+        out_w.append(c)
+        out_k.append(q)
+        i += 1
+    return "".join(out_w), "".join(out_k)
+
+
+def _has_disallowed_tilde(w: str, k: str) -> bool:
+    """True if an unquoted leading `~` is anything other than `~` or `~/...` (`~+`, `~-`, `~user`)."""
+    kinds = k or "u" * len(w)
+    if not w.startswith("~") or kinds[:1] != "u":
+        return False
+    return w != "~" and not w.startswith("~/")
+
+
+def _cli_token_has_disallowed_tilde(w: str, k: str) -> bool:
+    if _has_disallowed_tilde(w, k):
+        return True
+    if "=" in w:
+        eq = w.index("=")
+        return _has_disallowed_tilde(w[eq + 1:], k[eq + 1:] if len(k) == len(w) else "")
+    return False
+
+
+def _glob_or_brace_candidates(w: str, k: str, cwd: str) -> Optional[List[str]]:
+    ew, ek = _expand_safe_vars_with_kinds(w, k, cwd)
+    if not unquoted_chars(ew, ek, GLOB_META + EXTGLOB_META + "{}"):
+        return [ew]
+    try:
+        alts = brace_expand(ew, ek or "u" * len(ew))
+    except BraceLimit:
+        return None
+    out: List[str] = []
+    for aw, ak in alts:
+        if _has_disallowed_tilde(aw, ak):
+            return None
+        prefixes: List[Tuple[str, str]] = []
+        if unquoted_chars(aw, ak, GLOB_META + EXTGLOB_META):
+            for idx, ch in enumerate(aw):
+                if ch == "/" and idx > 0 and unquoted_chars(aw[:idx], ak[:idx], GLOB_META + EXTGLOB_META):
+                    prefixes.append((aw[:idx], ak[:idx]))
+        prefixes.append((aw, ak))
+        for pw, pk in prefixes:
+            expanded = shell_words(pw, pk, cwd)
+            if expanded is None:
+                return None
+            out.extend(expanded)
+    return out
+
+
+def _plumbing_arg_hits_protected(w: str, k: str, cwds: Sequence[str], state_dir: Optional[str]) -> bool:
+    if _has_disallowed_tilde(w, k):
+        return True
+    if _token_mentions_verify_state(w, cwds, state_dir):
+        return True
+    if any(_mentions_protected(w, c, state_dir) for c in cwds):
+        return True
+    if unquoted_chars(w, k, GLOB_META + EXTGLOB_META + "{}"):
+        for c in cwds:
+            cands = _glob_or_brace_candidates(w, k, c)
+            if cands is None:
+                return True
+            for cand in cands:
+                if (
+                    _has_disallowed_tilde(cand, "u" * len(cand))
+                    or _token_mentions_verify_state(cand, cwds, state_dir)
+                    or _mentions_protected(cand, c, state_dir)
+                ):
+                    return True
+    return False
+
+
+def _cli_glob_hits_verify_state(w: str, k: str, cwds: Sequence[str], state_dir: Optional[str]) -> bool:
+    parts: List[Tuple[str, str]] = [(w, k)]
+    if "=" in w:
+        eq_idx = w.index("=")
+        parts.append((w[eq_idx + 1:], k[eq_idx + 1:] if len(k) == len(w) else ""))
+    for pw, pk in parts:
+        if not pw or not unquoted_chars(pw, pk, GLOB_META + EXTGLOB_META + "{}"):
+            continue
+        for c in cwds:
+            cands = _glob_or_brace_candidates(pw, pk, c)
+            if cands is None:
+                return True
+            for cand in cands:
+                if _has_disallowed_tilde(cand, "u" * len(cand)) or _token_mentions_verify_state(
+                    cand, cwds, state_dir
+                ):
+                    return True
+    return False
+
+
+def _has_unsafe_cli_var(w: str, k: str) -> bool:
+    """True if CLI argument `w` (quoting kinds `k`) contains `.claude/verify-state` or any
+    shell expansion (`$`, backtick in `udl` quoting) other than simple `_SAFE_CLI_ARG_VARS`
+    references (`$TMPDIR`, `${TMPDIR}`, `$HOME`, `${HOME}`, `$PWD`, `${PWD}`)."""
+    if ".claude/verify-state" in w.lower():
+        return True
+    kinds = k or "u" * len(w)
+    i = 0
+    n = len(w)
+    while i < n:
+        c, q = w[i], kinds[i]
+        if q not in "udl":
+            i += 1
+            continue
+        if c == "`":
+            return True
+        if c == "$":
+            if i + 1 >= n:
+                return True
+            m = _NAME_RE.match(w, i + 1)
+            if m:
+                name, end = m.group(0), m.end()
+            elif w[i + 1] == "{":
+                mb = _BRACED_NAME_RE.match(w, i + 1)
+                if not mb:
+                    return True
+                name, end = mb.group(1), mb.end()
+            else:
+                return True
+            if name not in _SAFE_CLI_ARG_VARS:
+                return True
+            if set(kinds[i:end]) != {q}:
+                return True
+            if end < n and w[end] == "[":
+                return True
+            i = end
+            continue
+        i += 1
+    return False
+
+
+def _canonical_cli_subcmd(sub: Optional[str]) -> Optional[str]:
+    if not sub:
+        return None
+    if sub in _CLI_SUBCOMMANDS:
+        return sub
+    matches = [name for name in _CLI_SUBCOMMANDS if name.startswith(sub)]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _parse_transition_args(argv: Sequence[str]) -> Tuple[Optional[str], Optional[str]]:
+    """Return (phase_id, target_status) from a sanctioned transition-phase argv."""
+    idx = 1 if argv else 0
+    if argv and _PYTHON_RE.fullmatch(argv[0]):
+        idx = 2
+    # Skip --cwd before subcommand and the subcommand word itself.
+    while idx < len(argv):
+        tok = argv[idx]
+        if not tok.startswith("-"):
+            idx += 1
+            break
+        name, eq, _ = tok.partition("=")
+        if len(name) >= 3 and "--cwd".startswith(name):
+            idx += 1 if eq else 2
+            continue
+        idx += 1
+    phase_id: Optional[str] = None
+    target_status: Optional[str] = None
+    saw_unknown_flag = False
+    while idx < len(argv):
+        tok = argv[idx]
+        if tok == "--":
+            saw_unknown_flag = True
+            break
+        if not tok.startswith("-"):
+            if phase_id is None:
+                phase_id = tok
+            idx += 1
+            continue
+        name, eq, val = tok.partition("=")
+        if len(name) >= 3 and "--status".startswith(name):
+            if eq:
+                target_status = val
+                idx += 1
+            elif idx + 1 < len(argv):
+                target_status = argv[idx + 1]
+                idx += 2
+            else:
+                target_status = "completed"  # fail closed if ambiguous trailing flag
+                idx += 1
+            continue
+        if (len(name) >= 3 and "--cwd".startswith(name)) or (len(name) >= 3 and "--reason".startswith(name)):
+            idx += 1 if eq else 2
+            continue
+        if name in ("-h", "--help"):
+            idx += 1
+            continue
+        saw_unknown_flag = True
+        idx += 1
+    if saw_unknown_flag or (isinstance(target_status, str) and target_status.startswith("comp")):
+        target_status = "completed"
+    return phase_id, target_status
+
+
+def ledger_cli_ticket_info(
+    cmd: str,
+    cwd: str,
+    state_dir: Optional[str],
+    agent_type: str = "",
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """Return (subcmd, transition_target_status, transition_phase) if `cmd` is eligible for a host HMAC ticket.
+
+    Only approves commands containing at least one sanctioned ledger-cli.py / ack-reanchor.sh call
+    and at most harmless plumbing commands (cd/pwd/echo/printf/cat/head/tail/wc/jq/test/[/ls).
+    Rejects substitutions, subshells, assignments/wrappers, non-/dev/null output redirects,
+    mixed mutating+restore/init/deactivate commands, and arbitrary scripts or interpreters.
+    """
+    if not isinstance(cmd, str) or not cmd.strip() or "\0" in cmd:
+        return None, None, None
+    if any(m in cmd for m in ("$(", "`", "<(", ">(")):
+        try:
+            _t, inners = substitutions(cmd, 0, lenient=True)
+        except ValueError:
+            return None, None, None
+        if inners:
+            return None, None, None
+
+    readings: List[Tuple[str, Optional[str], Optional[str]]] = []
+    for comments in (True, False):
+        lexed = lex(cmd, comments=comments)
+        if lexed is None or lexed.ansi_ambiguous:
+            return None, None, None
+        if _has_split_var(lexed.exec_text):
+            return None, None, None
+        if any(not quoted and ("$" in body or "`" in body) for _d, quoted, body in lexed.heredocs):
+            return None, None, None
+        if any(t.punct and t.value in ("(", ")", "&") for t in lexed.toks):
+            return None, None, None
+        segs = segments(lexed.toks)
+        if not segs:
+            return None, None, None
+
+        cur_cwds: List[str] = [cwd]
+        cli_calls: List[Tuple[str, List[str]]] = []
+        for seg in segs:
+            if seg.assignments or seg.wrappers or not seg.argv:
+                return None, None, None
+            for (op, target), k in zip(seg.redirects, seg.redirect_kinds):
+                if not target or any(c in "$`" and q in "udl" for c, q in zip(target, k)):
+                    return None, None, None
+                if op in _INPUT_REDIRECTS:
+                    if _plumbing_arg_hits_protected(target, k, cur_cwds, state_dir):
+                        return None, None, None
+                    continue
+                if op in (">&", "<&") and (target.isdigit() or target == "-"):
+                    continue
+                if op in _OUTPUT_REDIRECTS and target == "/dev/null":
+                    continue
+                return None, None, None
+
+            kind = sanctioned(seg.argv)
+            if kind is not None:
+                script = 1 if (_PYTHON_RE.fullmatch(seg.argv[0])
+                               or seg.argv[0] in ("bash", "sh", "zsh")) else 0
+                for i, (w, k) in enumerate(zip(seg.argv, seg.argv_kinds)):
+                    if i != script and _has_unsafe_cli_var(w, k):
+                        return None, None, None
+                    if i != script and _cli_token_has_disallowed_tilde(w, k):
+                        return None, None, None
+                    if _token_mentions_verify_state(w, cur_cwds, state_dir):
+                        return None, None, None
+                    if i != script and _cli_glob_hits_verify_state(w, k, cur_cwds, state_dir):
+                        return None, None, None
+                if kind[0] == "cli":
+                    sub = _canonical_cli_subcmd(kind[1])
+                    if sub is None or sub == "hook":
+                        return None, None, None
+                    if sub == "record-verdict" and agent_type != "phase-verifier":
+                        return None, None, None
+                    cli_calls.append((sub, seg.argv))
+                else:
+                    cli_calls.append(("ack-reanchor", seg.argv))
+                continue
+
+            cmd_word = seg.argv[0]
+            cmd_kind = seg.argv_kinds[0] if seg.argv_kinds else ""
+            if any(c in "$`" and q in "udl" for c, q in zip(cmd_word, cmd_kind)):
+                return None, None, None
+            if "/" in cmd_word or cmd_word not in SAFE_TICKET_PLUMBING:
+                return None, None, None
+            if cmd_word == "cd":
+                if len(seg.argv) > 2:
+                    return None, None, None
+                if len(seg.argv) == 1:
+                    h_dir = os.path.realpath(home())
+                    if h_dir not in cur_cwds:
+                        cur_cwds.append(h_dir)
+                elif len(seg.argv) == 2:
+                    arg = seg.argv[1]
+                    arg_k = seg.argv_kinds[1] if len(seg.argv_kinds) > 1 else "u" * len(arg)
+                    if arg.startswith(("-", "+")) or "[" in arg or _has_unsafe_cli_var(arg, arg_k):
+                        return None, None, None
+                    if _plumbing_arg_hits_protected(arg, arg_k, cur_cwds, state_dir):
+                        return None, None, None
+                    if unquoted_chars(arg, arg_k, GLOB_META + EXTGLOB_META + "{}"):
+                        return None, None, None
+                    for c in list(cur_cwds):
+                        exp_cd = _expand_cli_arg(arg, c)
+                        if any(ch in exp_cd for ch in "$`*?[{}\n"):
+                            return None, None, None
+                        cand_c = os.path.realpath(exp_cd if os.path.isabs(exp_cd) else os.path.join(c, exp_cd))
+                        if cand_c not in cur_cwds:
+                            cur_cwds.append(cand_c)
+            else:
+                if cmd_word == "printf":
+                    p_argv = (
+                        [cmd_word, *seg.argv[2:]]
+                        if len(seg.argv) >= 2 and seg.argv[1] == "--"
+                        else seg.argv
+                    )
+                    if _printf_policy(p_argv) is not None:
+                        return None, None, None
+                elif cmd_word in ("test", "["):
+                    if _test_policy(seg.argv) is not None:
+                        return None, None, None
+                for w, k in zip(seg.argv[1:], seg.argv_kinds[1:]):
+                    if any(c in "$`" and q in "udl" for c, q in zip(w, k)):
+                        return None, None, None
+                    if _plumbing_arg_hits_protected(w, k, cur_cwds, state_dir):
+                        return None, None, None
+
+        if not cli_calls:
+            return None, None, None
+        if any(s in _EXCLUSIVE_TICKET_SUBS for s, _ in cli_calls) and len(cli_calls) > 1:
+            # Do not combine lifecycle/verdict operations with other CLI calls.
+            return None, None, None
+        mutating = [(s, argv) for s, argv in cli_calls if s not in _READONLY_TICKET_SUBS]
+        transitions = [_parse_transition_args(argv) for s, argv in mutating if s == "transition-phase"]
+        if any(st == "completed" for _ph, st in transitions):
+            if len(mutating) > 1:
+                return None, None, None
+            t_phase, t_status = transitions[0]
+            readings.append(("transition-phase", t_status, t_phase))
+        elif len(mutating) == 1:
+            chosen_sub, _chosen_argv = mutating[0]
+            t_phase, t_status = transitions[0] if transitions else (None, None)
+            readings.append((chosen_sub, t_status, t_phase))
+        elif len(mutating) > 1:
+            t_phase, t_status = transitions[-1] if transitions else (None, None)
+            readings.append(("chained", t_status, t_phase))
+        else:
+            chosen_sub, _chosen_argv = cli_calls[-1]
+            readings.append((chosen_sub, None, None))
+
+    if readings[0] != readings[1]:
+        return None, None, None
+    return readings[0]
+
+
+def ledger_cli_ticket_subcmd(
+    cmd: str,
+    cwd: str,
+    state_dir: Optional[str],
+    agent_type: str = "",
+) -> Optional[str]:
+    sub, _target, _phase = ledger_cli_ticket_info(cmd, cwd, state_dir, agent_type)
+    return sub
+
+
+_SIMPLE_LAUNCHERS = {
+    "stdbuf": "ioe",
+    "ionice": "cnpPu",
+    "taskset": "c",
+    "setsid": "",
+    "caffeinate": "tw",
+    "watch": "nd",
+    "strace": "eops",
+    "ltrace": "eops",
+}
+_SIMPLE_LAUNCHER_LONG_VALS = frozenset({
+    "--input", "--output", "--error", "--class", "--classdata", "--interval",
+})
+
+
+def _skip_cli_launcher_opts(
+    out_a: List[str],
+    out_u: List[bool],
+    short_val_opts: str,
+    long_val_opts: FrozenSet[str],
+) -> None:
+    while out_a and not out_u[0]:
+        v = out_a[0]
+        if v == "--":
+            out_a.pop(0)
+            out_u.pop(0)
+            return
+        if not v.startswith("-") or v == "-":
+            return
+        if v.startswith("--"):
+            pop_cnt = 2 if ("=" not in v and v in long_val_opts and len(out_a) > 1) else 1
+        else:
+            takes_next = False
+            for c_idx, ch in enumerate(v[1:]):
+                if ch in short_val_opts:
+                    if c_idx == len(v) - 2:
+                        takes_next = True
+                    break
+            pop_cnt = 2 if (takes_next and len(out_a) > 1) else 1
+        for _ in range(pop_cnt):
+            out_a.pop(0)
+            out_u.pop(0)
+
+
+def _strip_cli_wrappers(argv: Sequence[str], unk: Sequence[bool]) -> Tuple[List[str], List[bool]]:
+    out_a = list(argv)
+    out_u = list(unk)
+    while out_a and not out_u[0]:
+        base = os.path.basename(out_a[0])
+        if base in WRAPPERS:
+            out_a.pop(0)
+            out_u.pop(0)
+            while out_a and not out_u[0]:
+                w = out_a[0]
+                if w == "--":
+                    out_a.pop(0)
+                    out_u.pop(0)
+                    break
+                if w in ("-u", "-C", "-n", "-g", "-p"):
+                    out_a.pop(0)
+                    out_u.pop(0)
+                    if out_a:
+                        out_a.pop(0)
+                        out_u.pop(0)
+                    continue
+                if w.startswith("-") or "=" in w:
+                    out_a.pop(0)
+                    out_u.pop(0)
+                    continue
+                break
+            continue
+        if base in ("timeout", "gtimeout"):
+            out_a.pop(0)
+            out_u.pop(0)
+            _skip_cli_launcher_opts(out_a, out_u, "ks", frozenset({"--kill-after", "--signal"}))
+            if out_a and not out_u[0] and re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", out_a[0]):
+                out_a.pop(0)
+                out_u.pop(0)
+            continue
+        if base in _SIMPLE_LAUNCHERS:
+            out_a.pop(0)
+            out_u.pop(0)
+            _skip_cli_launcher_opts(out_a, out_u, _SIMPLE_LAUNCHERS[base], _SIMPLE_LAUNCHER_LONG_VALS)
+            continue
+        break
+    return out_a, out_u
+
+
+def _cli_args_may_mutate(
+    rest: Sequence[str], rest_unk: Sequence[bool], *, from_input: bool = False
+) -> bool:
+    i = 0
+    while i < len(rest):
+        if rest_unk[i]:
+            return True
+        t = rest[i]
+        if t == "--":
+            i += 1
+            continue
+        if not t.startswith("-"):
+            canon = _canonical_cli_subcmd(t)
+            if canon is not None:
+                return canon not in _READONLY_TICKET_SUBS
+            return any(m.startswith(t) for m in _MUTATING_CLI_SUBS)
+        name, eq, _v = t.partition("=")
+        if len(name) >= 3 and "--cwd".startswith(name):
+            i += 1 if eq else 2
+            continue
+        if name in ("-h", "--help"):
+            return False
+        return False
+    return from_input
+
+
+def _is_cli_target_word(w: str, cwds: Sequence[Optional[str]]) -> bool:
+    if not w or "\0" in w:
+        return False
+    if _is_installed(w, "ledger-cli.py") or os.path.basename(w) == "ledger-cli.py":
+        return True
+    installed = _installed_paths("ledger-cli.py")
+    for c in cwds:
+        if c is None:
+            continue
+        try:
+            if resolve(w, c) in installed:
+                return True
+        except (OSError, ValueError):
+            return True
+    return False
+
+
+def _candidate_argvs(
+    seg: Segment, env: Env, cwds: Sequence[Optional[str]]
+) -> List[Tuple[List[str], List[bool]]]:
+    words = seg.wrappers + seg.argv
+    kinds = (seg.wrapper_kinds or [""] * len(seg.wrappers)) + (seg.argv_kinds or [""] * len(seg.argv))
+    per_word: List[List[Tuple[List[str], List[bool]]]] = []
+    for w, k in zip(words, kinds):
+        wk = k or "u" * len(w)
+        if SUBST_WORD in w:
+            per_word.append([([w.replace(SUBST_WORD, "$(...)")], [True])])
+            continue
+        exp = _param_expand(w, wk, env, cwds)
+        if exp is None:
+            per_word.append([([w], [True])])
+            continue
+        opts: List[Tuple[List[str], List[bool]]] = []
+        non_empty = [(v, vk) for v, vk in exp if v != ""]
+        items = non_empty if non_empty else exp[:1]
+        for v, vk in items:
+            if not v:
+                if set(wk) - {"u"}:
+                    opts.append(([""], [False]))
+                continue
+            if any(ch in " \t\n" and vkc == "x" for ch, vkc in zip(v, vk)):
+                parts = v.split()
+                if parts:
+                    opts.append((parts, [False] * len(parts)))
+            opts.append(([v], [False]))
+        if not opts:
+            opts.append(([], []))
+        dedup: List[Tuple[List[str], List[bool]]] = []
+        seen: Set[Tuple[Tuple[str, ...], Tuple[bool, ...]]] = set()
+        for vs, us in opts:
+            key = (tuple(vs), tuple(us))
+            if key not in seen:
+                seen.add(key)
+                dedup.append((vs, us))
+        per_word.append(dedup)
+    if not per_word:
+        return []
+    combos: List[Tuple[List[str], List[bool]]] = [([], [])]
+    for opts in per_word:
+        nxt: List[Tuple[List[str], List[bool]]] = []
+        for a_vs, a_us in combos:
+            for o_vs, o_us in opts:
+                nxt.append((a_vs + o_vs, a_us + o_us))
+                if len(nxt) >= 64:
+                    break
+            if len(nxt) >= 64:
+                break
+        combos = nxt
+    return combos
+
+
+def _text_has_cli_marker(text: str) -> bool:
+    return any(m in text for m in _CLI_MARKERS)
+
+
+def _is_direct_readonly_sanctioned_cli(argv: Sequence[str], unk: Sequence[bool]) -> bool:
+    if len(argv) >= 1 and unk[0]:
+        return False
+    if len(argv) >= 2 and unk[1]:
+        return False
+    kind = sanctioned(list(argv))
+    if kind is None:
+        return False
+    if kind[0] == "ack":
+        return True
+    base0 = os.path.basename(argv[0])
+    script = 1 if (_PYTHON_RE.fullmatch(base0) or base0 in SHELLS) else 0
+    return not _cli_args_may_mutate(argv[script + 1:], unk[script + 1:], from_input=False)
+
+
+def _scan_shell_c(
+    shell_name: str,
+    tokens: Sequence[str],
+    is_unk: Sequence[bool],
+    start: int,
+    *,
+    stop_on_unk: bool,
+) -> Tuple[int, bool, bool]:
+    """Scan POSIX/bash/zsh/ksh options after a shell command; return (operand_idx, saw_c, saw_unk)."""
+    j = start
+    saw_c = False
+    saw_unk = False
+    n = len(tokens)
+    while j < n:
+        if is_unk[j]:
+            saw_unk = True
+            if stop_on_unk:
+                break
+            j += 1
+            continue
+        x = tokens[j]
+        if x in ("--rcfile", "--init-file"):
+            j += 2
+            continue
+        if x in ("--", "-"):
+            j += 1
+            break
+        if x == "+":
+            j += 1
+            continue
+        if x.startswith("--"):
+            j += 1
+            continue
+        if len(x) > 1 and x[0] in "-+":
+            extra = 0
+            if shell_name in ("zsh", "ksh", "mksh"):
+                for ci, ch in enumerate(x[1:]):
+                    if ch == "c":
+                        saw_c = True
+                    elif ch == "o":
+                        if ci == len(x) - 2:
+                            extra += 1
+                        else:
+                            break
+            else:
+                for ch in x[1:]:
+                    if ch == "c":
+                        saw_c = True
+                    elif ch in ("o", "O"):
+                        extra += 1
+            j += 1 + extra
+            continue
+        break
+    return j, saw_c, saw_unk
+
+
+def _argv_invokes_mutating_cli(
+    argv: List[str],
+    unk: List[bool],
+    cwds: List[Optional[str]],
+    state_dir: Optional[str],
+    depth: int,
+    has_cli_marker: bool = False,
+) -> bool:
+    argv, unk = _strip_cli_wrappers(argv, unk)
+    if not argv:
+        return False
+    if _is_direct_readonly_sanctioned_cli(argv, unk):
+        return False
+    base = os.path.basename(argv[0]) if not unk[0] else ""
+    pos = _program_positions(argv)
+    if base not in DATA_ONLY_CMDS and has_cli_marker and any(
+        not unk[i] and os.path.basename(w) in _ARGS_FROM_INPUT for i, w in enumerate(argv)
+    ):
+        return True
+    if base not in DATA_ONLY_CMDS:
+        for i in range(len(argv)):
+            if unk[i]:
+                continue
+            name = os.path.basename(argv[i])
+            if name == "eval":
+                if all(not u for u in unk[i + 1:]):
+                    code = " ".join(argv[i + 1:])
+                    if depth >= CHECK_BASH_MAX_DEPTH:
+                        if has_cli_marker or _text_has_cli_marker(code):
+                            return True
+                    elif _mentions_mutating_cli_text(
+                        code, cwds, state_dir, depth + 1, has_cli_marker
+                    ):
+                        return True
+                elif has_cli_marker:
+                    return True
+                continue
+            if name in SHELLS:
+                j, saw_c, saw_unk = _scan_shell_c(name, argv, unk, i + 1, stop_on_unk=False)
+                c_code = argv[j] if saw_c and j < len(argv) and not unk[j] else None
+                c_unk = saw_c and j < len(argv) and unk[j]
+                if saw_c:
+                    if c_unk or c_code is None:
+                        if has_cli_marker:
+                            return True
+                    elif depth >= CHECK_BASH_MAX_DEPTH:
+                        if has_cli_marker or _text_has_cli_marker(c_code):
+                            return True
+                    elif _mentions_mutating_cli_text(
+                        c_code, cwds, state_dir, depth + 1, has_cli_marker
+                    ):
+                        return True
+                if saw_unk and has_cli_marker:
+                    return True
+                continue
+            is_py = _PYTHON_RE.fullmatch(name) is not None
+            base_no_ver = name.rstrip("0123456789.")
+            if is_py:
+                j = i + 1
+                saw_unk = False
+                first_unk: Optional[int] = None
+                saw_c_or_m = False
+                while j < len(argv):
+                    if unk[j]:
+                        saw_unk = True
+                        if first_unk is None:
+                            first_unk = j
+                        j += 1
+                        continue
+                    x = argv[j]
+                    if x == "--":
+                        j += 1
+                        break
+                    if not x.startswith("-"):
+                        break
+                    if x.startswith("--"):
+                        j += 2 if x in _PY_VALUE_OPTS else 1
+                        continue
+                    found_cm = False
+                    step = 1
+                    for li, ch in enumerate(x[1:]):
+                        if ch in ("W", "X"):
+                            step = 1 if li + 1 < len(x[1:]) else 2
+                            break
+                        if ch == "m":
+                            saw_c_or_m = True
+                            after_m = x[2 + li:]
+                            if after_m:
+                                if after_m in ("plan_engine", "plan_engine.cli") and _cli_args_may_mutate(
+                                    argv[j + 1:], unk[j + 1:], from_input=False
+                                ):
+                                    return True
+                            elif j + 1 < len(argv):
+                                if unk[j + 1] and has_cli_marker:
+                                    return True
+                                if argv[j + 1] in ("plan_engine", "plan_engine.cli") and _cli_args_may_mutate(
+                                    argv[j + 2:], unk[j + 2:], from_input=False
+                                ):
+                                    return True
+                            found_cm = True
+                            break
+                        if ch == "c":
+                            saw_c_or_m = True
+                            inline = x[2 + li:]
+                            code_str = (
+                                inline
+                                if inline
+                                else (argv[j + 1] if j + 1 < len(argv) and not unk[j + 1] else None)
+                            )
+                            if code_str is None and j + 1 < len(argv) and unk[j + 1] and has_cli_marker:
+                                return True
+                            if code_str is not None and _text_has_cli_marker(code_str):
+                                return True
+                            if any(
+                                (unk[m] and has_cli_marker)
+                                or (not unk[m] and _text_has_cli_marker(argv[m]))
+                                for m in range(j + 1, len(argv))
+                            ):
+                                return True
+                            found_cm = True
+                            break
+                    if found_cm:
+                        break
+                    j += step
+                if saw_unk and not saw_c_or_m and has_cli_marker and first_unk is not None:
+                    rest_a = argv[first_unk + 1:]
+                    rest_u = unk[first_unk + 1:]
+                    if not rest_a:
+                        return True
+                    for k in range(first_unk + 1, len(argv)):
+                        if unk[k]:
+                            if k == first_unk + 1 and _cli_args_may_mutate(argv[k + 1:], unk[k + 1:]):
+                                return True
+                            continue
+                        if _is_cli_target_word(argv[k], cwds):
+                            if _cli_args_may_mutate(argv[k + 1:], unk[k + 1:]):
+                                return True
+                        elif _text_has_cli_marker(argv[k]):
+                            return True
+                    if _cli_args_may_mutate(rest_a, rest_u, from_input=False):
+                        return True
+                continue
+            if base_no_ver in INTERPRETERS:
+                has_inline_flag = False
+                saw_unk = False
+                k = i + 1
+                while k < len(argv):
+                    if unk[k]:
+                        saw_unk = True
+                        k += 1
+                        continue
+                    xk = argv[k]
+                    if (
+                        xk in ("--eval", "--print")
+                        or xk.startswith(("--eval=", "--print="))
+                        or (
+                            xk.startswith("-")
+                            and not xk.startswith("--")
+                            and any(f in xk[1:] for f in ("e", "E", "p"))
+                        )
+                    ):
+                        has_inline_flag = True
+                        break
+                    if xk == "--" or not xk.startswith("-"):
+                        if not saw_unk and k == i + 1:
+                            break
+                        k += 1
+                        continue
+                    k += 1
+                if saw_unk and has_cli_marker:
+                    return True
+                if has_inline_flag and any(
+                    (unk[m] and has_cli_marker) or (not unk[m] and _text_has_cli_marker(argv[m]))
+                    for m in range(i + 1, len(argv))
+                ):
+                    return True
+
+    for idx in pos:
+        if unk[idx]:
+            continue
+        w = argv[idx]
+        has_py = any(
+            not unk[j] and _PYTHON_RE.fullmatch(os.path.basename(argv[j])) is not None
+            for j in range(idx)
+        )
+        m_mod: Optional[str] = None
+        if has_py and w.startswith("-") and not w.startswith("--") and "m" in w[1:]:
+            _before, _sep, after_m = w[1:].partition("m")
+            if after_m in ("plan_engine", "plan_engine.cli"):
+                m_mod = after_m
+        is_mod = (
+            has_py
+            and idx >= 2
+            and not unk[idx - 1]
+            and argv[idx - 1].startswith("-")
+            and not argv[idx - 1].startswith("--")
+            and argv[idx - 1].endswith("m")
+            and w in ("plan_engine", "plan_engine.cli")
+        ) or (m_mod is not None)
+        if is_mod or _is_cli_target_word(w, cwds):
+            if _cli_args_may_mutate(argv[idx + 1:], unk[idx + 1:], from_input=False):
+                return True
+    return False
+
+
+def _mentions_mutating_cli_text(
+    cmd: str,
+    cwds: List[Optional[str]],
+    state_dir: Optional[str],
+    depth: int,
+    parent_has_marker: bool = False,
+) -> bool:
+    if not isinstance(cmd, str) or not cmd.strip() or "\0" in cmd:
+        return False
+    has_cli_marker = parent_has_marker or _text_has_cli_marker(cmd)
+    text = cmd
+    if any(m in cmd for m in ("$(", "`", "<(", ">(")):
+        try:
+            text, inners = substitutions(cmd, 0, lenient=True)
+        except ValueError:
+            text, inners = cmd, []
+        if depth < CHECK_BASH_MAX_NESTING:
+            body_cwds = cwds
+            lx = lex(text)
+            if lx is not None:
+                segs = segments(lx.toks)
+                for seg in segs:
+                    _strip_keywords(seg)
+                body_cwds = _cd_candidates(segs, cwds, _shell_env(segs, cwds))
+            for body in inners:
+                if _mentions_mutating_cli_text(body, body_cwds, state_dir, depth + 1, has_cli_marker):
+                    return True
+    for comments in (True, False):
+        lexed = lex(text, comments=comments)
+        if lexed is None:
+            continue
+        segs = segments(lexed.toks)
+        for seg in segs:
+            _strip_keywords(seg)
+        env = _shell_env(segs, cwds)
+        seg_cwds = _cd_candidates(segs, cwds, env)
+        env = _shell_env(segs, seg_cwds)
+        for seg in segs:
+            if not seg.argv:
+                continue
+            for argv, unk in _candidate_argvs(seg, env, seg_cwds):
+                if _argv_invokes_mutating_cli(
+                    argv, unk, seg_cwds, state_dir, depth, has_cli_marker=has_cli_marker
+                ):
+                    return True
+                stripped, stripped_unk = _strip_cli_wrappers(argv, unk)
+                if not stripped or _is_direct_readonly_sanctioned_cli(stripped, stripped_unk):
+                    continue
+                if not stripped_unk[0] and os.path.basename(stripped[0]) in DATA_ONLY_CMDS:
+                    continue
+                argv_non_unk = [w for w, u in zip(argv, unk) if not u]
+                tok_bases = [os.path.basename(w) for w in argv_non_unk]
+                is_sh = any(tb in SHELLS for tb in tok_bases)
+                is_interp = any(
+                    tb not in SHELLS
+                    and (_PYTHON_RE.fullmatch(tb) is not None or tb.rstrip("0123456789.") in INTERPRETERS)
+                    for tb in tok_bases
+                ) or (is_sh and any(_INTERP_WORD_RE.search(w) is not None for w in argv_non_unk))
+                if not (is_sh or is_interp):
+                    continue
+                if lexed.heredocs:
+                    if depth >= CHECK_BASH_MAX_DEPTH:
+                        if has_cli_marker or any(_text_has_cli_marker(b) for _d, _q, b in lexed.heredocs):
+                            return True
+                    else:
+                        for _d, _q, body in lexed.heredocs:
+                            if is_interp and _text_has_cli_marker(body):
+                                return True
+                            if is_sh and _mentions_mutating_cli_text(
+                                body, seg_cwds, state_dir, depth + 1, has_cli_marker
+                            ):
+                                return True
+                for (op, target), rk in zip(seg.redirects, seg.redirect_kinds):
+                    if op != "<<<":
+                        continue
+                    if SUBST_WORD in target:
+                        if has_cli_marker:
+                            return True
+                        continue
+                    exp = _param_expand(target, rk or "u" * len(target), env, seg_cwds)
+                    if exp is None:
+                        if has_cli_marker:
+                            return True
+                        continue
+                    for tv, _tk in exp:
+                        if is_interp and _text_has_cli_marker(tv):
+                            return True
+                        if is_sh:
+                            if depth >= CHECK_BASH_MAX_DEPTH:
+                                if has_cli_marker or _text_has_cli_marker(tv):
+                                    return True
+                            elif _mentions_mutating_cli_text(
+                                tv, seg_cwds, state_dir, depth + 1, has_cli_marker
+                            ):
+                                return True
+    return False
+
+
+def mentions_mutating_ledger_cli(cmd: str, cwd: str, state_dir: Optional[str]) -> bool:
+    """True if `cmd` invokes `ledger-cli.py` (or `plan_engine`) with a subcommand outside
+    `_READONLY_TICKET_SUBS` (including via shell variable aliases or mixed compound commands)."""
+    return _mentions_mutating_cli_text(cmd, [os.path.realpath(cwd)], state_dir, 0)
 
 
 def sanctioned_command(cmd: str, agent_type: str = "") -> bool:
@@ -1260,6 +2393,8 @@ def _operand_paths(word: str, kinds: str, env: Env,
 def _assignment_values(value: str, kinds: str, env: Env,
                        cwds: Sequence[Optional[str]]) -> Optional[List[str]]:
     """Values of NAME=VALUE (tilde and parameter expansion; no splitting or globbing)."""
+    if SUBST_WORD in value:
+        return None
     exp = _param_expand(value, kinds or "u" * len(value), env, cwds)
     return None if exp is None else [v for v, _k in exp]
 
@@ -1324,6 +2459,38 @@ def _shell_env(segs: Sequence[Segment], cwds: Sequence[Optional[str]]) -> Env:
                 else:
                     bind(seg.argv[1], None)
             elif b0 in VAR_BINDERS or b0 in ("export", "readonly"):
+                if b0 == "printf":
+                    p_args = seg.argv[1:]
+                    i_arg = 0
+                    while i_arg < len(p_args):
+                        pw = p_args[i_arg]
+                        if pw == "--":
+                            break
+                        if pw == "-v":
+                            if i_arg + 1 < len(p_args):
+                                tgt_base = p_args[i_arg + 1].split("[", 1)[0]
+                                if _NAME_RE.fullmatch(tgt_base):
+                                    bind(tgt_base, None)
+                                else:
+                                    for existing_name in list(assigned) + list(env):
+                                        if existing_name in ("HOME", "PWD", "PLAN_ENGINE_CLI"):
+                                            continue
+                                        bind(existing_name, None)
+                            i_arg += 2
+                            continue
+                        if pw.startswith("-v"):
+                            tgt_base = pw[2:].split("[", 1)[0]
+                            if _NAME_RE.fullmatch(tgt_base):
+                                bind(tgt_base, None)
+                            else:
+                                for existing_name in list(assigned) + list(env):
+                                    if existing_name in ("HOME", "PWD", "PLAN_ENGINE_CLI"):
+                                        continue
+                                    bind(existing_name, None)
+                            i_arg += 1
+                            continue
+                        break
+                    continue
                 for w, k in zip(seg.argv[1:], seg.argv_kinds[1:]):
                     if b0 in ("export", "readonly") and _NAME_RE.fullmatch(w):
                         continue  # exporting does not change the value
@@ -1390,9 +2557,17 @@ def _cd_candidates(segs: Sequence[Segment], cwds: Sequence[Optional[str]],
 
 
 def _mentions_protected(token: str, cwd: str, state_dir: Optional[str]) -> bool:
-    if any(m in token for m in STATE_FILE_MARKERS):
+    low = token.lower()
+    norm_low = os.path.normpath(token).replace("\\", "/").lower() if token else ""
+    if any(m in token for m in STATE_FILE_MARKERS) or any(
+        m in low or m in norm_low for m in STATE_FILE_MARKERS
+    ):
         return True
-    if state_dir and os.path.realpath(state_dir) in expand(token):
+    exp = expand(token)
+    norm_exp = os.path.normpath(exp).replace("\\", "/").lower() if exp else ""
+    if ".claude/verify-state" in norm_exp:
+        return True
+    if state_dir and os.path.realpath(state_dir) in exp:
         return True
     if token.startswith("-"):
         return False
@@ -2068,21 +3243,6 @@ def _patch_scope_problem(rest: List[Word], redirects: Sequence[Tuple[str, str]],
     return _diff_scope_problem("patch", patch_words, redirects, redirect_kinds, strip, eff_cwds, env, scope)
 
 
-_SIMPLE_LAUNCHERS = {
-    "stdbuf": "ioe",
-    "ionice": "cnpPu",
-    "taskset": "c",
-    "setsid": "",
-    "caffeinate": "tw",
-    "watch": "nd",
-    "strace": "eops",
-    "ltrace": "eops",
-}
-_SIMPLE_LAUNCHER_LONG_VALS = frozenset({
-    "--input", "--output", "--error", "--class", "--classdata", "--interval",
-})
-
-
 def _skip_launcher_opts(rest: Sequence[Word], short_val_opts: str,
                         long_val_opts: FrozenSet[str]) -> List[Word]:
     """Advance past launcher options (stopping at '--' or the first positional operand)."""
@@ -2186,6 +3346,445 @@ def _launched_cmds(seq: List[Word], depth: int = 0) -> List[List[Word]]:
     return [seq]
 
 
+def _archive_download_scope_problem(
+    name: str,
+    rest: List[Word],
+    cwds: Sequence[Optional[str]],
+    state_dir: Optional[str],
+    scope: Scope,
+) -> Optional[str]:
+    if name == "unzip":
+        return _unzip_scope_problem(rest, cwds, state_dir, scope)
+    if name in ("7z", "7za", "7zz"):
+        return _sevenzip_scope_problem(name, rest, cwds, scope)
+    if name == "cpio":
+        return _cpio_scope_problem(rest, cwds, scope)
+    if name == "curl":
+        return _curl_scope_problem(rest, cwds, scope)
+    if name == "wget":
+        return _wget_scope_problem(rest, cwds, scope)
+    return None
+
+
+def _split_short_opt_val(flags: str, val_letters: str) -> Tuple[str, Optional[str], Optional[str], bool]:
+    """Return (prefix_flags, matched_val_letter, attached_rest, unresolved_flag)."""
+    for idx, ch in enumerate(flags):
+        if ch in ("$", "("):
+            return flags[:idx], None, None, True
+        if ch in val_letters:
+            return flags[:idx], ch, flags[idx + 1 :], False
+    return flags, None, None, False
+
+
+def _long_opt_parts(w: Word) -> Tuple[str, bool, str, bool]:
+    """Return (opt_name, has_eq, opt_val, unresolved_name) for a '--...' token."""
+    opt_name, eq, opt_val = w.value.partition("=")
+    unresolved_name = not w.known and (not eq or "$" in opt_name or "(" in opt_name)
+    return opt_name, bool(eq), opt_val, unresolved_name
+
+
+def _unzip_scope_problem(
+    rest: List[Word],
+    cwds: Sequence[Optional[str]],
+    state_dir: Optional[str],
+    scope: Scope,
+) -> Optional[str]:
+    readonly = False
+    dest_word: Optional[Word] = None
+    operands: List[Word] = []
+    i = 0
+    opts_done = False
+    expect_dest = False
+    skip_next = False
+    while i < len(rest):
+        w = rest[i]
+        i += 1
+        if expect_dest:
+            dest_word = w
+            expect_dest = False
+            continue
+        if skip_next:
+            skip_next = False
+            continue
+        v = w.value
+        if not opts_done and w.known and v == "--":
+            opts_done = True
+            operands.extend(rest[i:])
+            break
+        if not opts_done and v.startswith("-") and v != "-":
+            if v.startswith("--"):
+                _opt_name, _has_eq, _opt_val, bad_name = _long_opt_parts(w)
+                if bad_name:
+                    return _check_target_words("unzip", [Word("", w.raw, False, False)], cwds, scope)
+                continue
+            prefix, letter, after, bad_short = _split_short_opt_val(v[1:], "dxP")
+            if bad_short:
+                return _check_target_words("unzip", [Word("", w.raw, False, False)], cwds, scope)
+            if w.known and any(ch in prefix for ch in "lZtvpc"):
+                readonly = True
+            if letter == "d":
+                if after:
+                    dest_word = w._replace(value=after)
+                else:
+                    expect_dest = True
+            elif letter in ("x", "P") and not after:
+                skip_next = True
+            elif w.known and letter is None and any(ch in v[1:] for ch in "lZtvpc"):
+                readonly = True
+            continue
+        operands.append(w)
+    if expect_dest:
+        dest_word = Word("", "", False, False)
+    if dest_word is not None and not dest_word.known:
+        return _check_target_words("unzip", [dest_word], cwds, scope)
+    if readonly:
+        return None
+    target_dir = dest_word if dest_word is not None else Word(".", ".", True, False)
+    if operands and operands[0].known:
+        arch_paths = _word_paths(operands[0], cwds)
+        if arch_paths is not None:
+            existing = [p for p in arch_paths if os.path.isfile(p)]
+            if existing:
+                extract_cwds = _word_paths(target_dir, cwds)
+                if extract_cwds is None:
+                    return "scope lock: 'unzip -d' target directory can't be resolved."
+                import zipfile
+                for ap in existing:
+                    try:
+                        with zipfile.ZipFile(ap, "r") as zf:
+                            names = zf.namelist()
+                    except (OSError, zipfile.BadZipFile):
+                        return f"scope lock: 'unzip' archive '{ap}' cannot be opened to verify allowed_paths."
+                    if len(names) > 2000:
+                        return f"scope lock: 'unzip' archive '{ap}' has too many entries ({len(names)}) to verify."
+                    for c in extract_cwds:
+                        if c is None:
+                            return "scope lock: 'unzip' extraction runs in an unknown working directory."
+                        for nm in names:
+                            real_m = os.path.realpath(os.path.join(c, nm))
+                            what = destroys_protected_reason(real_m, state_dir)
+                            if what:
+                                return f"'unzip' would extract over '{real_m}' ({what})."
+                            sv = _scope_violation(real_m, scope)
+                            if sv:
+                                return f"scope lock: 'unzip' member {sv}."
+                return None
+    return _check_target_words("unzip", [target_dir], cwds, scope)
+
+
+def _sevenzip_scope_problem(
+    name: str,
+    rest: List[Word],
+    cwds: Sequence[Optional[str]],
+    scope: Scope,
+) -> Optional[str]:
+    out_dir: Optional[Word] = None
+    operands: List[Word] = []
+    opts_done = False
+    expect_out = False
+    for w in rest:
+        if expect_out:
+            out_dir = w
+            expect_out = False
+            continue
+        v = w.value
+        if not opts_done and w.known and v == "--":
+            opts_done = True
+            continue
+        if not opts_done and v.startswith("-") and v != "-":
+            if v.startswith("--"):
+                _opt_name, _has_eq, _opt_val, bad_name = _long_opt_parts(w)
+                if bad_name:
+                    return _check_target_words(name, [Word("", w.raw, False, False)], cwds, scope)
+                continue
+            _prefix, letter, after, bad_short = _split_short_opt_val(v[1:], "o")
+            if bad_short:
+                return _check_target_words(name, [Word("", w.raw, False, False)], cwds, scope)
+            if letter == "o":
+                if after:
+                    out_dir = w._replace(value=after)
+                else:
+                    expect_out = True
+            continue
+        operands.append(w)
+    if expect_out:
+        out_dir = Word("", "", False, False)
+    if out_dir is not None and not out_dir.known:
+        return _check_target_words(name, [out_dir], cwds, scope)
+    if operands and not operands[0].known:
+        return _check_target_words(name, [operands[0]], cwds, scope)
+    sub = operands[0].value if operands and operands[0].known else ""
+    if sub in ("l", "t", "i", "h"):
+        return None
+    if sub in ("a", "u", "d", "rn") and len(operands) > 1:
+        return _check_target_words(name, [operands[1]], cwds, scope)
+    target = out_dir if out_dir is not None else Word(".", ".", True, False)
+    return _check_target_words(name, [target], cwds, scope)
+
+
+def _cpio_scope_problem(
+    rest: List[Word],
+    cwds: Sequence[Optional[str]],
+    scope: Scope,
+) -> Optional[str]:
+    mode_extract = False
+    mode_create = False
+    mode_pass = False
+    mode_list = False
+    dir_word: Optional[Word] = None
+    out_file: Optional[Word] = None
+    operands: List[Word] = []
+    i = 0
+    opts_done = False
+    expect_dir = False
+    expect_file = False
+    while i < len(rest):
+        w = rest[i]
+        i += 1
+        if expect_dir:
+            dir_word = w
+            expect_dir = False
+            continue
+        if expect_file:
+            out_file = w
+            expect_file = False
+            continue
+        v = w.value
+        if not opts_done and w.known and v == "--":
+            opts_done = True
+            operands.extend(rest[i:])
+            break
+        if not opts_done and v.startswith("--"):
+            opt_name, has_eq, opt_val, bad_name = _long_opt_parts(w)
+            if bad_name:
+                return _check_target_words("cpio", [Word("", w.raw, False, False)], cwds, scope)
+            if opt_name == "--directory":
+                if has_eq:
+                    dir_word = w._replace(value=opt_val)
+                else:
+                    expect_dir = True
+            elif opt_name == "--file":
+                if has_eq:
+                    out_file = w._replace(value=opt_val)
+                else:
+                    expect_file = True
+            elif w.known:
+                if v == "--extract":
+                    mode_extract = True
+                elif v == "--create":
+                    mode_create = True
+                elif v == "--pass-through":
+                    mode_pass = True
+                elif v == "--list":
+                    mode_list = True
+            continue
+        if not opts_done and v.startswith("-") and v != "-":
+            prefix, letter, after, bad_short = _split_short_opt_val(v[1:], "DFO")
+            if bad_short:
+                return _check_target_words("cpio", [Word("", w.raw, False, False)], cwds, scope)
+            if "t" in prefix:
+                mode_list = True
+            if "i" in prefix:
+                mode_extract = True
+            if "o" in prefix:
+                mode_create = True
+            if "p" in prefix:
+                mode_pass = True
+            if letter == "D":
+                if after:
+                    dir_word = w._replace(value=after)
+                else:
+                    expect_dir = True
+            elif letter in ("F", "O"):
+                if after:
+                    out_file = w._replace(value=after)
+                else:
+                    expect_file = True
+            continue
+        operands.append(w)
+    if expect_dir:
+        dir_word = Word("", "", False, False)
+    if expect_file:
+        out_file = Word("", "", False, False)
+    if dir_word is not None and not dir_word.known:
+        return _check_target_words("cpio", [dir_word], cwds, scope)
+    if out_file is not None and not out_file.known:
+        return _check_target_words("cpio", [out_file], cwds, scope)
+    if mode_list:
+        return None
+    if mode_extract:
+        target = dir_word if dir_word is not None else Word(".", ".", True, False)
+        return _check_target_words("cpio", [target], cwds, scope)
+    if mode_create and out_file is not None:
+        return _check_target_words("cpio", [out_file], cwds, scope)
+    if mode_pass and operands:
+        return _check_target_words("cpio", [operands[-1]], cwds, scope)
+    return None
+
+
+def _curl_scope_problem(
+    rest: List[Word],
+    cwds: Sequence[Optional[str]],
+    scope: Scope,
+) -> Optional[str]:
+    targets: List[Word] = []
+    out_dir: Optional[Word] = None
+    remote_name = False
+    i = 0
+    opts_done = False
+    expect_output = False
+    expect_outdir = False
+    while i < len(rest):
+        w = rest[i]
+        i += 1
+        if expect_output:
+            targets.append(w)
+            expect_output = False
+            continue
+        if expect_outdir:
+            out_dir = w
+            expect_outdir = False
+            continue
+        v = w.value
+        if not opts_done and w.known and v == "--":
+            opts_done = True
+            continue
+        if opts_done or not v.startswith("-") or v == "-":
+            continue
+        if v.startswith("--"):
+            opt_name, has_eq, opt_val, bad_name = _long_opt_parts(w)
+            if bad_name:
+                return _check_target_words("curl", [Word("", w.raw, False, False)], cwds, scope)
+            if opt_name == "--output":
+                if has_eq:
+                    targets.append(w._replace(value=opt_val))
+                else:
+                    expect_output = True
+            elif opt_name == "--output-dir":
+                if has_eq:
+                    out_dir = w._replace(value=opt_val)
+                else:
+                    expect_outdir = True
+            elif w.known and opt_name in ("--remote-name", "--remote-name-all"):
+                remote_name = True
+            continue
+        prefix, letter, after, bad_short = _split_short_opt_val(v[1:], "o")
+        if "O" in prefix:
+            remote_name = True
+        if bad_short:
+            return _check_target_words("curl", [Word("", w.raw, False, False)], cwds, scope)
+        if letter == "o":
+            if after:
+                targets.append(w._replace(value=after))
+            else:
+                expect_output = True
+    if expect_output:
+        targets.append(Word("", "", False, False))
+    if expect_outdir:
+        out_dir = Word("", "", False, False)
+    if out_dir is not None and not out_dir.known:
+        return _check_target_words("curl --output-dir", [out_dir], cwds, scope)
+    non_stdout = [t for t in targets if not (t.known and t.value == "-")]
+    if non_stdout:
+        if out_dir is not None:
+            resolved_targets: List[Word] = []
+            for t in non_stdout:
+                if t.known and not os.path.isabs(t.value):
+                    resolved_targets.append(t._replace(value=os.path.join(out_dir.value, t.value)))
+                else:
+                    resolved_targets.append(t)
+            non_stdout = resolved_targets
+        prob = _check_target_words("curl", non_stdout, cwds, scope)
+        if prob:
+            return prob
+    if remote_name:
+        dest_dir = out_dir if out_dir is not None else Word(".", ".", True, False)
+        return _check_target_words("curl -O", [dest_dir], cwds, scope)
+    return None
+
+
+def _wget_scope_problem(
+    rest: List[Word],
+    cwds: Sequence[Optional[str]],
+    scope: Scope,
+) -> Optional[str]:
+    targets: List[Word] = []
+    dir_prefix: Optional[Word] = None
+    spider = False
+    has_operands = False
+    i = 0
+    opts_done = False
+    expect_output = False
+    expect_dirprefix = False
+    while i < len(rest):
+        w = rest[i]
+        i += 1
+        if expect_output:
+            targets.append(w)
+            expect_output = False
+            continue
+        if expect_dirprefix:
+            dir_prefix = w
+            expect_dirprefix = False
+            continue
+        v = w.value
+        if not opts_done and w.known and v == "--":
+            opts_done = True
+            if i < len(rest):
+                has_operands = True
+            break
+        if not opts_done and v.startswith("-") and v != "-":
+            if v.startswith("--"):
+                opt_name, has_eq, opt_val, bad_name = _long_opt_parts(w)
+                if bad_name:
+                    return _check_target_words("wget", [Word("", w.raw, False, False)], cwds, scope)
+                if w.known and opt_name == "--spider":
+                    spider = True
+                elif opt_name == "--output-document":
+                    if has_eq:
+                        targets.append(w._replace(value=opt_val))
+                    else:
+                        expect_output = True
+                elif opt_name == "--directory-prefix":
+                    if has_eq:
+                        dir_prefix = w._replace(value=opt_val)
+                    else:
+                        expect_dirprefix = True
+                continue
+            _prefix, letter, after, bad_short = _split_short_opt_val(v[1:], "OP")
+            if bad_short:
+                return _check_target_words("wget", [Word("", w.raw, False, False)], cwds, scope)
+            if letter == "P":
+                if after:
+                    dir_prefix = w._replace(value=after)
+                else:
+                    expect_dirprefix = True
+            elif letter == "O":
+                if after:
+                    targets.append(w._replace(value=after))
+                else:
+                    expect_output = True
+            continue
+        has_operands = True
+    if expect_output:
+        targets.append(Word("", "", False, False))
+    if expect_dirprefix:
+        dir_prefix = Word("", "", False, False)
+    if dir_prefix is not None and not dir_prefix.known:
+        return _check_target_words("wget -P", [dir_prefix], cwds, scope)
+    if spider:
+        return None
+    if targets:
+        non_stdout = [t for t in targets if not (t.known and t.value == "-")]
+        if not non_stdout:
+            return None
+        return _check_target_words("wget", non_stdout, cwds, scope)
+    if has_operands:
+        dest_dir = dir_prefix if dir_prefix is not None else Word(".", ".", True, False)
+        return _check_target_words("wget", [dest_dir], cwds, scope)
+    return None
+
+
 def _bash_scope_problem(seg: Segment, seq: List[Word], cwds: Sequence[Optional[str]],
                         env: Env, state_dir: Optional[str], scope: Scope) -> Optional[str]:
     """Enforce active-phase allowed_paths on non-git Bash commands when scope lock is active."""
@@ -2228,6 +3827,11 @@ def _bash_scope_problem(seg: Segment, seq: List[Word], cwds: Sequence[Optional[s
             continue
         if name == "tar":
             prob = _tar_scope_problem(rest, cwds, state_dir, scope)
+            if prob:
+                return prob
+            continue
+        if name in ("unzip", "7z", "7za", "7zz", "cpio", "curl", "wget"):
+            prob = _archive_download_scope_problem(name, rest, cwds, state_dir, scope)
             if prob:
                 return prob
             continue
@@ -2360,7 +3964,8 @@ def _check_cli_authority(argv: List[str], cwds: Sequence[Optional[str]]) -> Opti
                 from .ledger import WEAKENING_OPS
                 pfile = resolve(patch_arg, cwd)
                 try:
-                    ops = json.load(open(pfile, encoding="utf-8"))
+                    with open(pfile, encoding="utf-8") as fh:
+                        ops = json.load(fh)
                 except (OSError, ValueError):
                     return ("log-adr with --patch could not be verified at PreToolUse; weakening "
                             "ops require a verified AskUserQuestion answer (do not pass --unverified-verbatim).")
@@ -2404,6 +4009,14 @@ def _check_bash_toks(toks: List[Tok], cwds: List[Optional[str]], state_dir: Opti
                     return f"'{a}' disables git hooks."
                 if "core.hookspath" in text.lower():
                     return "changing core.hooksPath disables git hooks."
+                if name == "GIT_CONFIG_PARAMETERS" or re.fullmatch(r"GIT_CONFIG_KEY_\d+", name):
+                    low_t = text.lower()
+                    for dkey in _DANGEROUS_GIT_CONFIG_EXACT:
+                        if dkey in low_t:
+                            return f"{name} setting '{dkey}' can execute arbitrary programs."
+                    for dpfx in _DANGEROUS_GIT_CONFIG_PREFIXES:
+                        if dpfx in low_t:
+                            return f"{name} setting '{dpfx}*' can execute arbitrary programs."
         for (op, raw_target), tk in zip(seg.redirects, seg.redirect_kinds):
             if ">" not in op or not raw_target or raw_target.isdigit() or raw_target == "-":
                 continue
@@ -2596,23 +4209,9 @@ def _nested_shell_problem(seq: List[Word], cwds: List[Optional[str]], state_dir:
             unknown = not all(x.known for x in rest)
             code = " ".join(x.value for x in rest)
         elif name in SHELLS:
-            j, has_c = i + 1, False
-            while j < len(seq):
-                x = seq[j].value
-                if x in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file"):
-                    j += 2
-                    continue
-                if x == "--":
-                    j += 1
-                    break
-                if x.startswith("--"):
-                    j += 1
-                    continue
-                if len(x) > 1 and x[0] in "-+":
-                    has_c = has_c or (x[0] == "-" and "c" in x[1:])
-                    j += 1
-                    continue
-                break
+            j, has_c, _saw_unk = _scan_shell_c(
+                name, [s.value for s in seq], [not s.known for s in seq], i + 1, stop_on_unk=True
+            )
             if has_c and j < len(seq):
                 code = seq[j].value
                 unknown = not seq[j].known
@@ -2864,6 +4463,35 @@ def _check_git(argv: List[str], cwd: str, state_dir: Optional[str],
     return None
 
 
+_DANGEROUS_GIT_CONFIG_EXACT = frozenset({
+    "core.fsmonitor", "core.sshcommand", "core.hookspath",
+    "core.pager", "credential.helper", "diff.external",
+})
+_DANGEROUS_GIT_CONFIG_PREFIXES = ("filter.", "alias.")
+_GIT_REMOTE_EXEC_SUBS = frozenset({"push", "fetch", "pull", "clone", "ls-remote", "archive"})
+
+
+def _dangerous_git_config_key(raw: str) -> Optional[str]:
+    key = raw.split("=", 1)[0].strip().lower()
+    if key in _DANGEROUS_GIT_CONFIG_EXACT:
+        return key
+    for prefix in _DANGEROUS_GIT_CONFIG_PREFIXES:
+        if key.startswith(prefix):
+            return key
+    return None
+
+
+def _is_git_remote_exec_flag(tok: str) -> bool:
+    if not tok.startswith("--"):
+        return False
+    opt_name = tok.split("=", 1)[0]
+    if opt_name in ("--exec", "--receive-pack", "--upload-pack"):
+        return True
+    if len(opt_name) >= 6 and "--receive-pack".startswith(opt_name):
+        return True
+    return len(opt_name) >= 8 and "--upload-pack".startswith(opt_name)
+
+
 def _check_git_split(split: GitSplit, cwd: str, state_dir: Optional[str],
                      scope: Optional[Scope] = None, redirects: Sequence[Tuple[str, str]] = (),
                      redirect_kinds: Sequence[str] = (), env: Optional[Env] = None,
@@ -2878,21 +4506,54 @@ def _check_git_split(split: GitSplit, cwd: str, state_dir: Optional[str],
         if name == "-c" and v is not None:
             key, eq2, val = v.partition("=")
             reason = _alias_problem(key, val if eq2 else "")
+            if not reason:
+                dkey = _dangerous_git_config_key(key)
+                if dkey:
+                    reason = f"git -c setting '{dkey}' can execute arbitrary programs."
+        elif name.startswith("-c") and not name.startswith("--") and len(name) > 2:
+            key, eq2, val = name[2:].partition("=")
+            reason = _alias_problem(key, val if eq2 else "")
+            if not reason:
+                dkey = _dangerous_git_config_key(key)
+                if dkey:
+                    reason = f"git -c setting '{dkey}' can execute arbitrary programs."
         elif name == "--config-env":
             spec = rest if eq else (v or "")
-            reason = _alias_problem(spec.partition("=")[0], None)
+            key = spec.partition("=")[0]
+            reason = _alias_problem(key, None)
+            if not reason:
+                dkey = _dangerous_git_config_key(key)
+                if dkey:
+                    reason = f"git --config-env setting '{dkey}' can execute arbitrary programs."
         else:
             reason = None
         if reason:
             return reason
-    if sub == "config" and not any(t in ("--get", "--get-all", "--get-regexp", "--list", "-l",
-                                         "--unset", "--unset-all", "get", "list", "unset")
-                                   for t in args):
-        for i, t in enumerate(args):
-            if t.lower().startswith("alias."):
-                reason = _alias_problem(t, args[i + 1] if i + 1 < len(args) else "")
-                if reason:
-                    return reason
+    if sub == "config":
+        is_readonly = any(
+            t in ("--get", "--get-all", "--get-regexp", "--get-urlmatch",
+                  "--get-color", "--get-colorbool", "--list", "-l")
+            for t in args
+        ) or (bool(args) and args[0] in ("get", "list"))
+        has_mutating = any(
+            t in ("--add", "--replace-all", "--unset", "--unset-all", "set", "unset")
+            for t in args
+        )
+        if not is_readonly or has_mutating:
+            for i, t in enumerate(args):
+                if t.lower().startswith("alias."):
+                    reason = _alias_problem(t, args[i + 1] if i + 1 < len(args) else "")
+                    if reason:
+                        return reason
+                dkey = _dangerous_git_config_key(t)
+                if dkey:
+                    return f"git config mutating '{dkey}' can execute arbitrary programs."
+    if sub in _GIT_REMOTE_EXEC_SUBS:
+        for t in args:
+            if t == "--":
+                break
+            if _is_git_remote_exec_flag(t):
+                return f"git {sub} '{t}' overrides the remote helper program."
     if any(hook_skip_spelling(t) for t in args):
         return ("--no-verify (in any spelling git accepts: exact, abbreviated, or as a negation) "
                 "skips git hooks; fix the failing check instead of bypassing it.")
@@ -2929,6 +4590,12 @@ def _fallback_bash(cmd: str) -> Optional[str]:
         return "--no-verify (or an abbreviation of it) skips git hooks."
     if "core.hookspath" in low:
         return "changing core.hooksPath disables git hooks."
+    if "git" in low:
+        for dkey in _DANGEROUS_GIT_CONFIG_EXACT:
+            if dkey in low:
+                return f"git config setting '{dkey}' can execute arbitrary programs."
+        if re.search(r"(?:^|\s)--(?:receive-pack|upload-pack|exec)(?:\s|=|$)", low):
+            return "git remote helper override (--receive-pack/--upload-pack/--exec) is blocked."
     if any(m in cmd for m in STATE_FILE_MARKERS) and re.search(
             r"(^|[\s;&|])(rm|mv|cp|tee|truncate|touch|chmod|ln|dd)\s|sed\s+-i|perl\s+-i|>", cmd):
         return "unparseable command that appears to write a protected plan-engine path."

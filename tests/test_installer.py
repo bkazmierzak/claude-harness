@@ -37,7 +37,7 @@ def _create_tarball(dest_tgz: Path, src_dir: Path, top_name: str = "claude-harne
         return ti
 
     with tarfile.open(dest_tgz, "w:gz") as tf:
-        for item in ("core", "modules", "bin", "LICENSE", "pyproject.toml", "install.sh"):
+        for item in ("core", "modules", "bin", "LICENSE", "pyproject.toml", "install.sh", "VERSION"):
             p = src_dir / item
             if p.exists():
                 tf.add(p, arcname=f"{top_name}/{item}", filter=_filter)
@@ -252,14 +252,14 @@ class TestInstallScriptDualMode(BaseInstallerTest):
     def test_piped_stdin_remote_tarball_and_gh_token_no_leak(self) -> None:
         srv_dir = self.tmp_root / "srv"
         srv_dir.mkdir()
-        tgz = srv_dir / "v0.1.0.tar.gz"
+        tgz = srv_dir / "v0.2.0.tar.gz"
         _create_tarball(tgz, REPO_ROOT)
         server, port, thread = _start_http_server(srv_dir)
         try:
             secret = "ghp_super_secret_test_token_12345"
             env = self.base_env(
                 extra={
-                    "CLAUDE_HARNESS_TARBALL_URL": f"http://127.0.0.1:{port}/v0.1.0.tar.gz",
+                    "CLAUDE_HARNESS_TARBALL_URL": f"http://127.0.0.1:{port}/v0.2.0.tar.gz",
                     "GH_TOKEN": secret,
                 }
             )
@@ -270,7 +270,7 @@ class TestInstallScriptDualMode(BaseInstallerTest):
             self.assertNotIn(secret, res.stdout)
             self.assertNotIn(secret, res.stderr)
             self.assertTrue((self.claude_dir / "hooks" / "guard_bash.py").is_file())
-            self.assertEqual((self.share_dir / ".harness-ref").read_text(encoding="utf-8").strip(), "v0.1.0")
+            self.assertEqual((self.share_dir / ".harness-ref").read_text(encoding="utf-8").strip(), "v0.2.0")
         finally:
             server.shutdown()
             server.server_close()
@@ -289,8 +289,8 @@ class TestModuleMatrixAndBase(BaseInstallerTest):
             ("C0", ["--only", "none"], 0),
             ("C1", ["--only", "none", "--with-python-hooks"], 2),
             ("C2", ["--only", "verification", "--with-python-hooks"], 7),
-            ("C3", ["--only", "plan-engine", "--with-python-hooks"], 11),
-            ("C4", ["--with-python-hooks"], 16),
+            ("C3", ["--only", "plan-engine", "--with-python-hooks"], 12),
+            ("C4", ["--with-python-hooks"], 17),
         ]
         for label, flags, want in cases:
             with self.subTest(cfg=label):
@@ -355,7 +355,14 @@ class TestModuleMatrixAndBase(BaseInstallerTest):
         self.assertEqual(self.run_cmd(["bash", str(CLI_BIN), "check"]).returncode, 0)
 
     def test_cli_install_check_reapply_uninstall_with_overlapping_base(self) -> None:
-        pip_cmd = 'python3 "$HOME/.claude/hooks/pip_guard.py"'
+        pip_cmd = (
+            r'[ ! -f "$HOME/.claude/hooks/pip_guard.py" ] && exit 0; _in=$(cat); '
+            r'case "$_in" in *[Pp][Ii][Pp]*|*[Uu][Vv]*|*[Cc][Oo][Nn][Dd][Aa]*|*[Pp][Yy][Tt][Hh][Oo][Nn]*|'
+            r'*[Pp][Yy][Pp][Yy]*|*[Pp][Oo][Ee][Tt][Rr][Yy]*|*[Pp][Dd][Mm]*|*[Rr][Yy][Ee]*|'
+            r'*[Hh][Aa][Tt][Cc][Hh]*|*[Mm][Aa][Mm][Bb][Aa]*|*easy_install*|*\\*) '
+            "printf '%s' "
+            r'"$_in" | exec python3 -I "$HOME/.claude/hooks/pip_guard.py" ;; *) exit 0 ;; esac'
+        )
         base_file = self.tmp_root / "overlap.base.json"
         base_file.write_text(
             json.dumps(
@@ -738,6 +745,78 @@ if "--slurpfile" in args:
         self.assertTrue((repo / "scripts" / "blind-diff-review.sh").is_file())
         self.assertTrue(os.access(repo / "scripts" / "blind-diff-review.sh", os.X_OK))
         self.assertTrue((repo / ".claude" / "verification.lock").is_file())
+
+
+class TestPhase5InstallerSafetyAndPersistence(BaseInstallerTest):
+    def test_bare_install_and_additive_with_python_hooks_preserve_only_selection(self) -> None:
+        r1 = self.run_cmd(
+            ["bash", str(CLI_BIN), "install", "--only", "verification", "--with-python-hooks"]
+        )
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        m1 = json.loads((self.claude_dir / ".claude-harness-manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(m1["modules"], ["verification", "verification-kit", "python-hooks"])
+
+        # Bare install must preserve existing manifest modules
+        r2 = self.run_cmd(["bash", str(CLI_BIN), "install"])
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        m2 = json.loads((self.claude_dir / ".claude-harness-manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(m2["modules"], ["verification", "verification-kit", "python-hooks"])
+        self.assertFalse((self.claude_dir / "hooks" / "ledger-cli.py").exists())
+
+        # Reset to --only verification (no python-hooks), then additive --with-python-hooks without --only
+        r3 = self.run_cmd(["bash", str(CLI_BIN), "install", "--only", "verification"])
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        r4 = self.run_cmd(["bash", str(CLI_BIN), "install", "--with-python-hooks"])
+        self.assertEqual(r4.returncode, 0, r4.stderr)
+        m4 = json.loads((self.claude_dir / ".claude-harness-manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(m4["modules"], ["verification", "verification-kit", "python-hooks"])
+        self.assertFalse((self.claude_dir / "hooks" / "ledger-cli.py").exists())
+        self.assertTrue((self.claude_dir / "hooks" / "pip_guard.py").is_file())
+
+    def test_destination_symlink_refused_without_force_and_replaced_atomically_with_force(self) -> None:
+        canary = self.tmp_root / "canary-target.txt"
+        canary.write_text("CANARY-UNTOUCHED\n", encoding="utf-8")
+        guard_dst = self.claude_dir / "hooks" / "guard_bash.py"
+        guard_dst.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(canary, guard_dst)
+
+        # Without --force: must refuse and leave symlink + canary intact
+        r_refuse = self.run_cmd(
+            ["bash", str(CLI_BIN), "install", "--only", "verification"]
+        )
+        self.assertEqual(r_refuse.returncode, 1)
+        self.assertTrue(guard_dst.is_symlink())
+        self.assertEqual(canary.read_text(encoding="utf-8"), "CANARY-UNTOUCHED\n")
+
+        # With --force: replaces symlink atomically without writing through to canary
+        r_force = self.run_cmd(
+            ["bash", str(CLI_BIN), "install", "--only", "verification", "--force"]
+        )
+        self.assertEqual(r_force.returncode, 0, r_force.stderr)
+        self.assertFalse(guard_dst.is_symlink())
+        self.assertTrue(guard_dst.is_file())
+        self.assertEqual(canary.read_text(encoding="utf-8"), "CANARY-UNTOUCHED\n")
+
+    def test_update_default_ref_is_v020(self) -> None:
+        srv_dir = self.tmp_root / "upd-def-srv"
+        srv_dir.mkdir()
+        tgz = srv_dir / "v0.2.0.tar.gz"
+        _create_tarball(tgz, REPO_ROOT)
+        server, port, thread = _start_http_server(srv_dir)
+        try:
+            env = self.base_env(
+                extra={"CLAUDE_HARNESS_TARBALL_URL": f"http://127.0.0.1:{port}/v0.2.0.tar.gz"}
+            )
+            dry = self.run_cmd(
+                ["bash", str(CLI_BIN), "update", "--dry-run", "--json"],
+                env=env,
+            )
+            self.assertEqual(dry.returncode, 0, dry.stderr)
+            self.assertEqual(json.loads(dry.stdout)["ref"], "v0.2.0")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
 
 
 if __name__ == "__main__":

@@ -16,9 +16,15 @@ import subprocess
 import sys
 
 _HOOK_DIR = os.path.dirname(os.path.abspath(__file__))
+_RUNTIME_HOOKS_DIR = os.path.normpath(
+    os.path.join(_HOOK_DIR, "..", "..", "..", "core", "runtime", "hooks")
+)
+if os.path.isdir(_RUNTIME_HOOKS_DIR) and _RUNTIME_HOOKS_DIR not in sys.path:
+    sys.path.append(_RUNTIME_HOOKS_DIR)
 if _HOOK_DIR not in sys.path:
     sys.path.insert(0, _HOOK_DIR)
 
+import _harness_contain  # noqa: E402
 import _verify_state  # noqa: E402
 
 INPUT_ERRORS = (OSError, ValueError)
@@ -28,7 +34,7 @@ GIT_ERRORS = (OSError, subprocess.SubprocessError)
 def resolve_git_root(start_dir: str) -> str | None:
     try:
         top = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"],
+            ["git", *_harness_contain.SAFE_GIT_ARGS, "rev-parse", "--show-toplevel"],
             cwd=start_dir,
             stdin=subprocess.DEVNULL,
             capture_output=True,
@@ -72,7 +78,11 @@ def main() -> int:
     home = os.path.expanduser("~")
 
     if event == "SessionStart":
-        _verify_state.record_baseline(root, home, session_id, force=True)
+        source = data.get("source")
+        force = source in (None, "", "startup", "clear")
+        _verify_state.record_baseline(root, home, session_id, force=force)
+        if not force:
+            _verify_state.reset_retries(root, home, session_id)
     elif event == "UserPromptSubmit":
         prompt = data.get("prompt")
         if (

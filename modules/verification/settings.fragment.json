@@ -18,6 +18,8 @@
       "Read(~/.npmrc/**)",
       "Read(~/.netrc)",
       "Read(~/.netrc/**)",
+      "Read(~/.claude/verify-state)",
+      "Read(~/.claude/verify-state/**)",
       "Edit(**/.env)",
       "Edit(**/.env.*)",
       "Edit(**/secrets/**)",
@@ -28,6 +30,9 @@
       "Edit(~/.claude/settings.json)",
       "Edit(~/.claude/hooks/**)",
       "Edit(~/.claude/verify-state/**)",
+      "Edit(~/.claude/.claude-harness-manifest.json)",
+      "Edit(~/.local/share/claude-harness/**)",
+      "Edit(~/.local/bin/claude-harness)",
       "Edit(~/.claude/agents/blind-reviewer.md)",
       "Edit(~/.claude/skills/run-verify-gate/**)",
       "Edit(~/.claude/skills/verify-bootstrap/**)",
@@ -44,7 +49,7 @@
     "allowUnsandboxedCommands": false,
     "excludedCommands": ["gh *", "git push *"],
     "filesystem": {
-      "denyRead": ["~/.ssh", "~/.aws", "~/.gnupg", "~/.config/gh", "~/.kube", "~/.npmrc", "~/.netrc"],
+      "denyRead": ["~/.ssh", "~/.aws", "~/.gnupg", "~/.config/gh", "~/.kube", "~/.npmrc", "~/.netrc", "~/.claude/verify-state"],
       "denyWrite": [
         "~/.claude/CLAUDE.md",
         "~/.claude/settings.json",
@@ -52,7 +57,10 @@
         "~/.claude/agents",
         "~/.claude/skills",
         "~/.claude/verification-kit",
-        "~/.claude/verify-state"
+        "~/.claude/verify-state",
+        "~/.claude/.claude-harness-manifest.json",
+        "~/.local/share/claude-harness",
+        "~/.local/bin/claude-harness"
       ],
       "allowWrite": ["~/.cache/uv", "~/.npm", "~/.cache/huggingface"]
     },
@@ -67,7 +75,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/hooks/guard_bash.py\"",
+            "command": "python3 -I \"$HOME/.claude/hooks/guard_bash.py\"",
             "timeout": 10,
             "onFailure": "block"
           }
@@ -78,7 +86,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/hooks/guard_files.py\"",
+            "command": "python3 -I \"$HOME/.claude/hooks/guard_files.py\"",
             "timeout": 10,
             "onFailure": "block"
           }
@@ -90,7 +98,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/hooks/verify_on_stop.py\"",
+            "command": "[ ! -f \"$HOME/.claude/hooks/verify_on_stop.py\" ] && exit 0; exec python3 -I \"$HOME/.claude/hooks/verify_on_stop.py\"",
             "timeout": 120
           }
         ]
@@ -102,7 +110,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/hooks/verify_session.py\"",
+            "command": "[ ! -f \"$HOME/.claude/hooks/verify_session.py\" ] && exit 0; exec python3 -I \"$HOME/.claude/hooks/verify_session.py\"",
             "timeout": 10
           }
         ]
@@ -113,7 +121,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/hooks/verify_session.py\"",
+            "command": "[ ! -f \"$HOME/.claude/hooks/verify_session.py\" ] && exit 0; exec python3 -I \"$HOME/.claude/hooks/verify_session.py\"",
             "timeout": 10
           }
         ]

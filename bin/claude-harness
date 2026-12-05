@@ -32,7 +32,7 @@ Options (install, check, update):
   --force                     Override version gate, drop-refusal, and file conflicts
   --no-fetch                  Disallow network fetches (causes update to refuse)
   --no-selftest               Compatibility no-op flag
-  --ref <tag>                 Release tag/branch/SHA for update (default: main)
+  --ref <tag>                 Release tag/branch/SHA for update (default: v0.2.0)
   --json                      Emit machine-readable JSON output
 
 Options (uninstall):
@@ -53,7 +53,7 @@ Environment overrides:
   CLAUDE_HARNESS_MAX_BACKUPS  Max retained backups per file [3]
   CLAUDE_CODE_VERSION         Override `claude --version` for version gate testing
   CLAUDE_HARNESS_REPO         GitHub owner/repo for update [bkazmierzak/claude-harness]
-  CLAUDE_HARNESS_REF          Default git ref for update [main]
+  CLAUDE_HARNESS_REF          Default git ref for update [v0.2.0]
   CLAUDE_HARNESS_TARBALL_URL  Override tarball URL for update (file:// or http(s)://)
   GH_TOKEN / GITHUB_TOKEN     Optional Bearer token for private GitHub tarball download
 EOF
@@ -84,9 +84,9 @@ else
   fi
 fi
 
-HARNESS_VERSION="0.1.0"
+HARNESS_VERSION="0.2.0"
 if [ -f "$HARNESS_DIR/VERSION" ]; then
-  IFS= read -r HARNESS_VERSION <"$HARNESS_DIR/VERSION" || HARNESS_VERSION="0.1.0"
+  IFS= read -r HARNESS_VERSION <"$HARNESS_DIR/VERSION" || HARNESS_VERSION="0.2.0"
 fi
 HARNESS_REF="local"
 if [ -f "$HARNESS_DIR/.harness-ref" ]; then
@@ -276,12 +276,14 @@ EOF
 
 resolve_modules_csv() {
   local only_set=$1 only_val=$2 with_py=$3
-  python3 - "$only_set" "$only_val" "$with_py" <<'EOF'
-import sys
+  local manifest_path="${4:-$CLAUDE_DIR/.claude-harness-manifest.json}"
+  python3 - "$only_set" "$only_val" "$with_py" "$manifest_path" <<'EOF'
+import json, os, sys
 
 only_set = sys.argv[1] == "1"
 only_val = sys.argv[2].strip()
 with_py = sys.argv[3] == "1"
+manifest_path = sys.argv[4]
 
 order = ["verification", "verification-kit", "plan-engine", "python-hooks"]
 valid = set(order)
@@ -290,8 +292,20 @@ if not only_set:
     if not with_py:
         print("")
         sys.exit(0)
-    mods = ["verification", "verification-kit", "plan-engine", "python-hooks"]
-    print(",".join(mods))
+    mods = None
+    if manifest_path and os.path.isfile(manifest_path):
+        try:
+            with open(manifest_path, encoding="utf-8") as fh:
+                data = json.load(fh)
+            raw_mods = data.get("modules") if isinstance(data, dict) else None
+            if isinstance(raw_mods, list) and all(isinstance(m, str) and m in valid for m in raw_mods):
+                mods = set(raw_mods) | {"python-hooks"}
+        except (OSError, ValueError):
+            mods = None
+    if mods is None:
+        mods = set(order)
+    ordered = [m for m in order if m in mods]
+    print(",".join(ordered))
     sys.exit(0)
 
 if only_val in ("", "none"):
@@ -348,9 +362,18 @@ rollback_apply() {
   rm -f "$CLAUDE_DIR/.settings.json.harness.$$" \
         "$CLAUDE_DIR/.CLAUDE.md.harness.$$" \
         "$CLAUDE_DIR/.claude-harness-manifest.json.harness.$$" 2>/dev/null || true
-  python3 - "$CLAUDE_DIR" "$ROLLBACK" "$WORK/newly-created" "$preserve" <<'EOF'
+  python3 - "$CLAUDE_DIR" "$ROLLBACK" "$WORK/newly-created" "$preserve" "$$" <<'EOF'
 import os, shutil, sys
-live, rollback, created_p, preserve_flag = sys.argv[1:5]
+live, rollback, created_p, preserve_flag, pid_str = sys.argv[1:6]
+temp_suffix = f".harness.{pid_str}"
+if os.path.isdir(live):
+    for dp, _dn, fns in os.walk(live):
+        for fn in fns:
+            if fn.endswith(temp_suffix):
+                try:
+                    os.unlink(os.path.join(dp, fn))
+                except OSError:
+                    pass
 preserve = preserve_flag == "1"
 if os.path.isfile(created_p):
     with open(created_p, encoding="utf-8") as fh:
@@ -486,6 +509,20 @@ run_install() {
 
   local stage="$WORK/stage"
   mkdir -p "$stage"
+  python3 - "$CLAUDE_DIR/.claude-harness-manifest.json" "$WORK/old-owned-files" <<'EOF'
+import json, os, sys
+mpath, out_p = sys.argv[1:3]
+with open(out_p, "w", encoding="utf-8") as out:
+    if os.path.isfile(mpath):
+        try:
+            with open(mpath, encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict) and isinstance(data.get("owned_files"), dict):
+                for k in sorted(data["owned_files"]):
+                    out.write(str(k) + "\n")
+        except (OSError, ValueError):
+            pass
+EOF
   local settings_hash_before
   settings_hash_before=$(file_hash "$CLAUDE_DIR/settings.json")
 
@@ -676,7 +713,15 @@ EOF
     case "$rel" in
       */*) mkdir -p "$CLAUDE_DIR/${rel%/*}" ;;
     esac
-    cp -p "$stage/$rel" "$CLAUDE_DIR/$rel"
+    if [ -L "$CLAUDE_DIR/$rel" ] && [ "$force" != 1 ]; then
+      if ! grep -Fxq -- "$rel" "$WORK/old-owned-files" 2>/dev/null; then
+        rollback_apply 0
+        refuse "destination symlink not owned by manifest: $CLAUDE_DIR/$rel (use --force to replace)"
+      fi
+    fi
+    rm -f "$CLAUDE_DIR/$rel.harness.$$"
+    cp -p "$stage/$rel" "$CLAUDE_DIR/$rel.harness.$$"
+    mv -f "$CLAUDE_DIR/$rel.harness.$$" "$CLAUDE_DIR/$rel"
   done <"$WORK/owned-files"
 
   if [ "$WRITE_CLAUDE_MD" = 1 ] && [ -f "$stage/CLAUDE.md" ]; then
@@ -950,7 +995,7 @@ run_update() {
   fi
 
   local repo="${CLAUDE_HARNESS_REPO:-bkazmierzak/claude-harness}"
-  local ref="${ref_arg:-${CLAUDE_HARNESS_REF:-main}}"
+  local ref="${ref_arg:-${CLAUDE_HARNESS_REF:-v0.2.0}}"
   local tarball_url="${CLAUDE_HARNESS_TARBALL_URL:-https://api.github.com/repos/${repo}/tarball/${ref}}"
 
   init_work

@@ -1,6 +1,6 @@
 {
   "name": "verification",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "default_enabled": true,
   "files": [
     {"src": "hooks/_verify_state.py", "dest": "hooks/_verify_state.py", "mode": "0644"},

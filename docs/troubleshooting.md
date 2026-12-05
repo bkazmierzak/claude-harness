@@ -108,12 +108,13 @@ claude-harness: refusing to overwrite <claude_dir>/settings.json: it changed whi
 
 ## 8. `verify_on_stop.py` Fails Closed (`ContainmentUnavailable`)
 
-**Symptom:** On Linux (or a non-macOS host without an outer sandbox), the `Stop` hook blocks (`exit 2`) with `ContainmentUnavailable` when uncommitted git changes exist.
+**Symptom:** On Linux without Bubblewrap (`bwrap`) or an outer sandbox (or another host without `/usr/bin/sandbox-exec`), the `Stop` hook (or `plan-engine` `TaskCompleted` gate) blocks (`exit 2`) with `ContainmentUnavailable` when uncommitted git changes exist.
 
-**Why:** `verify_on_stop.py` executes `just check-fast` or auto-detected checks inside macOS `/usr/bin/sandbox-exec` or an inherited outer sandbox (`sandbox_check == 1`), and refuses to execute untrusted repository checks uncontained (`F-043`).
+**Why:** `_harness_contain.py` executes `just check-fast`, `plan-engine` gate checks, and repo-local `ruff` inside macOS `/usr/bin/sandbox-exec`, Linux `bwrap`, or an inherited outer sandbox, and refuses to execute untrusted repository commands uncontained (`F-043`).
 
 **Fix:**
-- Run your verification checks explicitly inside Claude Code's sandboxed Bash tool, or run Claude Code inside an outer sandbox.
+- On Linux, install Bubblewrap (`apt install bubblewrap` / `dnf install bubblewrap` / `pacman -S bubblewrap`), or run Claude Code inside an outer sandbox / container.
+- Alternatively, run your verification checks explicitly inside Claude Code's sandboxed Bash tool.
 - For repositories without `just check-fast`, fallback auto-verification can be opted out per repo (`git config claude.autoVerify false`) or per session (`CLAUDE_AUTO_VERIFY=0`).
 
 ---

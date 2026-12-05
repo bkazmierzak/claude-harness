@@ -21,7 +21,7 @@ A modular, non-destructive verification and plan-integrity harness for [Claude C
 |---|---|---|---|---|
 | `verification` | Enabled | Global `PreToolUse`, `Stop`, `SessionStart`, `UserPromptSubmit` hooks, `sandbox.filesystem.denyWrite`, `blind-reviewer` agent, `/run-verify-gate` & `/verify-bootstrap` skills | 5 | 1 (`blind-reviewer`) |
 | `verification-kit` | Enabled | Project Tier-1 templates (`justfile`, `lefthook.yml`, `sgconfig.yml`, `anti-hack.yml`, `ruff.toml`, `pyrightconfig.json`, `pytest.ini`, `blind-diff-review.sh`) installed via `init-repo` | 0 | 0 |
-| `plan-engine` | Enabled | Multi-phase ledger CLI, 9 hooks across 8 events, `@agent-phase-implementer`, `@agent-phase-verifier`, `/plan-init`, `/plan-triage`, `CLAUDE.md` marker block | 9 | 1 (`phase-verifier`) |
+| `plan-engine` | Enabled | Multi-phase ledger CLI, 10 hooks across 9 events, `@agent-phase-implementer`, `@agent-phase-verifier`, `/plan-init`, `/plan-triage`, `CLAUDE.md` marker block | 10 | 1 (`phase-verifier`) |
 | `python-hooks` | Opt-in (`--with-python-hooks`) | `pip_guard.py` (`PreToolUse(Bash)`) and `ruff_on_edit.py` (`PostToolUse(Edit\|Write\|MultiEdit)`) | 2 | 0 |
 
 The benchmark suite evaluates five ablation configurations (`C0`–`C4`):
@@ -29,8 +29,8 @@ The benchmark suite evaluates five ablation configurations (`C0`–`C4`):
 - **`C0` (`--only none`)**: Baseline (`0` harness hooks).
 - **`C1` (`--only none --with-python-hooks`)**: `python-hooks` only (`2` settings hooks).
 - **`C2` (`--only verification --with-python-hooks`)**: `python-hooks` + `verification` + `verification-kit` (`7` settings hooks + `1` agent hook).
-- **`C3` (`--only plan-engine --with-python-hooks`)**: `python-hooks` + `plan-engine` (`11` settings hooks + `1` agent hook).
-- **`C4` (`--with-python-hooks`)**: Full stack (`16` settings hooks + `2` agent hooks).
+- **`C3` (`--only plan-engine --with-python-hooks`)**: `python-hooks` + `plan-engine` (`12` settings hooks + `1` agent hook).
+- **`C4` (`--with-python-hooks`)**: Full stack (`17` settings hooks + `2` agent hooks).
 
 See [`benchmarks/METHODOLOGY.md`](benchmarks/METHODOLOGY.md) and [`benchmarks/REPORT.md`](benchmarks/REPORT.md) for the evaluation methodology and sanitized benchmark results.
 
@@ -48,13 +48,13 @@ See [`benchmarks/METHODOLOGY.md`](benchmarks/METHODOLOGY.md) and [`benchmarks/RE
 ### Install via Pinned Release Tarball
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/bkazmierzak/claude-harness/v0.1.0/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/bkazmierzak/claude-harness/v0.2.0/install.sh | bash
 ```
 
 With opt-in Python hooks enabled:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/bkazmierzak/claude-harness/v0.1.0/install.sh | bash -s -- --with-python-hooks
+curl -fsSL https://raw.githubusercontent.com/bkazmierzak/claude-harness/v0.2.0/install.sh | bash -s -- --with-python-hooks
 ```
 
 ### Install from a Local Checkout
@@ -98,7 +98,7 @@ export PATH="$HOME/.local/bin:$PATH"
 |---|---|
 | `claude-harness install [options]` | Non-destructively install or update harness files, `CLAUDE.md` blocks, and `settings.json` overlays in `$CLAUDE_DIR`. |
 | `claude-harness check [options]` | Read-only semantic drift check against `$CLAUDE_DIR` (exits `0` if clean, `1` if drifted or missing). |
-| `claude-harness update [--ref <tag>] [options]` | Download release tarball (`--ref` defaults to `main` for `update`), atomically update CLI + share dir, and re-apply saved modules/`--base`. |
+| `claude-harness update [--ref <tag>] [options]` | Download release tarball (`--ref` defaults to `v0.2.0` for `update`), atomically update CLI + share dir, and re-apply saved modules/`--base`. |
 | `claude-harness uninstall [--dry-run] [--purge]` | Remove only harness-owned files, `settings.json` keys/hooks, and `CLAUDE.md` marker blocks, leaving user config intact. |
 | `claude-harness init-repo [dir] [options]` | Install the Tier-1 `verification-kit` into a Python/`uv` git repository (never overwrites existing files). |
 | `claude-harness status [--json]` | Show installed version, ref, active modules, `--base` path, owned file count, and drift summary. |
@@ -112,7 +112,7 @@ export PATH="$HOME/.local/bin:$PATH"
 | `--only <modules>` | `install`, `check`, `update`, `status`, `install.sh` | Comma-separated module list (`verification`, `verification-kit`, `plan-engine`, `python-hooks`) or `none`. Passing `--only verification` automatically includes `verification-kit`. |
 | `--with-python-hooks` | `install`, `check`, `update`, `status`, `install.sh` | Enable the opt-in `python-hooks` module alongside `--only` or default modules. |
 | `--base <file>` | `install`, `check`, `update`, `status`, `install.sh` | Merge a base JSON file beneath harness modules (`harness modules > --base > existing user keys`). |
-| `--ref <tag>` | `update`, `install.sh` | Git tag, branch, or SHA to fetch. **Note:** `install.sh` defaults `--ref` to `v0.1.0`, while `claude-harness update` defaults `--ref` to `main`. |
+| `--ref <tag>` | `update`, `install.sh` | Git tag, branch, or SHA to fetch (both `install.sh` and `claude-harness update` default `--ref` to `v0.2.0`). |
 | `--dry-run` | `install`, `update`, `uninstall`, `init-repo`, `install.sh` | Preview planned actions without modifying disk (`install.sh --dry-run` does not touch `~/.local/share` or `~/.local/bin`). |
 | `--purge` | `uninstall` | Also delete runtime state directories (`~/.claude/verify-state/` and `~/.claude/plan-state/`). |
 | `--force` | `install`, `update`, `uninstall`, `init-repo`, `install.sh` | Override Claude Code version gate, drop-refusal checks, locally modified `owned_files`/`CLAUDE.md` block protection (`init-repo` treats `--force` as a no-op and never overwrites). |
@@ -137,7 +137,7 @@ export PATH="$HOME/.local/bin:$PATH"
 | `CLAUDE_HARNESS_TMP` | `${TMPDIR:-/tmp}` | Parent directory for temporary staging/extraction directories. |
 | `CLAUDE_HARNESS_MAX_BACKUPS` | `3` | Maximum rotated backups (`*.bak.<timestamp>-<NN>-harness`) kept per modified file. |
 | `CLAUDE_HARNESS_REPO` | `bkazmierzak/claude-harness` | GitHub `owner/repo` used for remote tarball installs and `update`. |
-| `CLAUDE_HARNESS_REF` | `v0.1.0` (`install.sh`) / `main` (`update`) | Default release tag or branch when `--ref` is omitted. |
+| `CLAUDE_HARNESS_REF` | `v0.2.0` | Default release tag or branch when `--ref` is omitted. |
 | `CLAUDE_HARNESS_TARBALL_URL` | GitHub API tarball URL | Override tarball URL (`file://` or `http(s)://`) for offline mirrors/tests. |
 | `GH_TOKEN` / `GITHUB_TOKEN` | unset | Optional Bearer token for private GitHub tarball downloads (never printed). |
 | `CLAUDE_CODE_VERSION` | output of `claude --version` | Override Claude Code version detection (e.g., for testing). |
@@ -154,7 +154,7 @@ export PATH="$HOME/.local/bin:$PATH"
 
 - [Architecture & Merge Engine](docs/architecture.md) — Monorepo layout, schema-2 `core/protected-paths.json`, declarative `module.json`, `core/merge.py` precedence & drop-refusal, manifest schema, atomic staging, TOCTOU, and rollback.
 - [Verification & Verification Kit](docs/verification.md) — Global verification hooks, macOS `sandbox-exec` containment, `check-fast` baseline pinning, `blind-reviewer`, `blind-diff-review.sh --bare`, and `init-repo` project templates.
-- [Plan Engine](docs/plan-engine.md) — `~/.claude/plan-state` layout, pure-Bash fastpath, 9 hooks across 8 events, `/plan-init` & `/plan-triage` workflows, compaction re-anchoring, and `TaskCompleted`/`Stop` gates.
+- [Plan Engine](docs/plan-engine.md) — `~/.claude/plan-state` layout, pure-Bash fastpath, 10 hooks across 9 events, `/plan-init` & `/plan-triage` workflows, compaction re-anchoring, and `TaskCompleted`/`Stop` gates.
 - [Customization & Private Overlays](docs/customization.md) — Module selection, `--base <settings.base.json>` thin private overlay pattern, `only_if_unchanged` vs `--force`, project-level `init-repo` tuning, and `python-hooks`.
 - [Troubleshooting](docs/troubleshooting.md) — Windows Git Bash `WindowsApps` `python3` stub, Claude Code version gates, `CLAUDE_CONFIG_DIR` & `.git` guards, TOCTOU recovery, Linux Stop containment, and `init-repo` prerequisites.
 - [Security Model & Known Limits](SECURITY.md) — Threat model, OS sandbox boundaries vs drift guardrails, vulnerability reporting, and explicitly documented architectural limits (`F-009`, `F-004`, `F-001`, `F-048`, `F-091`, `F-092`).

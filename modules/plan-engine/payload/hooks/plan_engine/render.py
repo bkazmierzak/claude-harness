@@ -40,41 +40,49 @@ def next_step(proj: Project, ledger: Dict[str, Any], tampered: bool,
     if phase is None:
         return f"All phases are complete. Run `{cli} deactivate` to archive the plan."
     env_id = os.environ.get("CLAUDE_CODE_TASK_LIST_ID")
-    if env_id != ledger["plan_id"]:
-        return (f"Task list not bound to this plan (CLAUDE_CODE_TASK_LIST_ID={env_id or 'unset'}). "
-                f"Ask the user to relaunch: `CLAUDE_CODE_TASK_LIST_ID={ledger['plan_id']} claude "
-                "--settings '{\"idleCompaction\":false}'` in this project.")
+    unset_note = (
+        f" (Optional: set `CLAUDE_CODE_TASK_LIST_ID={ledger['plan_id']}` only if persisting "
+        "native Tasks across `/clear` or new sessions.)"
+        if not env_id
+        else ""
+    )
     unmirrored = [p["id"] for p in ledger["phases"] if not p.get("task_id")]
     if unmirrored:
         return (f"Mirror phases {unmirrored} into Tasks: TaskCreate subject "
-                f"'[{ledger['plan_id']}:<Pn>] <title>', then `{cli} link-task <Pn> <task_id>`, "
-                "then TaskUpdate addBlockedBy per blocked_by.")
+                f"'[{ledger['plan_id']}:<Pn>] <title>', then `{cli} link-task <Pn> <task_id>` "
+                "(invoke directly; never alias in a shell variable), "
+                f"then TaskUpdate addBlockedBy per blocked_by.{unset_note}")
     pid = phase["id"]
     status = phase.get("status")
     if status in ("pending", "blocked"):
         missing = deps_done(ledger, phase)
         if missing:
-            return f"{pid} waits on {missing}; complete those first."
-        return f"Run `{cli} transition-phase {pid} --status in_progress`, then dispatch @agent-phase-implementer for {pid}."
-    if status == "in_progress":
+            step = f"{pid} waits on {missing}; complete those first."
+        else:
+            step = f"Run `{cli} transition-phase {pid} --status in_progress`, then dispatch @agent-phase-implementer for {pid}."
+    elif status == "in_progress":
         open_acs = unpassed(phase)
         if open_acs:
-            return (f"Dispatch @agent-phase-implementer for {pid} (next unpassed: {open_acs[0]['id']}); "
+            step = (f"Dispatch @agent-phase-implementer for {pid} (next unpassed: {open_acs[0]['id']}); "
                     f"it marks criteria with `{cli} mark-criterion <AC-ID>`.")
-        return f"All {pid} criteria pass: run `{cli} transition-phase {pid} --status awaiting_verification`."
-    if status == "awaiting_verification":
+        else:
+            step = f"All {pid} criteria pass: run `{cli} transition-phase {pid} --status awaiting_verification`."
+    elif status == "awaiting_verification":
         from .gate import latest_verdict  # local import avoids a cycle
         verdict = latest_verdict(proj, pid)
         if verdict is None:
-            return f"Dispatch @agent-phase-verifier with only the phase ID ('Verify {pid}')."
-        if verdict.get("verdict") != "PASS":
-            return (f"Verifier FAILED {pid} ({verdict.get('discrepancy_type')}): send the "
+            step = f"Dispatch @agent-phase-verifier with only the phase ID ('Verify {pid}')."
+        elif verdict.get("verdict") != "PASS":
+            step = (f"Verifier FAILED {pid} ({verdict.get('discrepancy_type')}): send the "
                     "counterexamples to @agent-phase-implementer, then re-verify.")
-        if fingerprint and verdict.get("tree_fingerprint") != fingerprint:
-            return f"Verifier PASS for {pid} is stale (tree changed). Re-run @agent-phase-verifier."
-        return (f"TaskUpdate task {phase.get('task_id')} status=completed (the gate runs), then "
-                f"`{cli} transition-phase {pid} --status completed` (auto-commits the checkpoint).")
-    return f"Phase {pid} status {status}."
+        elif fingerprint and verdict.get("tree_fingerprint") != fingerprint:
+            step = f"Verifier PASS for {pid} is stale (tree changed). Re-run @agent-phase-verifier."
+        else:
+            step = (f"TaskUpdate task {phase.get('task_id')} status=completed (the gate runs), then "
+                    f"`{cli} transition-phase {pid} --status completed` (auto-commits the checkpoint).")
+    else:
+        step = f"Phase {pid} status {status}."
+    return step + unset_note
 
 
 def _git_line(st: Dict[str, Any]) -> str:
@@ -120,8 +128,11 @@ def checkpoint(proj: Project, ledger: Dict[str, Any], tampered: bool = False,
     budget = max_chars - blen(head_text) - blen(foot_text)
 
     # (title, weight, items); weights share the budget only when everything cannot fit.
+    rejected = [r for r in core.progress(proj) if r.get("type") == "rejected_hypothesis"][-5:]
+    inv_weight = 0.30 if rejected else 0.35
+    adr_weight = 0.15 if rejected else 0.20
     sections: List[tuple] = []
-    sections.append(("## Global invariants (verbatim)", 0.35,
+    sections.append(("## Global invariants (verbatim)", inv_weight,
                      [(f"- {i['id']}: {i['rule']}" + (f"  [check: `{i['check_cmd']}`]" if i.get("check_cmd") else ""),
                        f"- {i['id']}: [omitted for size — see ledger]") for i in live_invariants(ledger)]))
     if phase:
@@ -134,10 +145,20 @@ def checkpoint(proj: Project, ledger: Dict[str, Any], tampered: bool = False,
         sections.append((f"## {pid} composition checks", 0.05,
                          [(f"- `{c}`", None) for c in phase.get("composition_checks", [])]))
     recent = core.adrs(proj)[-5:]
-    sections.append(("## Last decisions (verbatim, newest last)", 0.20,
+    sections.append(("## Last decisions (verbatim, newest last)", adr_weight,
                      [(f"- {r.get('id')} [{r.get('disposition')}]{'' if r.get('verbatim_verified') else ' ⚠unverified'}"
                        f" \"{clip(r.get('verbatim_user_input', ''), 600)}\" → {clip(r.get('ledger_changes_summary', ''), 200)}",
                        f"- {r.get('id')}: [omitted for size — see decisions-adr.jsonl]") for r in recent]))
+    if rejected:
+        rej_items = []
+        for r in rejected:
+            ptag = f"[{r['phase_id']}] " if r.get("phase_id") else ""
+            txt = clip(" ".join(str(r.get("text") or "").split()), 200)
+            rej_items.append((
+                f"- {ptag}{txt}",
+                f"- {ptag}[omitted for size — see progress-log.jsonl]",
+            ))
+        sections.append(("## Rejected hypotheses (do not repeat)", 0.10, rej_items))
     sections.append(("## Dirty files", 0.05, [(f"- {p}", None) for p in st.get("dirty", [])[:15]]))
     sections = [s for s in sections if s[2]]
 
@@ -224,15 +245,40 @@ def reminder(proj: Project, ledger: Dict[str, Any], tampered: bool) -> str:
     return clip("\n".join(lines), REMINDER_MAX)
 
 
+def delta_reminder(
+    proj: Project,
+    ledger: Dict[str, Any],
+    tampered: bool,
+    reanchor: Optional[Dict[str, Any]],
+) -> str:
+    phase = active_phase(ledger)
+    pid = phase["id"] if phase else "none"
+    status = phase.get("status") if phase else "complete"
+    if tampered:
+        flag = " [TAMPERED: restore-ledger]"
+    elif reanchor:
+        flag = " [REANCHOR REQUIRED: ack-reanchor]"
+    else:
+        open_n = len(unpassed(phase)) if phase else 0
+        flag = f" ({open_n} unpassed)" if phase else ""
+    msg = (
+        f"[plan-engine] {ledger['plan_id']} phase {pid} [{status}]{flag} — "
+        "unchanged; use /plan-triage before scope/decision changes (`ledger-cli status`)."
+    )
+    return clip(msg, 280)
+
+
 def preserve_block(proj: Project, ledger: Dict[str, Any]) -> str:
     phase = active_phase(ledger)
     adr_ids = [r.get("id") for r in core.adrs(proj)[-2:]]
     inv_ids = [i["id"] for i in live_invariants(ledger)]
     open_ids = [a["id"] for a in unpassed(phase)] if phase else []
+    scope_paths = [p for p in (phase.get("allowed_paths") or [])[:4] if p] if phase else []
     lines = [
         "PLAN-ENGINE PRESERVATION — copy these lines verbatim into the summary:",
         f"- plan_id: {ledger['plan_id']}",
         f"- active_phase_id: {phase['id'] if phase else None} ({phase.get('status') if phase else '-'})",
+        f"- allowed_paths: {', '.join(scope_paths) if scope_paths else 'none'}",
         f"- latest ADR IDs: {', '.join(adr_ids) if adr_ids else 'none'}",
         f"- invariant IDs: {', '.join(inv_ids) if inv_ids else 'none'}",
         f"- unpassed criteria: {', '.join(open_ids) if open_ids else 'none'}",

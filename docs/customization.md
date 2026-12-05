@@ -44,7 +44,7 @@ set -euo pipefail
 REPO="$(cd "$(dirname "$0")" && pwd)"
 
 if ! command -v claude-harness >/dev/null 2>&1; then
-  curl -fsSL https://raw.githubusercontent.com/bkazmierzak/claude-harness/v0.1.0/install.sh | \
+  curl -fsSL https://raw.githubusercontent.com/bkazmierzak/claude-harness/v0.2.0/install.sh | \
     bash -s -- --with-python-hooks --base "$REPO/settings.base.json" "$@"
 else
   claude-harness install --with-python-hooks --base "$REPO/settings.base.json" "$@"

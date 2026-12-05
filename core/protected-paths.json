@@ -1,6 +1,6 @@
 {
   "schema": 2,
-  "description": "Single source of truth for human-owned paths protected via permissions.deny Edit/Write rules and sandbox.filesystem.denyWrite.",
+  "description": "Single source of truth for human-owned paths protected via permissions.deny Edit/Read rules and sandbox.filesystem.denyRead/denyWrite.",
   "edit_write_deny": [
     "~/.claude/CLAUDE.md",
     "~/.claude/settings.json",
@@ -9,11 +9,16 @@
     "~/.claude/skills/**",
     "~/.claude/verification-kit/**",
     "~/.claude/verify-state/**",
-    "~/.claude/plan-state/**",
+    "~/.claude/.claude-harness-manifest.json",
+    "~/.local/share/claude-harness/**",
+    "~/.local/bin/claude-harness",
     "**/.claude/settings.json",
     "**/.claude/settings.local.json",
     "**/.git/hooks/**",
     "**/.git/config"
+  ],
+  "sandbox_deny_read": [
+    "~/.claude/verify-state"
   ],
   "sandbox_deny_write": [
     "~/.claude/CLAUDE.md",
@@ -22,6 +27,9 @@
     "~/.claude/agents",
     "~/.claude/skills",
     "~/.claude/verification-kit",
-    "~/.claude/verify-state"
+    "~/.claude/verify-state",
+    "~/.claude/.claude-harness-manifest.json",
+    "~/.local/share/claude-harness",
+    "~/.local/bin/claude-harness"
   ]
 }

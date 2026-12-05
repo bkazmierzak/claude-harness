@@ -6,6 +6,8 @@ a root containing the hook's cwd (verifier-bash is always reached).
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import importlib
 import json
 import math
@@ -14,7 +16,7 @@ import re
 import subprocess
 import sys
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Tuple
 
 from . import core
 from .core import Project
@@ -103,32 +105,80 @@ class Ctx:
         self.reanchor = core.reanchor_state(proj)
 
 
-def context(data: Dict[str, Any]) -> Optional[Ctx]:
-    proj = Project(data.get("cwd") or os.getcwd())
+def _apply_host_hmac(ctx: Ctx, *, seal_if_missing: bool) -> Ctx:
+    if ctx.corrupt or ctx.tampered:
+        return ctx
+    raw_bytes = core.read_ledger_bytes(ctx.proj)
+    if raw_bytes is None:
+        return ctx
+    hs = core.harness_state()
+    if hs is None:
+        return ctx
+    home = core.home()
+    try:
+        ok = hs.verify_ledger_hmac(home, ctx.proj.state_dir, raw_bytes, seal_if_missing=seal_if_missing)
+    except OSError:
+        if hs.has_state(home, ctx.proj.state_dir):
+            ctx.tampered = True
+        return ctx
+    if not ok:
+        ctx.tampered = True
+    return ctx
+
+
+def _eval_project_ctx(proj: Project, *, check_hmac: bool, seal_if_missing: bool,
+                      keep_sealed_completed: bool = False) -> Optional[Ctx]:
     ledger, tampered = core.load_ledger(proj)
+    hs = core.harness_state() if check_hmac else None
+    home = core.home() if check_hmac else ""
+    sealed = bool(hs is not None and hs.is_sealed(home, proj.state_dir))
     if ledger is None:
-        if tampered:
+        if tampered or sealed:
             return Ctx(proj, {}, True, corrupt=True)
         if os.path.exists(proj.registry_file):
             core.unregister(proj)  # stale fast-path entry
         return None
     if ledger.get("active_phase_id") is None:
+        if sealed and hs is not None:
+            raw_bytes = core.read_ledger_bytes(proj)
+            try:
+                hmac_ok = raw_bytes is not None and hs.verify_ledger_hmac(
+                    home, proj.state_dir, raw_bytes, seal_if_missing=False
+                )
+            except OSError:
+                hmac_ok = False
+            if not hmac_ok:
+                return Ctx(proj, ledger, True)
+            if keep_sealed_completed:
+                return Ctx(proj, ledger, tampered)
         if os.path.exists(proj.registry_file):
             core.unregister(proj)  # stale fast-path entry
         return None
-    return Ctx(proj, ledger, tampered)
+    ctx = Ctx(proj, ledger, tampered)
+    if check_hmac:
+        return _apply_host_hmac(ctx, seal_if_missing=seal_if_missing)
+    return ctx
 
 
-def _active_ctx_for(path: Optional[str]) -> Optional[Ctx]:
+def context(data: Dict[str, Any], *, check_hmac: bool = False, seal_if_missing: bool = False,
+            keep_sealed_completed: bool = False) -> Optional[Ctx]:
+    proj = Project(data.get("cwd") or os.getcwd())
+    return _eval_project_ctx(
+        proj, check_hmac=check_hmac, seal_if_missing=seal_if_missing,
+        keep_sealed_completed=keep_sealed_completed,
+    )
+
+
+def _active_ctx_for(path: Optional[str], *, check_hmac: bool = False,
+                    seal_if_missing: bool = False,
+                    keep_sealed_completed: bool = False) -> Optional[Ctx]:
     if not path:
         return None
     proj = Project(path)
-    ledger, tampered = core.load_ledger(proj)
-    if ledger is None:
-        return Ctx(proj, {}, True, corrupt=True) if tampered else None
-    if ledger.get("active_phase_id") is None:
-        return None
-    return Ctx(proj, ledger, tampered)
+    return _eval_project_ctx(
+        proj, check_hmac=check_hmac, seal_if_missing=seal_if_missing,
+        keep_sealed_completed=keep_sealed_completed,
+    )
 
 
 def _registered_roots() -> List[str]:
@@ -149,10 +199,13 @@ def _registered_roots() -> List[str]:
     return roots
 
 
-def _resolve_tool_context(data: Dict[str, Any]) -> Optional[Ctx]:
+def _resolve_tool_context(data: Dict[str, Any], *, check_hmac: bool = False,
+                          seal_if_missing: bool = False,
+                          keep_sealed_completed: bool = False) -> Optional[Ctx]:
     """Resolve active plan context from cwd, else (for outside-repo cwd like /tmp) from target
-    file path, non-git CLAUDE_PROJECT_DIR, or a registered plan root named in the Bash command."""
-    ctx = context(data)
+    file path, non-git CLAUDE_PROJECT_DIR, or a registered/sealed plan root named in the Bash command."""
+    ctx = context(data, check_hmac=check_hmac, seal_if_missing=seal_if_missing,
+                  keep_sealed_completed=keep_sealed_completed)
     if ctx is not None:
         return ctx
     ti = data.get("tool_input") or {}
@@ -162,22 +215,62 @@ def _resolve_tool_context(data: Dict[str, Any]) -> Optional[Ctx]:
     if isinstance(path, str) and path:
         target = path if os.path.isabs(path) else os.path.realpath(os.path.join(cwd, path))
         cand = os.path.dirname(target) or target
-        ctx = _active_ctx_for(cand)
+        ctx = _active_ctx_for(cand, check_hmac=check_hmac, seal_if_missing=seal_if_missing,
+                              keep_sealed_completed=keep_sealed_completed)
         if ctx is not None:
             return ctx
     cwd_proj = Project(cwd_raw)
     if not cwd_proj.is_git:
-        ctx = _active_ctx_for(os.environ.get("CLAUDE_PROJECT_DIR"))
+        ctx = _active_ctx_for(
+            os.environ.get("CLAUDE_PROJECT_DIR"),
+            check_hmac=check_hmac,
+            seal_if_missing=seal_if_missing,
+            keep_sealed_completed=keep_sealed_completed,
+        )
         if ctx is not None:
             return ctx
     cmd = ti.get("command") or ""
+    roots = _registered_roots()
+    if keep_sealed_completed:
+        hs = core.harness_state()
+        if hs is not None:
+            for sroot in hs.sealed_roots(core.home()):
+                if sroot not in roots:
+                    roots.append(sroot)
     if isinstance(cmd, str) and cmd:
-        for root in _registered_roots():
+        for root in roots:
             if root in cmd:
-                ctx = _active_ctx_for(root)
+                ctx = _active_ctx_for(root, check_hmac=check_hmac, seal_if_missing=seal_if_missing,
+                                      keep_sealed_completed=keep_sealed_completed)
                 if ctx is not None:
                     return ctx
     return None
+
+
+def _bash_ticket_id(data: Dict[str, Any], cmd: str) -> str:
+    tuid = data.get("tool_use_id")
+    if isinstance(tuid, str) and tuid:
+        return f"tuid:{tuid}"
+    sid = str(data.get("session_id") or "")
+    return f"cmd:{sid}:{core.sha256_text(cmd)}"
+
+
+def _tool_response_failed(data: Dict[str, Any]) -> bool:
+    if data.get("hook_event_name") == "PostToolUseFailure" or data.get("is_interrupt") is True:
+        return True
+    err = data.get("error")
+    if isinstance(err, str) and err.strip():
+        return True
+    resp = data.get("tool_response")
+    if not isinstance(resp, dict):
+        return False
+    if resp.get("is_error") is True or resp.get("interrupted") is True:
+        return True
+    for k in ("exitCode", "exit_code", "returncode"):
+        rc = resp.get(k)
+        if isinstance(rc, int) and rc != 0:
+            return True
+    return False
 
 
 def block(ctx: Optional[Ctx], event: str, message: str, **fields: Any) -> int:
@@ -193,7 +286,7 @@ def block(ctx: Optional[Ctx], event: str, message: str, **fields: Any) -> int:
 # ---------------------------------------------------------------- compaction
 
 def on_pre_compact(data: Dict[str, Any]) -> int:
-    ctx = context(data)
+    ctx = context(data, check_hmac=True, seal_if_missing=False)
     if ctx is None or ctx.corrupt:
         return 0
     from . import gitops, render
@@ -218,7 +311,7 @@ def on_pre_compact(data: Dict[str, Any]) -> int:
 
 
 def on_post_compact(data: Dict[str, Any]) -> int:
-    ctx = context(data)
+    ctx = context(data, check_hmac=True, seal_if_missing=False)
     if ctx is None or ctx.corrupt:
         return 0
     from . import render
@@ -227,7 +320,10 @@ def on_post_compact(data: Dict[str, Any]) -> int:
     summary = data.get("compact_summary") or ""
     anchors = [ctx.ledger["plan_id"], ctx.ledger.get("active_phase_id")]
     anchors += [r.get("id") for r in core.adrs(ctx.proj)[-2:]]
-    missing = [a for a in anchors if a and a not in summary]
+    if ctx.phase is not None:
+        anchors += [p for p in (ctx.phase.get("allowed_paths") or [])[:4] if p]
+        anchors += [a["id"] for a in unpassed(ctx.phase)[:4] if a.get("id")]
+    missing = [a for a in dict.fromkeys(anchors) if a and a not in summary]
     trigger = data.get("trigger") or "auto"
     reason = f"compaction:{trigger}"
     try:
@@ -241,6 +337,8 @@ def on_post_compact(data: Dict[str, Any]) -> int:
                           missing_anchors=missing, lock_timeout=True)
     core.log(ctx.proj, "post_compact_audit", trigger=trigger, missing_anchors=missing,
              summary_chars=len(summary))
+    with contextlib.suppress(OSError):
+        core.remove(ctx.proj.path(core.LAST_REMINDER_STATE))
     render.write_checkpoint(ctx.proj, ctx.ledger, ctx.tampered)
     print(f"plan-engine: post-compact audit — missing anchors: {missing or 'none'}. "
           "Re-anchoring is required before the next code edit.")
@@ -248,7 +346,7 @@ def on_post_compact(data: Dict[str, Any]) -> int:
 
 
 def on_session_start(data: Dict[str, Any]) -> int:
-    ctx = context(data)
+    ctx = context(data, check_hmac=True, seal_if_missing=True)
     if ctx is None:
         return 0
     if ctx.corrupt:
@@ -258,6 +356,8 @@ def on_session_start(data: Dict[str, Any]) -> int:
 
     if data.get("session_id"):
         _clear_strikes(ctx.proj, f"stop:{data.get('session_id')}")
+    with contextlib.suppress(OSError):
+        core.remove(ctx.proj.path(core.LAST_REMINDER_STATE))
     text = render.write_checkpoint(ctx.proj, ctx.ledger, ctx.tampered)
     core.log(ctx.proj, "session_start", source=data.get("source"),
              session_id=data.get("session_id"))
@@ -269,6 +369,12 @@ def on_session_start(data: Dict[str, Any]) -> int:
               f"{core.ack_cmd()} {tok}")
     else:
         print("Re-anchor: not required.")
+    if data.get("source") == "clear" and os.environ.get("CLAUDE_CODE_TASK_LIST_ID") != ctx.ledger.get("plan_id"):
+        print(
+            f"Note: CLAUDE_CODE_TASK_LIST_ID != {ctx.ledger.get('plan_id')}; if /clear reset native Tasks, "
+            f"re-mirror remaining phases (TaskCreate '[{ctx.ledger.get('plan_id')}:<Pn>] <title>', "
+            f"`{core.cli_cmd()} link-task`, addBlockedBy)."
+        )
     return 0
 
 
@@ -304,8 +410,29 @@ def _capture(ctx: Ctx, source: str, text: str, data: Dict[str, Any],
                 pass
 
 
+def _prompt_reminder_state(ctx: Ctx) -> Dict[str, Any]:
+    reanchor = core.reanchor_state(ctx.proj)
+    return {
+        "plan_id": ctx.ledger.get("plan_id"),
+        "active_phase_id": ctx.phase["id"] if ctx.phase else None,
+        "status": ctx.phase.get("status") if ctx.phase else None,
+        "unpassed_ids": [a.get("id") for a in unpassed(ctx.phase)] if ctx.phase else [],
+        "reanchor": bool(reanchor),
+        "tampered": bool(ctx.tampered),
+    }
+
+
+def _read_reminder_state(proj: Project) -> Optional[Dict[str, Any]]:
+    try:
+        with open(proj.path(core.LAST_REMINDER_STATE), encoding="utf-8") as fh:
+            raw = json.load(fh)
+        return raw if isinstance(raw, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
 def on_prompt_submit(data: Dict[str, Any]) -> int:
-    ctx = context(data)
+    ctx = context(data, check_hmac=True, seal_if_missing=True)
     if ctx is None:
         return 0
     from . import render
@@ -320,12 +447,19 @@ def on_prompt_submit(data: Dict[str, Any]) -> int:
         return 0
     if source == "user_prompt" and data.get("session_id"):
         _clear_strikes(ctx.proj, f"stop:{data.get('session_id')}")
-    print(render.reminder(ctx.proj, ctx.ledger, ctx.tampered))
+    cur_state = _prompt_reminder_state(ctx)
+    prev_state = _read_reminder_state(ctx.proj)
+    if prev_state == cur_state:
+        print(render.delta_reminder(ctx.proj, ctx.ledger, ctx.tampered, core.reanchor_state(ctx.proj)))
+    else:
+        print(render.reminder(ctx.proj, ctx.ledger, ctx.tampered))
+        with contextlib.suppress(OSError):
+            core.atomic_write_json(ctx.proj.path(core.LAST_REMINDER_STATE), cur_state)
     return 0
 
 
 def on_capture_answers(data: Dict[str, Any]) -> int:
-    ctx = context(data)
+    ctx = context(data, check_hmac=True, seal_if_missing=False)
     if ctx is None:
         return 0
     resp = data.get("tool_response")
@@ -342,8 +476,162 @@ def on_capture_answers(data: Dict[str, Any]) -> int:
 
 # ---------------------------------------------------------------- tool guard
 
+_TAMPER_ALLOWED_SUBS = frozenset({"restore-ledger", "status", "resolve-dir"})
+_REANCHOR_ALLOWED_SUBS = frozenset({"ack-reanchor", "status", "resolve-dir"})
+_UNTICKETED_CLI_MSG = (
+    "Blocked: mutating ledger-cli.py command could not be authorized with a host HMAC ticket. "
+    "Invoke `{cli} <subcommand>` directly (no shell variable aliases like `C=\"$PLAN_ENGINE_CLI\"`, "
+    "no command substitutions or unsafe variables, do not combine `init`/`deactivate`/"
+    "`restore-ledger`/`record-verdict`/`transition-phase --status completed` with other mutating "
+    "calls, and do not mix mutating CLI calls with non-CLI commands)."
+)
+
+
+def _all_cli_subcmds(cmd: str, depth: int = 0) -> Optional[List[str]]:
+    """Collect canonical subcommands for every sanctioned() ledger-cli / ack-reanchor call.
+
+    Evaluates both '#' comment readings (matching guards.ledger_cli_ticket_info) and any
+    command/process substitutions. Returns None if parsing fails, comment readings disagree,
+    a wrapper/assignment or unknown CLI subcommand appears, or substitution safety fails.
+    """
+    if not isinstance(cmd, str) or not cmd.strip() or "\0" in cmd or depth > 6:
+        return None
+    from . import guards
+
+    def _scan_one(src: str) -> Optional[List[str]]:
+        subcmds_by_mode: List[List[str]] = []
+        for comments in (True, False):
+            lexed = guards.lex(src, comments=comments)
+            if lexed is None or lexed.ansi_ambiguous:
+                return None
+            if any(not quoted and ("$" in body or "`" in body) for _d, quoted, body in lexed.heredocs):
+                return None
+            if lexed.heredocs and any(bad in lexed.exec_text for bad in ("$(", "`", "<(", ">(")):
+                return None
+            mode_subs: List[str] = []
+            for seg in guards.segments(lexed.toks):
+                guards._strip_keywords(seg)
+                kind = guards.sanctioned(seg.argv)
+                if kind is None:
+                    continue
+                if seg.assignments or seg.wrappers:
+                    return None
+                if kind[0] == "cli":
+                    sub = guards._canonical_cli_subcmd(kind[1])
+                    if sub is None:
+                        return None
+                    mode_subs.append(sub)
+                else:
+                    mode_subs.append("ack-reanchor")
+            subcmds_by_mode.append(mode_subs)
+        if subcmds_by_mode[0] != subcmds_by_mode[1]:
+            return None
+        return subcmds_by_mode[0]
+
+    lx0 = guards.lex(cmd, comments=True)
+    if lx0 is None or lx0.ansi_ambiguous:
+        return None
+    if lx0.heredocs:
+        return _scan_one(cmd)
+
+    found: List[str] = []
+    if any(m in cmd for m in ("$(", "`", "<(", ">(")):
+        try:
+            clean, inners = guards.substitutions(cmd, depth, lenient=False)
+        except ValueError:
+            return None
+        for body in inners:
+            inner_subs = _all_cli_subcmds(body, depth + 1)
+            if inner_subs is None:
+                return None
+            found.extend(inner_subs)
+        src = clean
+    else:
+        src = cmd
+
+    outer_subs = _scan_one(src)
+    if outer_subs is None:
+        return None
+    return found + outer_subs
+
+
+def _cli_only_in(cmd: str, subcmd: Optional[str], allowed: FrozenSet[str]) -> bool:
+    """True only when ticket subcmd and every sanctioned() call in cmd belong to allowed."""
+    if subcmd not in allowed:
+        return False
+    subcmds = _all_cli_subcmds(cmd)
+    return subcmds is not None and bool(subcmds) and all(s in allowed for s in subcmds)
+
+
+def _is_readonly_bash(cmd: str, cwd: str) -> bool:
+    """True only for strictly read-only inspection commands (no $TMPDIR writes, no CLI calls)."""
+    from . import guards
+
+    if guards.verifier_check(cmd, [], cwd, None) is not None:
+        return False
+    subcmds = _all_cli_subcmds(cmd)
+    return subcmds is not None and not subcmds
+
+
+def _issue_cli_ticket_if_eligible(
+    ctx: Ctx,
+    data: Dict[str, Any],
+    cmd: str,
+    cwd: str,
+    agent: str,
+    subcmd: str,
+    target_status: Optional[str],
+    target_phase: Optional[str],
+) -> Optional[int]:
+    proj = ctx.proj
+    hs = core.harness_state()
+    if hs is None:
+        return None
+    home = core.home()
+    if subcmd == "transition-phase" and target_status == "completed":
+        pid = target_phase or (ctx.phase["id"] if ctx.phase else None)
+        if pid and hs.has_state(home, proj.state_dir):
+            from . import gate
+
+            verdict = gate.latest_verdict(proj, pid)
+            if (
+                verdict is None
+                or verdict.get("verdict") != "PASS"
+                or not hs.verify_verdict_hmac(home, proj.state_dir, verdict)
+            ):
+                return block(
+                    ctx,
+                    "pre-tool",
+                    f"Blocked: transitioning {pid} to completed requires a host-attested PASS verdict "
+                    "from @agent-phase-verifier (forged or unattested verifier_verdict rejected).",
+                )
+    raw_bytes = core.read_ledger_bytes(proj)
+    pre_sha = hashlib.sha256(raw_bytes).hexdigest() if raw_bytes is not None else ""
+    pre_verdicts = sum(1 for r in core.progress(proj) if r.get("type") == "verifier_verdict")
+    pre_completed = [
+        p["id"]
+        for p in ((ctx.ledger or {}).get("phases") or [])
+        if isinstance(p, dict) and p.get("status") == "completed"
+    ]
+    try:
+        hs.issue_cli_ticket(
+            home,
+            proj.state_dir,
+            _bash_ticket_id(data, cmd),
+            subcmd,
+            pre_sha,
+            agent_type=agent,
+            pre_verdict_count=pre_verdicts,
+            pre_completed=pre_completed,
+        )
+    except OSError:
+        if hs.has_state(home, proj.state_dir):
+            return block(ctx, "pre-tool", "Blocked: could not record CLI ticket in verify-state.")
+    return None
+
+
 def on_pre_tool(data: Dict[str, Any]) -> int:
-    ctx = _resolve_tool_context(data)
+    ctx = _resolve_tool_context(data, check_hmac=True, seal_if_missing=True, keep_sealed_completed=True)
     if ctx is None:
         return 0
     from . import guards
@@ -364,6 +652,31 @@ def on_pre_tool(data: Dict[str, Any]) -> int:
             if reason:
                 return block(ctx, "pre-tool", f"Blocked by plan-engine: {reason} Plan state changes go "
                                               f"through `{core.cli_cmd()} <subcommand>`.")
+            hs = core.harness_state()
+            sealed = bool(hs is not None and hs.is_sealed(core.home(), proj.state_dir))
+            subcmd, target_status, target_phase = guards.ledger_cli_ticket_info(
+                cmd, cwd, proj.state_dir, agent
+            )
+            if sealed and not _cli_only_in(cmd, subcmd, _TAMPER_ALLOWED_SUBS):
+                return block(
+                    ctx,
+                    "pre-tool",
+                    "Blocked: sealed plan ledger disappeared or is corrupt. Recover with "
+                    f"`{core.cli_cmd()} restore-ledger` first.",
+                )
+            if (
+                subcmd is None
+                and hs is not None
+                and sealed
+                and guards.mentions_mutating_ledger_cli(cmd, cwd, proj.state_dir)
+            ):
+                return block(ctx, "pre-tool", _UNTICKETED_CLI_MSG.format(cli=core.cli_cmd()))
+            if subcmd is not None:
+                blocked = _issue_cli_ticket_if_eligible(
+                    ctx, data, cmd, cwd, agent, subcmd, target_status, target_phase
+                )
+                if blocked is not None:
+                    return blocked
             return 0
         if tool in EDIT_TOOLS:
             return block(ctx, "pre-tool", (
@@ -376,7 +689,8 @@ def on_pre_tool(data: Dict[str, Any]) -> int:
     if tool == "Bash":
         cmd = ti.get("command") or ""
         if agent == "phase-verifier":
-            reason = guards.verifier_check(cmd, declared_commands(ctx.ledger), cwd, plan_root)
+            declared = [] if ctx.tampered else declared_commands(ctx.ledger)
+            reason = guards.verifier_check(cmd, declared, cwd, plan_root)
             if reason:
                 return block(ctx, "pre-tool", f"Blocked (phase-verifier is read-only): {reason}")
         scope = (plan_root, ctx.phase.get("allowed_paths", []), data.get("scratchpad_dir")) if strict else None
@@ -384,6 +698,45 @@ def on_pre_tool(data: Dict[str, Any]) -> int:
         if reason:
             return block(ctx, "pre-tool", f"Blocked by plan-engine: {reason} Plan state changes go "
                                           f"through `{core.cli_cmd()} <subcommand>`.")
+        subcmd, target_status, target_phase = guards.ledger_cli_ticket_info(
+            cmd, cwd, proj.state_dir, agent
+        )
+        if ctx.tampered:
+            if not _cli_only_in(cmd, subcmd, _TAMPER_ALLOWED_SUBS) and not (
+                subcmd is None and _is_readonly_bash(cmd, cwd)
+            ):
+                return block(
+                    ctx,
+                    "pre-tool",
+                    "Blocked: plan-ledger.json failed integrity/HMAC verification (modified outside "
+                    f"ledger-cli.py). Run `{core.cli_cmd()} restore-ledger` before running commands.",
+                )
+        elif ctx.reanchor:
+            if not _cli_only_in(cmd, subcmd, _REANCHOR_ALLOWED_SUBS) and not (
+                subcmd is None and _is_readonly_bash(cmd, cwd)
+            ):
+                return block(
+                    ctx,
+                    "pre-tool",
+                    "Blocked: Context compaction or a major requirement shift occurred. Read "
+                    f"`{proj.path(core.CHECKPOINT)}` and run `{core.cli_cmd()} ack-reanchor --token <TOKEN>` "
+                    f"(or `{core.ack_cmd()} <TOKEN>`) before modifying code or running commands. "
+                    "The REANCHOR-TOKEN is in that file.",
+                )
+        hs = core.harness_state()
+        if (
+            subcmd is None
+            and hs is not None
+            and hs.is_sealed(core.home(), proj.state_dir)
+            and guards.mentions_mutating_ledger_cli(cmd, cwd, proj.state_dir)
+        ):
+            return block(ctx, "pre-tool", _UNTICKETED_CLI_MSG.format(cli=core.cli_cmd()))
+        if subcmd is not None:
+            blocked = _issue_cli_ticket_if_eligible(
+                ctx, data, cmd, cwd, agent, subcmd, target_status, target_phase
+            )
+            if blocked is not None:
+                return blocked
         return 0
     if tool not in EDIT_TOOLS:
         return 0
@@ -428,9 +781,176 @@ def on_pre_tool(data: Dict[str, Any]) -> int:
     return 0
 
 
+def _post_bash_verify_hmac(ctx: Ctx, data: Dict[str, Any]) -> Tuple[Optional[int], bool]:
+    """Validate/consume CLI ticket and enforce host ledger HMAC.
+
+    Returns (early_exit_code, should_continue_scope_audit).
+    """
+    hs = core.harness_state()
+    if hs is None:
+        return (None, True)
+    ti = data.get("tool_input") or {}
+    raw_cmd = ti.get("command") or ""
+    cmd = raw_cmd if isinstance(raw_cmd, str) else ""
+    agent = data.get("agent_type") or ""
+    home = core.home()
+    sdir = ctx.proj.state_dir
+    raw_bytes = core.read_ledger_bytes(ctx.proj)
+    ticket_id = _bash_ticket_id(data, cmd)
+    ticket = hs.get_ticket(home, sdir, ticket_id)
+    sealed = hs.is_sealed(home, sdir)
+
+    if ticket is not None:
+        subcmd = str(ticket.get("subcmd") or "")
+        if raw_bytes is None:
+            if subcmd == "deactivate" and not _tool_response_failed(data):
+                if hs.consume_cli_ticket_and_sign(home, sdir, ticket_id, None, deactivate=True):
+                    return (0, False)
+                return (block(ctx, "post-bash", "Blocked (HMAC): could not consume deactivate ticket cleanly."), False)
+            if sealed:
+                return (
+                    block(
+                        ctx,
+                        "post-bash",
+                        "Blocked (HMAC tamper): plan-ledger.json was removed without a valid deactivate ticket.",
+                    ),
+                    False,
+                )
+            return (None, False)
+
+        led_after, dig_tampered = core.load_ledger(ctx.proj)
+        if (led_after is None or dig_tampered) and subcmd != "restore-ledger":
+            return (
+                block(
+                    ctx,
+                    "post-bash",
+                    "Blocked (HMAC tamper): plan-ledger.json or .ledger-digest failed validation after Bash command.",
+                ),
+                False,
+            )
+
+        if subcmd == "record-verdict":
+            pre_count = int(ticket.get("pre_verdict_count") or 0)
+            verdicts = [r for r in core.progress(ctx.proj) if r.get("type") == "verifier_verdict"]
+            new_v = verdicts[-1] if len(verdicts) > pre_count else None
+            if new_v is not None and agent == "phase-verifier" and not _tool_response_failed(data):
+                ok = hs.consume_cli_ticket_and_sign(home, sdir, ticket_id, raw_bytes, verdict_record=new_v)
+            else:
+                ok = hs.consume_cli_ticket_and_sign(home, sdir, ticket_id, raw_bytes)
+            if not ok:
+                return (
+                    block(ctx, "post-bash", "Blocked (HMAC tamper): verifier verdict or ledger attestation failed."),
+                    False,
+                )
+        else:
+            from . import gate, guards
+
+            t_status: Optional[str] = None
+            t_phase: Optional[str] = None
+            if subcmd == "transition-phase":
+                _s, t_status, t_phase = guards.ledger_cli_ticket_info(
+                    cmd, os.path.realpath(data.get("cwd") or os.getcwd()), sdir, agent
+                )
+            fail_reject_sub = subcmd in ("init", "deactivate", "restore-ledger") or (
+                subcmd == "transition-phase" and t_status == "completed"
+            )
+            if (
+                fail_reject_sub
+                and _tool_response_failed(data)
+                and hashlib.sha256(raw_bytes).hexdigest() != ticket.get("pre_sha256")
+            ):
+                return (
+                    block(
+                        ctx,
+                        "post-bash",
+                        f"Blocked (HMAC tamper): plan-ledger.json changed during failed {subcmd} command.",
+                    ),
+                    False,
+                )
+            if led_after is not None:
+                pre_completed = set(ticket.get("pre_completed") or [])
+                completed_after = [
+                    p["id"]
+                    for p in (led_after.get("phases") or [])
+                    if isinstance(p, dict) and p.get("status") == "completed"
+                ]
+                check_pids = [pid for pid in completed_after if pid not in pre_completed]
+                if (
+                    subcmd == "transition-phase"
+                    and t_status == "completed"
+                    and hashlib.sha256(raw_bytes).hexdigest() != ticket.get("pre_sha256")
+                ):
+                    pid = t_phase or (ctx.phase["id"] if ctx.phase else None)
+                    if pid and pid not in check_pids:
+                        check_pids.append(pid)
+                for pid in check_pids:
+                    verdict = gate.latest_verdict(ctx.proj, pid)
+                    if verdict is None or verdict.get("verdict") != "PASS" or not hs.verify_verdict_hmac(
+                        home, sdir, verdict
+                    ):
+                        return (
+                            block(
+                                ctx,
+                                "post-bash",
+                                "Blocked (HMAC tamper): completed phase transition lacks host-attested verdict.",
+                            ),
+                            False,
+                        )
+            ok = hs.consume_cli_ticket_and_sign(home, sdir, ticket_id, raw_bytes)
+            if not ok:
+                msg = (
+                    "Blocked (HMAC tamper): restore-ledger refused unauthenticated .ledger.last-good.json."
+                    if subcmd == "restore-ledger"
+                    else "Blocked (HMAC tamper): plan-ledger.json modified without valid ticket authorization."
+                )
+                return (block(ctx, "post-bash", msg), False)
+
+        if led_after is None or led_after.get("active_phase_id") is None:
+            return (0, False)
+        return (None, True)
+
+    # No matching CLI ticket: enforce seal / digest integrity.
+    if raw_bytes is None:
+        if sealed:
+            return (
+                block(
+                    ctx,
+                    "post-bash",
+                    "Blocked (HMAC tamper): plan-ledger.json was removed without a valid ledger-cli ticket.",
+                ),
+                False,
+            )
+        return (None, False)
+    if sealed:
+        led_after, dig_tampered = core.load_ledger(ctx.proj)
+        if led_after is None or dig_tampered or not hs.verify_ledger_hmac(
+            home, sdir, raw_bytes, seal_if_missing=False
+        ):
+            return (
+                block(
+                    ctx,
+                    "post-bash",
+                    "Blocked (HMAC tamper): plan-ledger.json modified outside a ticketed ledger-cli.py call "
+                    "(host HMAC mismatch).",
+                ),
+                False,
+            )
+    elif ctx.tampered or ctx.corrupt:
+        return (
+            block(ctx, "post-bash", "Blocked: plan-ledger.json failed integrity verification after Bash command."),
+            False,
+        )
+    return (None, True)
+
+
 def on_post_bash(data: Dict[str, Any]) -> int:
-    ctx = _resolve_tool_context(data)
-    if ctx is None or (data.get("agent_type") or "") == "phase-verifier":
+    ctx = _resolve_tool_context(data, check_hmac=True, seal_if_missing=False, keep_sealed_completed=True)
+    if ctx is None:
+        return 0
+    rc_hmac, cont = _post_bash_verify_hmac(ctx, data)
+    if rc_hmac is not None:
+        return rc_hmac
+    if not cont or (data.get("agent_type") or "") == "phase-verifier":
         return 0
     if not ctx.ledger.get("strict_scope_lock", True) or ctx.phase is None or not ctx.proj.is_git:
         return 0
@@ -480,7 +1000,7 @@ def on_verifier_bash(data: Dict[str, Any]) -> int:
 # ---------------------------------------------------------------- completion
 
 def on_task_completed(data: Dict[str, Any]) -> int:
-    ctx = context(data)
+    ctx = context(data, check_hmac=True, seal_if_missing=False)
     if ctx is None:
         return 0
     if ctx.corrupt:
@@ -497,7 +1017,13 @@ def on_task_completed(data: Dict[str, Any]) -> int:
             phase = find_phase(ledger, m.group("phase"))
     elif task_id and os.environ.get("CLAUDE_CODE_TASK_LIST_ID") == ledger["plan_id"]:
         phase = next((p for p in ledger["phases"] if str(p.get("task_id")) == task_id), None)
-    if phase is None or phase.get("status") == "completed":
+    if phase is None:
+        if ctx.tampered:
+            return block(ctx, "task-completed", (
+                f"Blocked: plan-ledger.json failed integrity/HMAC verification in {ctx.proj.state_dir}. "
+                f"Run `{core.cli_cmd()} restore-ledger` first."))
+        return 0
+    if phase.get("status") == "completed" and not ctx.tampered:
         return 0
     key = f"task:{task_id or phase['id']}"
     # The gate runs on every attempt; a failing gate always blocks (exit 2). The strike count only
@@ -507,27 +1033,25 @@ def on_task_completed(data: Dict[str, Any]) -> int:
     try:
         from . import gate
 
-        ok, failures, fp, results = gate.run_gate(ctx.proj, ledger, phase, ctx.tampered)
+        ok, failures, fp, results = gate.run_gate(
+            ctx.proj, ledger, phase, ctx.tampered, require_verdict_hmac=True
+        )
     except Exception as exc:  # noqa: BLE001 - a crashed gate is a failed gate, never a pass
         ok, fp, results = False, "unavailable", []
         failures = [f"the completion gate raised an internal error ({type(exc).__name__}: {exc}); "
                     "fix the plan state and retry"]
-    try:
+    with contextlib.suppress(Exception):
         core.log(ctx.proj, "gate_result", phase_id=phase["id"], ok=ok, fingerprint=fp,
                  failures=[f[:500] for f in failures],
                  results=[{k: r.get(k) for k in ("label", "cmd", "exit", "seconds", "output_sha256")}
                           for r in results])
-    except Exception:  # noqa: BLE001 - logging must not decide the outcome
-        pass
     if not ok:
         try:
             _report_failed_gate(ctx.proj, phase["id"], task_id, key, failures)
         except Exception as exc:  # noqa: BLE001 - a failed gate blocks even if reporting breaks
-            try:
+            with contextlib.suppress(Exception):
                 print(f"Blocked: {phase['id']} completion gate failed (strike counter unavailable: "
                       f"{type(exc).__name__}):\n- " + "\n- ".join(failures), file=sys.stderr)
-            except Exception:  # noqa: BLE001
-                pass
         return 2
     _clear_strikes(ctx.proj, key)
     core.log(ctx.proj, "gate_pass", phase_id=phase["id"], fingerprint=fp,
@@ -545,10 +1069,8 @@ def _report_failed_gate(proj: Project, phase_id: str, task_id: str, key: str,
                 f"{STRIKE_LIMIT}-strike limit is reached). ESCALATION: stop retrying; end your turn "
                 "and ask the user how to proceed. The task stays open and the ledger will not "
                 "advance until the gate passes. Failures:")
-        try:
+        with contextlib.suppress(Exception):
             core.log(proj, "gate_strike_limit", phase_id=phase_id, task_id=task_id, attempts=attempt)
-        except Exception:  # noqa: BLE001 - logging must not decide the outcome
-            pass
     print(head + "\n- " + "\n- ".join(failures), file=sys.stderr)
 
 
@@ -585,13 +1107,11 @@ def _bump_strikes(proj: Project, key: str) -> int:
 
 
 def _clear_strikes(proj: Project, key: str) -> None:
-    try:
+    with contextlib.suppress(Exception):
         with core.Lock(proj.state_dir, timeout=5):
             counters = core.retries(proj)
             if counters.pop(key, None) is not None:
                 core.set_retries(proj, counters)
-    except Exception:  # noqa: BLE001 - clearing is best effort; the gate already passed
-        pass
 
 
 def _sentences(msg: str) -> List[str]:
@@ -636,10 +1156,27 @@ def _read_cv_state(path: str) -> Optional[Dict[str, Any]]:
         return None
 
 
+def _safe_git_args() -> Tuple[str, ...]:
+    hooks_dir = core.HOOKS_DIR
+    runtime_dir = os.path.normpath(
+        os.path.join(hooks_dir, "..", "..", "..", "..", "core", "runtime", "hooks")
+    )
+    if os.path.isdir(runtime_dir) and runtime_dir not in sys.path:
+        sys.path.append(runtime_dir)
+    if hooks_dir not in sys.path:
+        sys.path.insert(0, hooks_dir)
+    try:
+        import _harness_contain
+
+        return _harness_contain.SAFE_GIT_ARGS
+    except ImportError:
+        return ("-c", "core.fsmonitor=false", "-c", "core.quotepath=false")
+
+
 def _git_out(root: str, args: List[str]) -> Tuple[int, str]:
     try:
         proc = subprocess.run(
-            ["git", *args], cwd=root, stdin=subprocess.DEVNULL,
+            ["git", *_safe_git_args(), *args], cwd=root, stdin=subprocess.DEVNULL,
             capture_output=True, text=True, errors="replace", timeout=3.0, check=False,
         )
         return proc.returncode, proc.stdout
@@ -661,6 +1198,35 @@ def _cv_last_stop_matches(state: Optional[Dict[str, Any]], cur_key: str, session
     return None
 
 
+def _parse_v2_status_meta(stdout: str) -> Tuple[str, int, bool, str]:
+    """Extract (head, stash_count, dirty, status_fingerprint) from porcelain=v2 --branch --show-stash -z."""
+    head = ""
+    stash_count = 0
+    status_tokens: List[str] = []
+    tokens = stdout.split("\0")
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        i += 1
+        if not tok:
+            continue
+        if tok.startswith("# "):
+            if tok.startswith("# branch.oid "):
+                oid = tok[len("# branch.oid ") :].strip()
+                head = "" if oid == "(initial)" else oid
+            elif tok.startswith("# stash "):
+                raw_n = tok[len("# stash ") :].strip()
+                if raw_n.isdigit():
+                    stash_count = int(raw_n)
+            continue
+        status_tokens.append(tok)
+        if tok[0] == "2" and i < n:
+            status_tokens.append(tokens[i])
+            i += 1
+    return head, stash_count, bool(status_tokens), core.sha256_text("\0".join(status_tokens))
+
+
 def _cv_stop_blocked(proj: Project, session_id: str) -> bool:
     """Coordinate with claude-verification's verify_on_stop.py (contract commit 96eeaf88eaac).
     Returns True when verify_on_stop.py blocked this Stop state, so NPD defers silently (F-094)."""
@@ -674,20 +1240,20 @@ def _cv_stop_blocked(proj: Project, session_id: str) -> bool:
         f"{core.sha256_text(os.path.realpath(proj.root))[:16]}.json",
     )
     state = _read_cv_state(state_file)
-    rc_st, status = _git_out(proj.root, ["status", "--porcelain", "-z", "--untracked-files=normal"])
+    rc_st, v2_out = _git_out(
+        proj.root,
+        ["status", "--porcelain=v2", "--branch", "--show-stash", "-z", "--untracked-files=normal"],
+    )
     if rc_st != 0:
         return False
-    dirty = bool(status.strip("\0\n "))
+    head, stash_count, dirty, status_fp = _parse_v2_status_meta(v2_out)
     if state is None and not dirty:
         return False
-    rc_h, head_out = _git_out(proj.root, ["rev-parse", "--verify", "-q", "HEAD"])
-    head = head_out.strip() if rc_h == 0 else ""
     stash = ""
-    rc_sr, _ = _git_out(proj.root, ["rev-parse", "--verify", "-q", "refs/stash"])
-    if rc_sr == 0:
+    if stash_count > 0:
         rc_sl, stash_out = _git_out(proj.root, ["stash", "list", "--format=%H"])
         stash = stash_out.strip() if rc_sl == 0 else ""
-    cur_key = f"{head}:{core.sha256_text(status)}:{stash}"
+    cur_key = f"{head}:{status_fp}:{stash}"
 
     matched = _cv_last_stop_matches(state, cur_key, session_id)
     if matched is not None:
@@ -712,7 +1278,7 @@ def on_stop(data: Dict[str, Any]) -> int:
     msg = data.get("last_assistant_message") or ""
     if not claims_completion(msg) or is_question(msg):
         return 0
-    ctx = context(data)
+    ctx = context(data, check_hmac=True, seal_if_missing=False)
     if ctx is None:
         return 0
     if ctx.corrupt:
@@ -721,43 +1287,47 @@ def on_stop(data: Dict[str, Any]) -> int:
             "recover plan state before claiming completion."))
     phase = ctx.phase
     if phase is None or phase.get("status") not in ("in_progress", "awaiting_verification"):
+        if not ctx.tampered:
+            return 0
+    open_ids = [a["id"] for a in unpassed(phase)] if phase is not None else []
+    if not open_ids and not ctx.reanchor and not ctx.tampered:
         return 0
-    open_ids = [a["id"] for a in unpassed(phase)]
-    if not open_ids and not ctx.reanchor:
-        return 0
+    pid = phase["id"] if phase is not None else str(ctx.ledger.get("active_phase_id") or "plan")
     key = f"stop:{data.get('session_id')}"
     if _count(core.retries(ctx.proj).get(key)) >= STOP_STRIKE_LIMIT:
         print(
             f"plan-engine: Stop gate letting turn end after {STOP_STRIKE_LIMIT} failed retries; "
-            f"{phase['id']} still has unpassed criteria {open_ids or 'none'}.",
+            f"{pid} still has unpassed criteria {open_ids or 'none'}.",
             file=sys.stderr,
         )
         return 0
     sid = str(data.get("session_id") or "")
     if _cv_stop_blocked(ctx.proj, sid):
         try:
-            core.log(ctx.proj, "stop_deferred_to_cv", phase_id=phase["id"], session_id=data.get("session_id"))
+            core.log(ctx.proj, "stop_deferred_to_cv", phase_id=pid, session_id=data.get("session_id"))
         except OSError:
             pass
         return 0
     attempt = _bump_strikes(ctx.proj, key)
     if attempt > STOP_STRIKE_LIMIT:
         try:
-            core.log(ctx.proj, "stop_strike_limit", phase_id=phase["id"],
+            core.log(ctx.proj, "stop_strike_limit", phase_id=pid,
                      session_id=data.get("session_id"), attempts=attempt)
         except OSError:
             pass
         print(
             f"plan-engine: Stop gate letting turn end after {STOP_STRIKE_LIMIT} failed retries; "
-            f"{phase['id']} still has unpassed criteria {open_ids or 'none'}.",
+            f"{pid} still has unpassed criteria {open_ids or 'none'}.",
             file=sys.stderr,
         )
         return 0
     problems = []
     if open_ids:
-        problems.append(f"{phase['id']} still has unpassed criteria {open_ids}")
+        problems.append(f"{pid} still has unpassed criteria {open_ids}")
     if ctx.reanchor:
         problems.append("a re-anchor is pending")
+    if ctx.tampered:
+        problems.append("plan-ledger.json failed integrity/HMAC verification")
     from . import render
 
     if attempt == STOP_STRIKE_LIMIT:
