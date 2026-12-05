@@ -1,0 +1,7 @@
+# Lint/format gate (installed by the verification kit). Human-owned: Claude may not edit it.
+# target-version is inferred from requires-python in pyproject.toml.
+line-length = 100
+
+[lint]
+# E722 bare except; PGH003/PGH004 blanket type-ignore/noqa; RUF100 unused noqa; PT pytest style.
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "PT", "PGH", "RUF"]
