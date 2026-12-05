@@ -779,6 +779,7 @@ def shell_words(word: str, kinds: str, cwd: str) -> Optional[List[str]]:
 
 
 _PYTHON_RE = re.compile(r"python(\d+(\.\d+)*)?")
+_INTERP_WORD_RE = re.compile(r"\b(?:python|node|ruby|perl)(?:\d+(?:\.\d+)*)?\b")
 
 
 def _installed_paths(name: str) -> Set[str]:
@@ -1737,6 +1738,40 @@ def _is_direct_readonly_sanctioned_cli(argv: Sequence[str], unk: Sequence[bool])
     return not _cli_args_may_mutate(argv[script + 1:], unk[script + 1:], from_input=False)
 
 
+def _scan_shell_c(
+    tokens: Sequence[str], is_unk: Sequence[bool], start: int, *, stop_on_unk: bool
+) -> Tuple[int, bool, bool]:
+    """Scan POSIX/bash/zsh options after a shell command; return (operand_idx, saw_c, saw_unk)."""
+    j = start
+    saw_c = False
+    saw_unk = False
+    n = len(tokens)
+    while j < n:
+        if is_unk[j]:
+            saw_unk = True
+            if stop_on_unk:
+                break
+            j += 1
+            continue
+        x = tokens[j]
+        if x in ("--rcfile", "--init-file"):
+            j += 2
+            continue
+        if x in ("--", "-", "+"):
+            j += 1
+            break
+        if x.startswith("--"):
+            j += 1
+            continue
+        if len(x) > 1 and x[0] in "-+":
+            if x[0] == "-" and "c" in x[1:]:
+                saw_c = True
+            j += 1 + x[1:].count("o") + x[1:].count("O")
+            continue
+        break
+    return j, saw_c, saw_unk
+
+
 def _argv_invokes_mutating_cli(
     argv: List[str],
     unk: List[bool],
@@ -1775,30 +1810,7 @@ def _argv_invokes_mutating_cli(
                     return True
                 continue
             if name in SHELLS:
-                j = i + 1
-                saw_unk = False
-                saw_c = False
-                while j < len(argv):
-                    if unk[j]:
-                        saw_unk = True
-                        j += 1
-                        continue
-                    x = argv[j]
-                    if x in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file"):
-                        j += 2
-                        continue
-                    if x == "--":
-                        j += 1
-                        break
-                    if x.startswith("--"):
-                        j += 1
-                        continue
-                    if len(x) > 1 and x[0] in "-+":
-                        if x[0] == "-" and "c" in x[1:]:
-                            saw_c = True
-                        j += 2 if x[-1] in ("o", "O") else 1
-                        continue
-                    break
+                j, saw_c, saw_unk = _scan_shell_c(argv, unk, i + 1, stop_on_unk=False)
                 c_code = argv[j] if saw_c and j < len(argv) and not unk[j] else None
                 c_unk = saw_c and j < len(argv) and unk[j]
                 if saw_c:
@@ -2011,32 +2023,31 @@ def _mentions_mutating_cli_text(
                 ):
                     return True
                 stripped, stripped_unk = _strip_cli_wrappers(argv, unk)
-                if not stripped or stripped_unk[0] or _is_direct_readonly_sanctioned_cli(stripped, stripped_unk):
+                if not stripped or _is_direct_readonly_sanctioned_cli(stripped, stripped_unk):
                     continue
-                s_base = os.path.basename(stripped[0])
-                if s_base in DATA_ONLY_CMDS:
+                if not stripped_unk[0] and os.path.basename(stripped[0]) in DATA_ONLY_CMDS:
                     continue
-                tok_bases = [os.path.basename(w) for w, u in zip(stripped, stripped_unk) if not u]
+                argv_non_unk = [w for w, u in zip(argv, unk) if not u]
+                tok_bases = [os.path.basename(w) for w in argv_non_unk]
                 is_sh = any(tb in SHELLS for tb in tok_bases)
                 is_interp = any(
                     tb not in SHELLS
                     and (_PYTHON_RE.fullmatch(tb) is not None or tb.rstrip("0123456789.") in INTERPRETERS)
                     for tb in tok_bases
-                )
+                ) or (is_sh and any(_INTERP_WORD_RE.search(w) is not None for w in argv_non_unk))
                 if not (is_sh or is_interp):
                     continue
                 if lexed.heredocs:
                     if depth >= CHECK_BASH_MAX_DEPTH:
-                        if has_cli_marker:
+                        if has_cli_marker or any(_text_has_cli_marker(b) for _d, _q, b in lexed.heredocs):
                             return True
                     else:
                         for _d, _q, body in lexed.heredocs:
-                            if is_sh:
-                                if _mentions_mutating_cli_text(
-                                    body, seg_cwds, state_dir, depth + 1, has_cli_marker
-                                ):
-                                    return True
-                            elif _text_has_cli_marker(body):
+                            if is_interp and _text_has_cli_marker(body):
+                                return True
+                            if is_sh and _mentions_mutating_cli_text(
+                                body, seg_cwds, state_dir, depth + 1, has_cli_marker
+                            ):
                                 return True
                 for (op, target), rk in zip(seg.redirects, seg.redirect_kinds):
                     if op != "<<<":
@@ -2051,16 +2062,16 @@ def _mentions_mutating_cli_text(
                             return True
                         continue
                     for tv, _tk in exp:
+                        if is_interp and _text_has_cli_marker(tv):
+                            return True
                         if is_sh:
                             if depth >= CHECK_BASH_MAX_DEPTH:
-                                if has_cli_marker:
+                                if has_cli_marker or _text_has_cli_marker(tv):
                                     return True
                             elif _mentions_mutating_cli_text(
                                 tv, seg_cwds, state_dir, depth + 1, has_cli_marker
                             ):
                                 return True
-                        elif _text_has_cli_marker(tv):
-                            return True
     return False
 
 
@@ -4176,23 +4187,9 @@ def _nested_shell_problem(seq: List[Word], cwds: List[Optional[str]], state_dir:
             unknown = not all(x.known for x in rest)
             code = " ".join(x.value for x in rest)
         elif name in SHELLS:
-            j, has_c = i + 1, False
-            while j < len(seq):
-                x = seq[j].value
-                if x in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file"):
-                    j += 2
-                    continue
-                if x == "--":
-                    j += 1
-                    break
-                if x.startswith("--"):
-                    j += 1
-                    continue
-                if len(x) > 1 and x[0] in "-+":
-                    has_c = has_c or (x[0] == "-" and "c" in x[1:])
-                    j += 1
-                    continue
-                break
+            j, has_c, _saw_unk = _scan_shell_c(
+                [s.value for s in seq], [not s.known for s in seq], i + 1, stop_on_unk=True
+            )
             if has_c and j < len(seq):
                 code = seq[j].value
                 unknown = not seq[j].known

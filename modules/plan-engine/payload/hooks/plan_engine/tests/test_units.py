@@ -4931,12 +4931,23 @@ class TestChainedTicketsAndMutatingCliGuard(unittest.TestCase):
                         'bash -c -e \'python3 "$PLAN_ENGINE_CLI" link-task P1 1\'',
                         'bash -c -- \'python3 "$PLAN_ENGINE_CLI" link-task P1 1\'',
                         'bash -co errexit \'python3 "$PLAN_ENGINE_CLI" link-task P1 1\'',
+                        'bash -oc errexit \'python3 "$PLAN_ENGINE_CLI" link-task P1 1\'',
+                        'bash -eoc errexit \'python3 "$PLAN_ENGINE_CLI" link-task P1 1\'',
+                        'bash -Oc extglob \'python3 "$PLAN_ENGINE_CLI" link-task P1 1\'',
+                        'bash -oo errexit nounset -c \'python3 "$PLAN_ENGINE_CLI" link-task P1 1\'',
+                        'bash +oc errexit -c \'python3 "$PLAN_ENGINE_CLI" link-task P1 1\'',
+                        'bash -c - \'python3 "$PLAN_ENGINE_CLI" link-task P1 1\'',
+                        'bash -c + \'python3 "$PLAN_ENGINE_CLI" link-task P1 1\'',
                         'bash <<\'EOF\'\nbash -c \'bash -c "bash -c \\"python3 \\$PLAN_ENGINE_CLI status\\""\'\nEOF',
                         'bash <<\'EOF\'\nbash -c \'bash -c "eval python3 \\$PLAN_ENGINE_CLI status"\'\nEOF',
                         'echo link-task | stdbuf -o0 xargs python3 "$PLAN_ENGINE_CLI"',
                         'echo link-task | caffeinate -t 5 xargs python3 "$PLAN_ENGINE_CLI"',
                         'find . -exec xargs python3 "$PLAN_ENGINE_CLI" \\;',
                         'caffeinate -t 5 bash <<\'EOF\'\npython3 "$PLAN_ENGINE_CLI" link-task P1 1\nEOF',
+                        'gtimeout "$(echo 5)" bash <<\'EOF\'\npython3 "$PLAN_ENGINE_CLI" link-task P1 1\nEOF',
+                        'stdbuf -o"$(echo 0)" bash <<\'EOF\'\npython3 "$PLAN_ENGINE_CLI" link-task P1 1\nEOF',
+                        'caffeinate -t"$(echo 5)" python3 <<< \'import os; os.system(os.environ["PLAN_ENGINE_CLI"])\'',
+                        'bash -c \'python3 -\' <<< \'from plan_engine import cli; cli.main(["link-task", "P1", "1"])\'',
                         'stdbuf -o0 python3 <<< \'import os; os.system(os.environ["PLAN_ENGINE_CLI"])\'',
                         'setsid python3 <<\'EOF\'\nfrom plan_engine import cli; cli.main(["link-task", "P1", "1"])\nEOF',
                         'gtimeout 5 bash -ce \'python3 "$PLAN_ENGINE_CLI" link-task P1 1\'',
@@ -4958,12 +4969,26 @@ class TestChainedTicketsAndMutatingCliGuard(unittest.TestCase):
                         'bash -ce \'python3 "$PLAN_ENGINE_CLI" status\'',
                         'bash -c -e \'python3 "$PLAN_ENGINE_CLI" status\'',
                         'bash -c -- \'python3 "$PLAN_ENGINE_CLI" status\'',
+                        'bash -oc errexit \'python3 "$PLAN_ENGINE_CLI" status\'',
+                        'bash -c - \'python3 "$PLAN_ENGINE_CLI" status\'',
+                        'bash -c \'cat\' <<< \'python3 "$PLAN_ENGINE_CLI" status\'',
                         'caffeinate -t 5 python3 "$PLAN_ENGINE_CLI" status',
                         'stdbuf -o0 bash <<\'EOF\'\npython3 "$PLAN_ENGINE_CLI" status\nEOF',
                         'gtimeout 5 python3 "$PLAN_ENGINE_CLI" status',
                         'cat bash <<< \'python3 "$PLAN_ENGINE_CLI" link-task P1 1\'',
                     ):
                         self.assertFalse(guards.mentions_mutating_ledger_cli(ok_cmd, d, p.state_dir), ok_cmd)
+
+                    # check_bash (_nested_shell_problem) also parses clustered -oc / -oo / lone - / +
+                    for nested_bad in (
+                        'bash -oc errexit "rm -rf ~/.claude"',
+                        'bash -eoc errexit "rm -rf ~/.claude"',
+                        'bash -oo errexit nounset -c "rm -rf ~/.claude"',
+                        'bash -c - "rm -rf ~/.claude"',
+                        'bash -c + "rm -rf ~/.claude"',
+                    ):
+                        self.assertIsNotNone(guards.check_bash(nested_bad, d, p.state_dir, ""), nested_bad)
+                    self.assertIsNone(guards.check_bash('bash -oc errexit "echo safe"', d, p.state_dir, ""))
             finally:
                 os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
 
