@@ -48,13 +48,16 @@ jobs:
           just --version
           shasum --version || true
 
+      - name: Verify shared runtime sync and manifest parity
+        run: python3 scripts/sync-shared.py --check
+
       - name: Syntax check shell scripts (bash -n)
         run: |
           bash -n install.sh bin/claude-harness
-          find modules -name '*.sh' -print0 | xargs -0 bash -n
+          find plugins -name '*.sh' -print0 | xargs -0 bash -n
 
       - name: Lint with ruff
-        run: ruff check core modules tests
+        run: ruff check core plugins scripts tests
 
       - name: Run core and installer unit tests
         env:
@@ -64,48 +67,103 @@ jobs:
       - name: Run plan-engine unit tests
         env:
           PYTHONDONTWRITEBYTECODE: "1"
-        run: python3 -m unittest discover -s modules/plan-engine/payload/hooks/plan_engine/tests -v
+        run: python3 -m unittest discover -s plugins/plan-engine/hooks/plan_engine/tests -v
 
-      - name: Run verification module selftest
+      - name: Run verification plugin selftest
         env:
           PYTHONDONTWRITEBYTECODE: "1"
-        run: bash modules/verification/selftest.sh
+        run: bash plugins/verification/selftest.sh
 
-      - name: Run plan-engine module selftest
+      - name: Run plan-engine plugin selftest
         env:
           PYTHONDONTWRITEBYTECODE: "1"
-        run: bash modules/plan-engine/payload/hooks/plan_engine/selftest.sh
+        run: bash plugins/plan-engine/hooks/plan_engine/selftest.sh
 
-      - name: Hermetic install -> check -> uninstall round-trip
+      - name: Hermetic seeded v0.2.0 migration round-trip
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
           set -euo pipefail
-          SANDBOX_HOME="$(mktemp -d "${RUNNER_TEMP:-/tmp}/harness-ci-home.XXXXXX")"
-          MOCK_BIN="$(mktemp -d "${RUNNER_TEMP:-/tmp}/harness-ci-bin.XXXXXX")"
+          REPO_ROOT="$PWD"
+          SANDBOX_HOME="$(mktemp -d "${RUNNER_TEMP:-/tmp}/harness-ci-mig-home.XXXXXX")"
+          MOCK_BIN="$(mktemp -d "${RUNNER_TEMP:-/tmp}/harness-ci-mig-bin.XXXXXX")"
           trap 'rm -rf "$SANDBOX_HOME" "$MOCK_BIN"' EXIT
 
           cat >"$MOCK_BIN/claude" <<'EOF'
           #!/usr/bin/env bash
           if [ "${1:-}" = "--version" ]; then
-            echo "2.1.333 (Claude Code)"
+            echo "2.1.337 (Claude Code)"
             exit 0
           fi
           exit 0
           EOF
           chmod 0755 "$MOCK_BIN/claude"
 
-          mkdir -p "$SANDBOX_HOME/.claude/skills/my-custom-skill"
-          cat >"$SANDBOX_HOME/.claude/settings.json" <<'EOF'
-          {
-            "theme": "solarized",
-            "customKey": {
-              "keep": true
-            }
-          }
+          python3 - "$SANDBOX_HOME" <<'EOF'
+          import hashlib, json, pathlib, sys
+          home = pathlib.Path(sys.argv[1])
+          cdir = home / ".claude"
+          (cdir / "hooks").mkdir(parents=True, exist_ok=True)
+          (cdir / "agents").mkdir(parents=True, exist_ok=True)
+          (cdir / "skills" / "plan-init").mkdir(parents=True, exist_ok=True)
+          (cdir / "skills" / "my-custom-skill").mkdir(parents=True, exist_ok=True)
+          (cdir / "plan-state" / "active").mkdir(parents=True, exist_ok=True)
+          (cdir / "plan-state" / "projects" / "demo-proj").mkdir(parents=True, exist_ok=True)
+
+          owned = {}
+          for script in ("guard_bash.py", "ledger-cli.py", "pip_guard.py"):
+              p = cdir / "hooks" / script
+              body = f"#!/bin/sh\n# v0.2.0 {script}\nexit 0\n".encode("utf-8")
+              p.write_bytes(body)
+              owned[f"hooks/{script}"] = hashlib.sha256(body).hexdigest()
+
+          br = cdir / "agents" / "blind-reviewer.md"
+          br_text = (
+              "---\nname: blind-reviewer\nomitClaudeMd: true\nhooks:\n  PreToolUse:\n"
+              '    - command: "python3 -I \\"$HOME/.claude/hooks/guard_blind_reviewer.py\\""\n---\n'
+              "You are a clean-room code reviewer.\n"
+          )
+          br.write_text(br_text, encoding="utf-8")
+          owned["agents/blind-reviewer.md"] = hashlib.sha256(br_text.encode("utf-8")).hexdigest()
+
+          pi = cdir / "skills" / "plan-init" / "SKILL.md"
+          pi_text = "---\nname: plan-init\n---\nRun python3 \"$PLAN_ENGINE_CLI\" resolve-dir (ledger-cli).\n"
+          pi.write_text(pi_text, encoding="utf-8")
+          owned["skills/plan-init/SKILL.md"] = hashlib.sha256(pi_text.encode("utf-8")).hexdigest()
+
+          (cdir / "skills" / "my-custom-skill" / "SKILL.md").write_text(
+              "# Custom Skill\nDo not delete.\n", encoding="utf-8"
+          )
+          (cdir / "settings.json").write_text(
+              json.dumps(
+                  {
+                      "theme": "solarized",
+                      "customKey": {"keep": True},
+                      "env": {"PLAN_ENGINE_CLI": f"{cdir}/hooks/ledger-cli.py"},
+                      "hooks": {
+                          "PreToolUse": [
+                              {"matcher": "Bash", "hooks": [{"type": "command", "command": "python3 -I \"$HOME/.claude/hooks/guard_bash.py\""}]}
+                          ]
+                      },
+                  },
+                  indent=2,
+              ) + "\n",
+              encoding="utf-8",
+          )
+          (cdir / "CLAUDE.md").write_text(
+              "# My Personal Notes\nKeep this line.\n\n"
+              "<!-- plan-engine:begin v1 -->\n## Multi-phase plan engine\n<!-- plan-engine:end -->\n",
+              encoding="utf-8",
+          )
+          (cdir / "plan-state" / "active" / "demo-proj.root").write_text("/tmp/demo\n", encoding="utf-8")
+          (cdir / "plan-state" / "projects" / "demo-proj" / "plan-ledger.json").write_text(
+              '{"plan_id":"demo"}\n', encoding="utf-8"
+          )
+          (cdir / ".claude-harness-manifest.json").write_text(
+              json.dumps({"schema": 1, "version": "0.2.0", "owned_files": owned}, indent=2) + "\n",
+              encoding="utf-8",
+          )
           EOF
-          printf '# My Personal Notes\nKeep this line.\n' >"$SANDBOX_HOME/.claude/CLAUDE.md"
-          printf '# Custom Skill\nDo not delete.\n' >"$SANDBOX_HOME/.claude/skills/my-custom-skill/SKILL.md"
 
           unset CLAUDE_CONFIG_DIR
           export HOME="$SANDBOX_HOME"
@@ -115,46 +173,233 @@ jobs:
           export CLAUDE_HARNESS_TMP="${RUNNER_TEMP:-/tmp}"
           export PATH="$MOCK_BIN:$PATH"
 
-          bash install.sh --with-python-hooks
+          # SessionStart must emit CRITICAL warning when v0.2.0 artifacts coexist with v0.3.0 plugins
+          python3 - "$REPO_ROOT" "$SANDBOX_HOME" <<'EOF'
+          import json, subprocess, sys
+          repo_root, home = sys.argv[1:3]
+          payload = json.dumps({"hook_event_name": "SessionStart", "source": "startup", "session_id": "ci-mig", "cwd": home})
+          for cmd in (
+              ["python3", "-I", f"{repo_root}/plugins/verification/hooks/verify_session.py"],
+              ["bash", f"{repo_root}/plugins/plan-engine/hooks/session-reinject.sh"],
+          ):
+              proc = subprocess.run(cmd, input=payload, text=True, capture_output=True, check=False)
+              assert proc.returncode == 0, (cmd, proc.returncode, proc.stderr)
+              assert "CRITICAL" in proc.stderr, (cmd, proc.stderr)
+              out = json.loads(proc.stdout)
+              ctx = out["hookSpecificOutput"]["additionalContext"]
+              assert "CRITICAL" in ctx and "claude-harness migrate" in ctx, (cmd, ctx)
+          EOF
 
-          "$SANDBOX_HOME/.local/bin/claude-harness" check
-          "$SANDBOX_HOME/.local/bin/claude-harness" status --json | python3 -c '
+          bash install.sh
+
+          # harden and check must refuse unmigrated v0.2.0 hosts
+          if "$SANDBOX_HOME/.local/bin/claude-harness" harden; then
+            echo "ERROR: harden unexpectedly succeeded before migrate" >&2
+            exit 1
+          fi
+          if "$SANDBOX_HOME/.local/bin/claude-harness" check; then
+            echo "ERROR: check unexpectedly succeeded before migrate" >&2
+            exit 1
+          fi
+
+          # Migrate and re-run idempotently
+          "$SANDBOX_HOME/.local/bin/claude-harness" migrate
+          "$SANDBOX_HOME/.local/bin/claude-harness" migrate --json | python3 -c '
           import json, sys
-          data = json.load(sys.stdin)
-          assert data["installed"] is True, data
-          assert data["drift"] == "clean", data
-          assert data["modules"] == ["verification", "verification-kit", "plan-engine", "python-hooks"], data
+          d = json.load(sys.stdin)
+          assert d["status"] == "ok", d
+          assert d["removed_files"] == [], d
+          assert d["stripped_hooks_count"] == 0, d
+          assert d["removed_manifest"] is False, d
           '
 
           python3 - "$SANDBOX_HOME" <<'EOF'
           import json, pathlib, sys
-          home = pathlib.Path(sys.argv[1])
-          settings = json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8"))
+          cdir = pathlib.Path(sys.argv[1]) / ".claude"
+          assert not (cdir / ".claude-harness-manifest.json").exists()
+          assert not (cdir / "hooks" / "guard_bash.py").exists()
+          assert not (cdir / "agents" / "blind-reviewer.md").exists()
+          assert not (cdir / "skills" / "plan-init").exists()
+          assert (cdir / "skills" / "my-custom-skill" / "SKILL.md").is_file()
+          assert (cdir / "plan-state" / "projects" / "demo-proj" / "plan-ledger.json").is_file()
+          settings = json.loads((cdir / "settings.json").read_text(encoding="utf-8"))
           assert settings["theme"] == "solarized"
           assert settings["customKey"] == {"keep": True}
-          claude_md = (home / ".claude" / "CLAUDE.md").read_text(encoding="utf-8")
+          assert "PLAN_ENGINE_CLI" not in settings.get("env", {})
+          assert "hooks" not in settings
+          claude_md = (cdir / "CLAUDE.md").read_text(encoding="utf-8")
           assert "# My Personal Notes\nKeep this line." in claude_md
-          assert "<!-- plan-engine:begin" in claude_md
-          skill = (home / ".claude" / "skills" / "my-custom-skill" / "SKILL.md").read_text(encoding="utf-8")
-          assert "Do not delete." in skill
+          assert "plan-engine:begin" not in claude_md
           EOF
 
-          "$SANDBOX_HOME/.local/bin/claude-harness" uninstall
+          "$SANDBOX_HOME/.local/bin/claude-harness" harden
+          "$SANDBOX_HOME/.local/bin/claude-harness" check
+
+      - name: Hermetic piped install.sh -> harden -> drift -> rotate-key -> reseal-plans -> unharden -> uninstall round-trip
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -euo pipefail
+          REPO_ROOT="$PWD"
+          SANDBOX_HOME="$(mktemp -d "${RUNNER_TEMP:-/tmp}/harness-ci-home.XXXXXX")"
+          MOCK_BIN="$(mktemp -d "${RUNNER_TEMP:-/tmp}/harness-ci-bin.XXXXXX")"
+          TAR_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/harness-ci-tar.XXXXXX")"
+          trap 'rm -rf "$SANDBOX_HOME" "$MOCK_BIN" "$TAR_DIR"' EXIT
+
+          cat >"$MOCK_BIN/claude" <<'EOF'
+          #!/usr/bin/env bash
+          if [ "${1:-}" = "--version" ]; then
+            echo "2.1.337 (Claude Code)"
+            exit 0
+          fi
+          exit 0
+          EOF
+          chmod 0755 "$MOCK_BIN/claude"
+
+          mkdir -p "$SANDBOX_HOME/.claude"
+          cat >"$SANDBOX_HOME/.claude/settings.json" <<'EOF'
+          {
+            "theme": "solarized",
+            "customKey": {
+              "keep": true
+            }
+          }
+          EOF
+          printf '# My Personal Notes\nKeep this line.\n' >"$SANDBOX_HOME/.claude/CLAUDE.md"
+
+          TGZ_PATH="$TAR_DIR/claude-harness.tar.gz"
+          python3 - "$REPO_ROOT" "$TGZ_PATH" <<'EOF'
+          import pathlib, sys, tarfile
+          src = pathlib.Path(sys.argv[1])
+          dst = pathlib.Path(sys.argv[2])
+          bad = {".git", "__pycache__", ".DS_Store", ".venv", ".ruff_cache", ".pytest_cache", ".verify-tmp"}
+          def _flt(ti):
+              parts = pathlib.Path(ti.name).parts
+              return None if any(p in bad or p.endswith(".pyc") for p in parts) else ti
+          with tarfile.open(dst, "w:gz") as tf:
+              for item in ("core", "bin", "plugins", "LICENSE", "pyproject.toml", "install.sh", "VERSION", "README.md", "SECURITY.md", "CHANGELOG.md"):
+                  p = src / item
+                  if p.exists():
+                      tf.add(p, arcname=f"claude-harness-ci/{item}", filter=_flt)
+          EOF
+
+          unset CLAUDE_CONFIG_DIR
+          export HOME="$SANDBOX_HOME"
+          export CLAUDE_DIR="$SANDBOX_HOME/.claude"
+          export CLAUDE_HARNESS_SHARE_DIR="$SANDBOX_HOME/.local/share/claude-harness"
+          export CLAUDE_HARNESS_BIN_DIR="$SANDBOX_HOME/.local/bin"
+          export CLAUDE_HARNESS_TMP="${RUNNER_TEMP:-/tmp}"
+          export CLAUDE_HARNESS_TARBALL_URL="file://$TGZ_PATH"
+          export PATH="$MOCK_BIN:$PATH"
+
+          # Non-TTY piped install.sh must never block or mutate ~/.claude
+          cat install.sh | bash
+
+          python3 - "$SANDBOX_HOME" <<'EOF'
+          import json, pathlib, sys
+          cdir = pathlib.Path(sys.argv[1]) / ".claude"
+          assert not (cdir / "verify-state" / "hmac.key").exists()
+          assert not (cdir / ".claude-harness-hardening.json").exists()
+          settings = json.loads((cdir / "settings.json").read_text(encoding="utf-8"))
+          assert list(settings.keys()) == ["theme", "customKey"]
+          EOF
+
+          CLI="$SANDBOX_HOME/.local/bin/claude-harness"
+          "$CLI" harden
+          "$CLI" check
+          "$CLI" status --json | python3 -c '
+          import json, os, pathlib, stat, sys
+          data = json.load(sys.stdin)
+          assert data["hardened"] is True, data
+          assert data["hardening_state"] == "hardened", data
+          kpath = pathlib.Path(sys.argv[1]) / ".claude" / "verify-state" / "hmac.key"
+          st = os.lstat(kpath)
+          assert stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode) == 0o600, oct(st.st_mode)
+          assert len(kpath.read_bytes()) == 32
+          ' "$SANDBOX_HOME"
+
+          # Seed active sealed plan, check cache, and stop cache, then induce drift
+          python3 - "$REPO_ROOT" "$SANDBOX_HOME" <<'EOF'
+          import json, pathlib, sys
+          repo_root, home = sys.argv[1:3]
+          sys.path.insert(0, f"{repo_root}/core/runtime")
+          import _harness_state as hs
+          import _verify_state as vs
+
+          home_p = pathlib.Path(home)
+          cdir = home_p / ".claude"
+          proj = home_p / "proj"
+          proj.mkdir(parents=True, exist_ok=True)
+          sdir = cdir / "plan-state" / "projects" / "ci-proj"
+          sdir.mkdir(parents=True, exist_ok=True)
+          ledger = {"plan_id": "ci-plan", "project_root": str(proj), "active_phase_id": "P1", "phases": []}
+          ledger_bytes = (json.dumps(ledger, indent=2) + "\n").encode("utf-8")
+          (sdir / "plan-ledger.json").write_bytes(ledger_bytes)
+          sig = hs.sign_ledger_host(home, str(sdir), ledger_bytes, claude_dir=cdir)
+          assert sig
+          hs.record_check_pass(home, str(proj), "echo ok", "fp1", "cfh1", "sha_ok", claude_dir=cdir)
+          vs.write_state(str(proj), home, {"start_head": "abc", "verified": ["fp1:cfh1"]})
+
+          # Induce degraded_drift by dropping verify-state from sandbox.filesystem.denyRead
+          settings_p = cdir / "settings.json"
+          settings = json.loads(settings_p.read_text(encoding="utf-8"))
+          settings["sandbox"]["filesystem"]["denyRead"] = [
+              x for x in settings["sandbox"]["filesystem"]["denyRead"] if "verify-state" not in x
+          ]
+          settings_p.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+          EOF
+
+          "$CLI" status --json | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          assert data["hardened"] is False, data
+          assert data["hardening_state"] == "degraded_drift", data
+          '
+
+          # Plain harden must refuse during degraded_drift
+          if "$CLI" harden; then
+            echo "ERROR: plain harden unexpectedly succeeded in degraded_drift" >&2
+            exit 1
+          fi
+
+          # --rotate-key must purge caches/stops, rotate hmac.key, and lock needs_reseal
+          OLD_KEY_HEX=$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).read_bytes().hex())' "$SANDBOX_HOME/.claude/verify-state/hmac.key")
+          "$CLI" harden --rotate-key --json | python3 -c '
+          import json, os, pathlib, stat, sys
+          home, old_hex = sys.argv[1:3]
+          data = json.load(sys.stdin)
+          assert data["hardening_state"] == "hardened", data
+          assert data["rotated_key"] is True, data
+          assert len(data["deleted_checks"]) >= 1, data
+          assert len(data["cleared_stops"]) >= 1, data
+          assert len(data["unresealed_plans"]) == 1, data
+          kpath = pathlib.Path(home) / ".claude" / "verify-state" / "hmac.key"
+          assert kpath.read_bytes().hex() != old_hex
+          assert stat.S_IMODE(os.lstat(kpath).st_mode) == 0o600
+          ' "$SANDBOX_HOME" "$OLD_KEY_HEX"
+
+          # --reseal-plans restores sealed state after inspection
+          "$CLI" harden --reseal-plans --json | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          assert len(data["resealed_plans"]) == 1, data
+          assert data["unresealed_plans"] == [], data
+          '
+          "$CLI" check
+
+          "$CLI" unharden
+          "$CLI" uninstall
 
           python3 - "$SANDBOX_HOME" <<'EOF'
           import json, pathlib, sys
           home = pathlib.Path(sys.argv[1])
-          claude_dir = home / ".claude"
-          assert not (claude_dir / ".claude-harness-manifest.json").exists()
-          assert not (claude_dir / "hooks" / "guard_bash.py").exists()
-          assert not (claude_dir / "hooks" / "ledger-cli.py").exists()
-          assert not (claude_dir / "hooks" / "pip_guard.py").exists()
-          settings = json.loads((claude_dir / "settings.json").read_text(encoding="utf-8"))
+          cdir = home / ".claude"
+          assert not (home / ".local" / "bin" / "claude-harness").exists()
+          assert not (home / ".local" / "share" / "claude-harness").exists()
+          assert not (cdir / ".claude-harness-hardening.json").exists()
+          settings = json.loads((cdir / "settings.json").read_text(encoding="utf-8"))
           assert settings["theme"] == "solarized"
           assert settings["customKey"] == {"keep": True}
-          claude_md = (claude_dir / "CLAUDE.md").read_text(encoding="utf-8")
-          assert "# My Personal Notes\nKeep this line." in claude_md
-          assert "plan-engine:begin" not in claude_md
-          skill = (claude_dir / "skills" / "my-custom-skill" / "SKILL.md").read_text(encoding="utf-8")
-          assert "Do not delete." in skill
+          assert "sandbox" not in settings
+          assert (cdir / "CLAUDE.md").read_text(encoding="utf-8") == "# My Personal Notes\nKeep this line.\n"
           EOF

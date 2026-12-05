@@ -1,0 +1,34 @@
+{
+  "name": "claude-harness",
+  "owner": {
+    "name": "bkazmierzak",
+    "url": "https://github.com/bkazmierzak/claude-harness"
+  },
+  "metadata": {
+    "description": "Modular verification gates, multi-phase plan engine, and Python guardrails for Claude Code",
+    "version": "0.3.0"
+  },
+  "plugins": [
+    {
+      "name": "verification",
+      "source": "./plugins/verification",
+      "description": "PreToolUse bash/file security guards, Stop verification gate, blind-reviewer agent, and Tier-1 verification-kit templates",
+      "version": "0.3.0",
+      "strict": true
+    },
+    {
+      "name": "plan-engine",
+      "source": "./plugins/plan-engine",
+      "description": "Hook-enforced multi-phase plan ledger, scope containment, re-anchoring across compaction, and independent phase verification",
+      "version": "0.3.0",
+      "strict": true
+    },
+    {
+      "name": "python-hooks",
+      "source": "./plugins/python-hooks",
+      "description": "Virtualenv/pip guard and automatic ruff lint/format on Python edits",
+      "version": "0.3.0",
+      "strict": true
+    }
+  ]
+}

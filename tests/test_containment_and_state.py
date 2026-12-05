@@ -1,4 +1,4 @@
-"""TDD suite for Phase 1: _harness_contain, SAFE_GIT_ARGS, F-048 pinning, guards, merge staging."""
+"""TDD suite for Phase 1: _harness_contain, SAFE_GIT_ARGS, F-048 pinning, guards, harden staging."""
 
 from __future__ import annotations
 
@@ -16,13 +16,13 @@ from pathlib import Path
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-RUNTIME_HOOKS_DIR = REPO_ROOT / "core" / "runtime" / "hooks"
-VERIFICATION_HOOKS_DIR = REPO_ROOT / "modules" / "verification" / "hooks"
-PYTHON_HOOKS_DIR = REPO_ROOT / "modules" / "python-hooks" / "hooks"
-PLAN_ENGINE_PARENT = REPO_ROOT / "modules" / "plan-engine" / "payload" / "hooks"
-MERGE_PY = REPO_ROOT / "core" / "merge.py"
+CORE_RUNTIME_DIR = REPO_ROOT / "core" / "runtime"
+VERIFICATION_HOOKS_DIR = REPO_ROOT / "plugins" / "verification" / "hooks"
+PYTHON_HOOKS_DIR = REPO_ROOT / "plugins" / "python-hooks" / "hooks"
+PLAN_ENGINE_PARENT = REPO_ROOT / "plugins" / "plan-engine" / "hooks"
+HARDEN_PY = REPO_ROOT / "core" / "harden.py"
 
-for _p in (RUNTIME_HOOKS_DIR, VERIFICATION_HOOKS_DIR, PYTHON_HOOKS_DIR, PLAN_ENGINE_PARENT):
+for _p in (CORE_RUNTIME_DIR, VERIFICATION_HOOKS_DIR, PYTHON_HOOKS_DIR, PLAN_ENGINE_PARENT):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
@@ -232,7 +232,14 @@ class TestHarnessContain(unittest.TestCase):
             str(self.repo / ".claude" / "skills"),
             str(self.repo / ".claude" / "verification.lock"),
             str(self.repo / "custom.lock"),
-            str(self.home / ".claude"),
+            str(self.home / ".claude" / "CLAUDE.md"),
+            str(self.home / ".claude" / "settings.json"),
+            str(self.home / ".claude" / "settings.local.json"),
+            str(self.home / ".claude" / "verify-state"),
+            str(self.home / ".claude" / "plugins" / "cache"),
+            str(self.home / ".claude" / "plugins" / "installed_plugins.json"),
+            str(self.home / ".claude" / "plugins" / "known_marketplaces.json"),
+            str(self.home / ".claude" / ".claude-harness-hardening.json"),
             str(self.home / ".local" / "share" / "claude-harness"),
             str(self.home / ".local" / "bin" / "claude-harness"),
         ):
@@ -240,6 +247,12 @@ class TestHarnessContain(unittest.TestCase):
                 must_write_deny in post_vals or os.path.realpath(must_write_deny) in post_vals,
                 f"Missing post-allow denyWrite {must_write_deny}",
             )
+        for must_not_deny in (
+            str(self.home / ".claude" / "plan-state"),
+            str(self.home / ".claude" / "plugins" / "data"),
+        ):
+            self.assertNotIn(must_not_deny, post_vals)
+            self.assertNotIn(os.path.realpath(must_not_deny), post_vals)
 
         # Linked worktree git_common_dir distinct from root/.git
         common_dir = self.tmp_root / "main-repo" / ".git"
@@ -588,6 +601,8 @@ class TestCheckFastAndSessionPinning(unittest.TestCase):
         ):
             self.assertEqual(verify_session.main(), 0)
 
+        state_p = _verify_state.state_path(str(self.repo), str(self.home))
+        self.assertTrue(state_p.name.startswith("stop-") and state_p.name.endswith(".json"), state_p)
         state = _verify_state.read_state(str(self.repo), str(self.home))
         self.assertIsNotNone(state)
         self.assertEqual(state["check_fast_hash"], "__ABSENT__")
@@ -853,55 +868,108 @@ class TestHardenedGuards(unittest.TestCase):
                     )
 
 
-class TestMergeRuntimeHooks(unittest.TestCase):
-    def test_harness_contain_staged_across_c1_to_c4_and_omitted_on_c0(self) -> None:
+class TestHardenAndSharedRuntime(unittest.TestCase):
+    def test_shared_runtime_staged_in_plugins_and_harden_check_lifecycle(self) -> None:
+        expected_shared = {
+            REPO_ROOT / "plugins" / "verification" / "hooks" / "_shared": (
+                "_harness_contain.py",
+                "_harness_state.py",
+                "_verify_state.py",
+            ),
+            REPO_ROOT / "plugins" / "plan-engine" / "hooks" / "_shared": (
+                "_harness_contain.py",
+                "_harness_state.py",
+                "_verify_state.py",
+            ),
+            REPO_ROOT / "plugins" / "python-hooks" / "hooks" / "_shared": ("_harness_contain.py",),
+        }
+        for shared_dir, filenames in expected_shared.items():
+            for fname in filenames:
+                staged = shared_dir / fname
+                canon = CORE_RUNTIME_DIR / fname
+                self.assertTrue(staged.is_file(), f"Missing synced file {staged}")
+                self.assertFalse(staged.is_symlink(), f"Symlink forbidden in plugin _shared: {staged}")
+                self.assertEqual(staged.read_bytes(), canon.read_bytes(), f"Drift in {staged}")
+
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
-            cases = [
-                ("C0", "none", False),
-                ("C1", "python-hooks", True),
-                ("C2", "verification,verification-kit,python-hooks", True),
-                ("C3", "plan-engine,python-hooks", True),
-                ("C4", "verification,verification-kit,plan-engine,python-hooks", True),
-            ]
-            for label, mods, expect_staged in cases:
-                with self.subTest(cfg=label):
-                    home = tmp / label
-                    cdir = home / ".claude"
-                    env = {
-                        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-                        "HOME": str(home),
-                        "LC_ALL": "C",
-                        "LANG": "C",
-                        "PYTHONDONTWRITEBYTECODE": "1",
-                    }
-                    res = subprocess.run(
-                        [sys.executable, str(MERGE_PY), "apply", "--claude-dir", str(cdir), "--modules", mods],
-                        cwd=str(REPO_ROOT),
-                        env=env,
-                        capture_output=True,
-                        text=True,
-                        timeout=60,
-                    )
-                    self.assertEqual(res.returncode, 0, res.stderr)
-                    for hook_name in ("_harness_contain.py", "_harness_state.py"):
-                        staged_path = cdir / "hooks" / hook_name
-                        self.assertEqual(staged_path.is_file(), expect_staged, f"{label} {hook_name}")
-                        if expect_staged:
-                            self.assertEqual(
-                                stat.S_IMODE(staged_path.stat().st_mode),
-                                0o644,
-                            )
-                    if expect_staged:
-                        chk = subprocess.run(
-                            [sys.executable, str(MERGE_PY), "check", "--claude-dir", str(cdir)],
-                            cwd=str(REPO_ROOT),
-                            env=env,
-                            capture_output=True,
-                            text=True,
-                            timeout=60,
-                        )
-                        self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+            home = tmp / "home"
+            cdir = home / ".claude"
+            cdir.mkdir(parents=True)
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": str(home),
+                "CLAUDE_DIR": str(cdir),
+                "LC_ALL": "C",
+                "LANG": "C",
+                "PYTHONDONTWRITEBYTECODE": "1",
+            }
+            # Unhardened check refuses/reports drift
+            chk_pre = subprocess.run(
+                [sys.executable, str(HARDEN_PY), "check", "--claude-dir", str(cdir), "--harness-dir", str(REPO_ROOT)],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertNotEqual(chk_pre.returncode, 0)
+
+            res = subprocess.run(
+                [sys.executable, str(HARDEN_PY), "harden", "--claude-dir", str(cdir), "--harness-dir", str(REPO_ROOT)],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual(stat.S_IMODE((cdir / "verify-state" / "hmac.key").stat().st_mode), 0o600)
+
+            chk = subprocess.run(
+                [sys.executable, str(HARDEN_PY), "check", "--claude-dir", str(cdir), "--harness-dir", str(REPO_ROOT)],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+
+
+def _write_hardened_settings_for_home(home: Path) -> None:
+    cdir = home / ".claude"
+    cdir.mkdir(parents=True, exist_ok=True)
+    settings = {
+        "permissions": {
+            "deny": [
+                "Read(~/.claude/verify-state)",
+                "Read(~/.claude/verify-state/**)",
+                "Edit(~/.claude/plugins/cache/**)",
+                "Edit(~/.claude/plugins/installed_plugins.json)",
+                "Edit(~/.claude/plugins/known_marketplaces.json)",
+                "Edit(~/.claude/.claude-harness-hardening.json)",
+            ],
+            "ask": ["Bash(git push *)"],
+        },
+        "sandbox": {
+            "enabled": True,
+            "allowUnsandboxedCommands": False,
+            "filesystem": {
+                "denyRead": ["~/.claude/verify-state"],
+                "denyWrite": [
+                    "~/.claude/verify-state",
+                    "~/.claude/plugins/cache",
+                    "~/.claude/plugins/installed_plugins.json",
+                    "~/.claude/plugins/known_marketplaces.json",
+                    "~/.claude/.claude-harness-hardening.json",
+                ],
+                "allowWrite": ["~/.claude/plan-state"],
+            },
+        },
+        "env": {"CLAUDE_CODE_ENABLE_TODO_TOOLS": "1"},
+    }
+    (cdir / "settings.json").write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
 
 
 class TestHarnessState(unittest.TestCase):
@@ -925,11 +993,17 @@ class TestHarnessState(unittest.TestCase):
         vdir = self.hs.verify_state_dir(str(self.home))
         self.assertEqual(vdir, self.home / ".claude" / "verify-state")
 
-        key1 = self.hs.ensure_hmac_key(str(self.home))
+        # Unhardened host refuses key minting
+        with self.assertRaises(PermissionError):
+            self.hs.mint_hmac_key(str(self.home))
+        self.assertFalse(self.hs.has_hmac_key(str(self.home)))
+
+        _write_hardened_settings_for_home(self.home)
+        key1 = self.hs.mint_hmac_key(str(self.home))
         self.assertEqual(len(key1), 32)
         self.assertEqual(stat.S_IMODE(vdir.stat().st_mode), 0o700)
         self.assertEqual(stat.S_IMODE((vdir / "hmac.key").stat().st_mode), 0o600)
-        key2 = self.hs.ensure_hmac_key(str(self.home))
+        key2 = self.hs.mint_hmac_key(str(self.home))
         self.assertEqual(key1, key2)
 
         sig = self.hs.compute_hmac(key1, b"abc")
@@ -1012,7 +1086,7 @@ class TestHarnessState(unittest.TestCase):
             "tuid:v-ok",
             "record-verdict",
             hashlib.sha256(orig_bytes).hexdigest(),
-            agent_type="phase-verifier",
+            agent_type="plan-engine:phase-verifier",
         )
         self.assertTrue(
             self.hs.consume_cli_ticket_and_sign(
@@ -1022,6 +1096,21 @@ class TestHarnessState(unittest.TestCase):
         self.assertTrue(self.hs.verify_verdict_hmac(str(self.home), str(self.state_dir), verdict))
         forged_verdict = dict(verdict, tree_fingerprint="fp2")
         self.assertFalse(self.hs.verify_verdict_hmac(str(self.home), str(self.state_dir), forged_verdict))
+
+        # Legacy bare "phase-verifier" also accepted via matches_agent_type
+        self.hs.issue_cli_ticket(
+            str(self.home),
+            str(self.state_dir),
+            "tuid:v-bare",
+            "record-verdict",
+            hashlib.sha256(orig_bytes).hexdigest(),
+            agent_type="phase-verifier",
+        )
+        self.assertTrue(
+            self.hs.consume_cli_ticket_and_sign(
+                str(self.home), str(self.state_dir), "tuid:v-bare", orig_bytes, verdict_record=verdict
+            )
+        )
 
         # Check pass cache + tamper detection + OSError resilience
         self.hs.record_check_pass(str(self.home), str(self.repo), "pytest -q", "fp1", "cf1", "out1")
@@ -1059,8 +1148,11 @@ class TestPhase2GuardsNoActivePlan(unittest.TestCase):
                 str(home / ".claude" / "plan-state" / "projects" / "x" / "plan-ledger.json"),
                 "~/.claude/plan-state/projects/x/plan-ledger.json",
                 str(alt_plan_home / "projects" / "x" / "plan-ledger.json"),
-                str(home / ".claude" / ".claude-harness-manifest.json"),
-                str(home / ".local" / "share" / "claude-harness" / "core" / "merge.py"),
+                str(home / ".claude" / ".claude-harness-hardening.json"),
+                str(home / ".claude" / "plugins" / "cache" / "claude-harness" / "verification" / "0.3.0" / "hooks" / "guard_bash.py"),
+                str(home / ".claude" / "plugins" / "installed_plugins.json"),
+                str(home / ".claude" / "plugins" / "known_marketplaces.json"),
+                str(home / ".local" / "share" / "claude-harness" / "core" / "harden.py"),
                 str(home / ".local" / "bin" / "claude-harness"),
             ]
             with mock.patch.dict(os.environ, {"CLAUDE_PLAN_STATE_HOME": str(alt_plan_home)}, clear=False):
@@ -1073,11 +1165,19 @@ class TestPhase2GuardsNoActivePlan(unittest.TestCase):
                             guard_files.check(target, str(root), str(home), opted=False)
                         self.assertEqual(ctx.exception.code, 2, target)
 
-                # Non-protected path stays allowed
+                # Non-protected path and plugins/data/** stay allowed
                 guard_files.check(str(root / "src" / "app.py"), str(root), str(home), opted=False)
+                guard_files.check(
+                    str(home / ".claude" / "plugins" / "data" / "third-party" / "state.json"),
+                    str(root),
+                    str(home),
+                    opted=False,
+                )
 
             blocked_cmds = [
-                "echo '{}' > ~/.claude/.claude-harness-manifest.json",
+                "echo '{}' > ~/.claude/.claude-harness-hardening.json",
+                "rm -rf ~/.claude/plugins/cache",
+                "echo '{}' > ~/.claude/plugins/installed_plugins.json",
                 "rm -rf ~/.local/share/claude-harness",
                 "cp evil ~/.local/bin/claude-harness",
                 "cat ~/.claude/verify-state/hmac.key",
@@ -1089,7 +1189,7 @@ class TestPhase2GuardsNoActivePlan(unittest.TestCase):
                 "git hash-object ~/.claude/verify-state/hmac.key",
                 "git commit -F ~/.claude/verify-state/hmac.key",
                 "python3 -c \"open('.claude/verify-state/hmac.key').read()\"",
-                "python3 -c \"open('.local/share/claude-harness/core/merge.py','w')\"",
+                "python3 -c \"open('.local/share/claude-harness/core/harden.py','w')\"",
             ]
             for cmd in blocked_cmds:
                 with self.subTest(tool="guard_bash", cmd=cmd):

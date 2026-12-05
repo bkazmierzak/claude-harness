@@ -1,0 +1,11 @@
+{
+  "name": "python-hooks",
+  "version": "0.3.0",
+  "description": "Virtualenv/pip guard and automatic ruff lint/format on Python edits for Claude Code.",
+  "author": {
+    "name": "bkazmierzak"
+  },
+  "repository": "https://github.com/bkazmierzak/claude-harness",
+  "license": "MIT",
+  "keywords": ["python", "ruff", "virtualenv", "hooks"]
+}

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# install.sh - Dual-mode entrypoint for claude-harness (local checkout or pinned release tarball).
-# Piped-stdin safe (curl -fsSL ... | bash -s -- ...) and written for bash 3.2 (macOS/Linux/Git Bash).
+# install.sh - Non-mutating, pipe-safe CLI installer for claude-harness v0.3.0.
+# Installs slim CLI (~/.local/bin/claude-harness) + share payload (~/.local/share/claude-harness).
+# Never mutates $CLAUDE_DIR unless --migrate is explicitly passed.
+# Written for bash 3.2 (macOS /bin/bash), Linux bash, and Windows Git Bash (MINGW/MSYS).
 set -euo pipefail
 
 export PYTHONDONTWRITEBYTECODE=1
@@ -14,20 +16,16 @@ usage() {
   cat <<'EOF'
 Usage: install.sh [options]
 
-Install claude-harness CLI + share payload and configure $CLAUDE_DIR non-destructively.
-Supports both local checkout execution and piped remote execution:
-  curl -fsSL https://raw.githubusercontent.com/bkazmierzak/claude-harness/v0.2.0/install.sh | bash
+Install the slim claude-harness CLI + share payload (including verification-kit templates).
+Safe for non-interactive piped execution and NEVER mutates $CLAUDE_DIR by default:
+  curl -fsSL https://raw.githubusercontent.com/bkazmierzak/claude-harness/v0.3.0/install.sh | bash
 
 Options:
-  --check                     Read-only drift check (does not write share/bin or $CLAUDE_DIR)
-  --dry-run                   Preview install without writing share/bin or $CLAUDE_DIR
-  --only <modules>            Select modules: verification, plan-engine, python-hooks, none, or CSV
-  --with-python-hooks         Enable opt-in python-hooks module
-  --base <file>               Merge user settings.base.json beneath harness modules
-  --force                     Override version gate, drop-refusal, and file conflicts
-  --no-fetch                  Disallow network downloads
-  --no-selftest               Compatibility no-op flag
-  --ref <tag>                 Release tag/ref to download in remote mode [v0.2.0]
+  --migrate                   Run 'claude-harness migrate' after installing CLI to clean legacy v0.2.0
+  --dry-run                   Preview installation without writing share/bin or $CLAUDE_DIR
+  --no-fetch                  Disallow network downloads (uses local checkout or installed share dir)
+  --ref <tag>                 Release tag/ref to download in remote mode [v0.3.0]
+  --force                     Forward --force to migrate (when --migrate is set)
   --json                      Emit machine-readable JSON output
   -h, --help                  Show this help message
   -V, --version               Show version
@@ -37,31 +35,30 @@ Environment overrides:
   CLAUDE_HARNESS_SHARE_DIR    Share payload dir [$HOME/.local/share/claude-harness]
   CLAUDE_HARNESS_BIN_DIR      CLI binary dir [$HOME/.local/bin]
   CLAUDE_HARNESS_REPO         GitHub owner/repo [bkazmierzak/claude-harness]
-  CLAUDE_HARNESS_REF          Default pinned release tag [v0.2.0]
+  CLAUDE_HARNESS_REF          Default pinned release tag [v0.3.0]
   CLAUDE_HARNESS_TARBALL_URL  Override tarball URL (file:// or http(s)://)
   CLAUDE_HARNESS_TMP          Scratch parent dir [$TMPDIR or /tmp]
   GH_TOKEN / GITHUB_TOKEN     Optional Bearer token for private GitHub tarball download
 EOF
 }
 
-MODE="install"
+MIGRATE=0
 DRY_RUN=0
 NO_FETCH=0
 REF_ARG=""
+FORCE=0
 JSON_MODE=0
-FORWARD_ARGS=()
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --check)
-      MODE="check"
+    --migrate)
+      MIGRATE=1
       shift ;;
     --dry-run)
       DRY_RUN=1
       shift ;;
     --no-fetch)
       NO_FETCH=1
-      FORWARD_ARGS+=(--no-fetch)
       shift ;;
     --ref)
       [ "$#" -ge 2 ] || die "--ref requires a tag or ref"
@@ -70,37 +67,17 @@ while [ "$#" -gt 0 ]; do
     --ref=*)
       REF_ARG=${1#*=}
       shift ;;
-    --only)
-      [ "$#" -ge 2 ] || die "--only requires a value"
-      FORWARD_ARGS+=(--only "$2")
-      shift 2 ;;
-    --only=*)
-      FORWARD_ARGS+=("$1")
-      shift ;;
-    --with-python-hooks)
-      FORWARD_ARGS+=(--with-python-hooks)
-      shift ;;
-    --base)
-      [ "$#" -ge 2 ] || die "--base requires a file path"
-      FORWARD_ARGS+=(--base "$2")
-      shift 2 ;;
-    --base=*)
-      FORWARD_ARGS+=("$1")
-      shift ;;
     --force)
-      FORWARD_ARGS+=(--force)
-      shift ;;
-    --no-selftest)
+      FORCE=1
       shift ;;
     --json)
       JSON_MODE=1
-      FORWARD_ARGS+=(--json)
       shift ;;
     -h | --help)
       usage
       exit 0 ;;
     -V | --version)
-      printf 'claude-harness installer 0.2.0\n'
+      printf 'claude-harness installer 0.3.0\n'
       exit 0 ;;
     *)
       die "unknown option: $1 (see --help)" ;;
@@ -141,6 +118,8 @@ BIN_DIR="${CLAUDE_HARNESS_BIN_DIR:-$HOME/.local/bin}"
 BIN_DIR="${BIN_DIR%/}"
 TMP_PARENT="${CLAUDE_HARNESS_TMP:-${BOOTSTRAP_TMP:-${TMPDIR:-/tmp}}}"
 TMP_PARENT="${TMP_PARENT%/}"
+CLAUDE_DIR="${CLAUDE_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}}"
+CLAUDE_DIR="${CLAUDE_DIR%/}"
 
 WORK=""
 made_parent=0
@@ -154,12 +133,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-REF="${REF_ARG:-${CLAUDE_HARNESS_REF:-v0.2.0}}"
+REF="${REF_ARG:-${CLAUDE_HARNESS_REF:-v0.3.0}}"
 SRC_ROOT=""
 SRC_REF="local"
 
 if [ -n "$SCRIPT_DIR" ] \
-  && [ -f "$SCRIPT_DIR/core/merge.py" ] \
+  && [ -f "$SCRIPT_DIR/core/harden.py" ] \
   && [ -f "$SCRIPT_DIR/bin/claude-harness" ] \
   && [ -z "${CLAUDE_HARNESS_TARBALL_URL:-}" ] \
   && [ -z "$REF_ARG" ]; then
@@ -167,7 +146,7 @@ if [ -n "$SCRIPT_DIR" ] \
   SRC_REF="local"
 else
   if [ "$NO_FETCH" = 1 ]; then
-    if [ -f "$SHARE_DIR/core/merge.py" ] && [ -f "$SHARE_DIR/bin/claude-harness" ]; then
+    if [ -f "$SHARE_DIR/core/harden.py" ] && [ -f "$SHARE_DIR/bin/claude-harness" ]; then
       SRC_ROOT="$SHARE_DIR"
       if [ -f "$SHARE_DIR/.harness-ref" ]; then
         IFS= read -r SRC_REF <"$SHARE_DIR/.harness-ref" || SRC_REF="local"
@@ -196,39 +175,68 @@ else
     fi
     mkdir -p "$WORK/extract"
     tar -xzf "$TGZ" -C "$WORK/extract" || refuse "failed to extract tarball"
-    if [ -f "$WORK/extract/core/merge.py" ]; then
+    if [ -f "$WORK/extract/core/harden.py" ]; then
       SRC_ROOT="$WORK/extract"
     else
       for cand in "$WORK/extract"/*; do
-        if [ -d "$cand" ] && [ -f "$cand/core/merge.py" ]; then
+        if [ -d "$cand" ] && [ -f "$cand/core/harden.py" ]; then
           SRC_ROOT="$cand"
           break
         fi
       done
     fi
-    [ -n "$SRC_ROOT" ] || refuse "downloaded tarball missing core/merge.py"
+    [ -n "$SRC_ROOT" ] || refuse "downloaded tarball missing core/harden.py"
     [ -f "$SRC_ROOT/core/protected-paths.json" ] || refuse "downloaded tarball missing core/protected-paths.json"
+    [ -f "$SRC_ROOT/core/hardening-profile.json" ] || refuse "downloaded tarball missing core/hardening-profile.json"
+    [ -f "$SRC_ROOT/core/runtime/_harness_state.py" ] || refuse "downloaded tarball missing core/runtime/_harness_state.py"
     [ -f "$SRC_ROOT/bin/claude-harness" ] || refuse "downloaded tarball missing bin/claude-harness"
-    [ -d "$SRC_ROOT/modules" ] || refuse "downloaded tarball missing modules/"
     SRC_REF="$REF"
   fi
 fi
 
-# Read-only --check or --dry-run must NOT mutate $SHARE_DIR or $BIN_DIR.
-if [ "$MODE" = "check" ] || [ "$DRY_RUN" = 1 ]; then
-  SUBCMD="install"
-  if [ "$MODE" = "check" ]; then
-    SUBCMD="check"
-  elif [ "$DRY_RUN" = 1 ]; then
-    FORWARD_ARGS+=(--dry-run)
+detect_legacy() {
+  local share_path=$1
+  python3 - "$share_path" "$CLAUDE_DIR" <<'EOF'
+import json, os, sys
+share_path, claude_dir = sys.argv[1:3]
+rt_dir = os.path.join(share_path, "core", "runtime")
+if rt_dir not in sys.path:
+    sys.path.insert(0, rt_dir)
+import _harness_state
+findings = _harness_state.detect_legacy_v2(claude_dir)
+print(json.dumps(findings))
+EOF
+}
+
+if [ "$DRY_RUN" = 1 ]; then
+  LEGACY_JSON=$(detect_legacy "$SRC_ROOT")
+  if [ "$JSON_MODE" = 1 ]; then
+    python3 - "$BIN_DIR/claude-harness" "$SHARE_DIR" "$SRC_REF" "$CLAUDE_DIR" "$MIGRATE" "$LEGACY_JSON" <<'EOF'
+import json, sys
+bin_p, share_p, ref, cdir, mig, leg = sys.argv[1:7]
+print(json.dumps({
+    "status": "ok",
+    "action": "install_cli",
+    "dry_run": True,
+    "bin_path": bin_p,
+    "share_dir": share_p,
+    "ref": ref,
+    "claude_dir": cdir,
+    "migrate": mig == "1",
+    "legacy_findings": json.loads(leg),
+}, indent=2))
+EOF
+  else
+    say "[dry-run] would install CLI -> $BIN_DIR/claude-harness"
+    say "[dry-run] would install share payload -> $SHARE_DIR (ref: $SRC_REF)"
+    if [ "$MIGRATE" = 1 ]; then
+      say "[dry-run] would run: claude-harness migrate"
+    fi
   fi
-  CLAUDE_HARNESS_SHARE_DIR="$SRC_ROOT" \
-  CLAUDE_HARNESS_BIN_DIR="$BIN_DIR" \
-    bash "$SRC_ROOT/bin/claude-harness" "$SUBCMD" ${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}
-  exit $?
+  exit 0
 fi
 
-# Install share payload and CLI binary atomically.
+# Install share payload and slim CLI atomically (never mutating $CLAUDE_DIR).
 SHARE_PARENT="${SHARE_DIR%/*}"
 mkdir -p "$SHARE_PARENT" "$BIN_DIR"
 NEW_SHARE="${SHARE_DIR}.new.$$"
@@ -239,11 +247,21 @@ mkdir -p "$NEW_SHARE"
 python3 - "$SRC_ROOT" "$NEW_SHARE" <<'EOF'
 import os, shutil, sys
 src, dst = sys.argv[1:3]
-ignore = shutil.ignore_patterns(".git", "__pycache__", "*.pyc", ".DS_Store", ".venv", ".ruff_cache", ".pytest_cache", ".verify-tmp")
-for item in ("core", "modules", "bin"):
+ignore = shutil.ignore_patterns(
+    ".git", "__pycache__", "*.pyc", ".DS_Store", ".venv", ".ruff_cache", ".pytest_cache", ".verify-tmp"
+)
+for item in ("core", "bin"):
     s = os.path.join(src, item)
     if os.path.isdir(s):
-        shutil.copytree(s, os.path.join(dst, item), symlinks=True, ignore=ignore, dirs_exist_ok=True)
+        shutil.copytree(s, os.path.join(dst, item), symlinks=False, ignore=ignore, dirs_exist_ok=True)
+
+plugin_kit = os.path.join(src, "plugins", "verification", "kit")
+fallback_kit = os.path.join(src, "kit")
+if os.path.isdir(plugin_kit):
+    shutil.copytree(plugin_kit, os.path.join(dst, "kit"), symlinks=False, ignore=ignore, dirs_exist_ok=True)
+elif os.path.isdir(fallback_kit):
+    shutil.copytree(fallback_kit, os.path.join(dst, "kit"), symlinks=False, ignore=ignore, dirs_exist_ok=True)
+
 for f in ("LICENSE", "pyproject.toml", "README.md", "SECURITY.md", "CHANGELOG.md", "VERSION"):
     s = os.path.join(src, f)
     if os.path.isfile(s):
@@ -268,16 +286,75 @@ cp "$SHARE_DIR/bin/claude-harness" "$BIN_DIR/.claude-harness.new.$$"
 chmod 0755 "$BIN_DIR/.claude-harness.new.$$"
 mv -f "$BIN_DIR/.claude-harness.new.$$" "$BIN_DIR/claude-harness"
 
-CLAUDE_HARNESS_SHARE_DIR="$SHARE_DIR" \
-CLAUDE_HARNESS_BIN_DIR="$BIN_DIR" \
-  "$BIN_DIR/claude-harness" install ${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}
-
-if [ "$JSON_MODE" = 0 ]; then
-  case ":${PATH:-}:" in
-    *":${BIN_DIR}:"*) ;;
-    *)
-      say "Add $BIN_DIR to your PATH:"
-      echo "  export PATH=\"$BIN_DIR:\$PATH\""
-      ;;
-  esac
+LEGACY_JSON=$(detect_legacy "$SHARE_DIR")
+MIGRATE_OUT=""
+if [ "$MIGRATE" = 1 ]; then
+  mig_args=()
+  [ "$FORCE" = 1 ] && mig_args+=(--force)
+  if [ "$JSON_MODE" = 1 ]; then
+    mig_args+=(--json)
+  fi
+  MIGRATE_OUT=$(
+    CLAUDE_HARNESS_SHARE_DIR="$SHARE_DIR" \
+    CLAUDE_HARNESS_BIN_DIR="$BIN_DIR" \
+      "$BIN_DIR/claude-harness" migrate ${mig_args[@]+"${mig_args[@]}"}
+  )
 fi
+
+if [ "$JSON_MODE" = 1 ]; then
+  python3 - "$BIN_DIR/claude-harness" "$SHARE_DIR" "$SRC_REF" "$CLAUDE_DIR" "$MIGRATE" "$LEGACY_JSON" "$MIGRATE_OUT" <<'EOF'
+import json, sys
+bin_p, share_p, ref, cdir, mig, leg, mig_out = sys.argv[1:8]
+payload = {
+    "status": "ok",
+    "action": "install_cli",
+    "dry_run": False,
+    "bin_path": bin_p,
+    "share_dir": share_p,
+    "ref": ref,
+    "claude_dir": cdir,
+    "legacy_findings": json.loads(leg),
+    "migrated": mig == "1",
+}
+if mig == "1" and mig_out:
+    try:
+        payload["migrate_result"] = json.loads(mig_out)
+    except ValueError:
+        payload["migrate_result"] = mig_out
+print(json.dumps(payload, indent=2))
+EOF
+  exit 0
+fi
+
+say "installed claude-harness CLI -> $BIN_DIR/claude-harness (share: $SHARE_DIR, ref: $SRC_REF)"
+if [ "$MIGRATE" = 1 ] && [ -n "$MIGRATE_OUT" ]; then
+  printf '%s\n' "$MIGRATE_OUT"
+fi
+
+HAS_LEGACY=$(python3 -c 'import json,sys; print("1" if json.loads(sys.argv[1]) else "0")' "$LEGACY_JSON")
+if [ "$MIGRATE" = 0 ] && [ "$HAS_LEGACY" = 1 ]; then
+  echo
+  say "Legacy v0.2.0 claude-harness artifacts detected in $CLAUDE_DIR:"
+  python3 -c 'import json,sys; [print(f"  - {x}") for x in json.loads(sys.argv[1])]' "$LEGACY_JSON"
+  echo
+  echo "Next steps (upgrade to v0.3.0):"
+  echo "  1. claude-harness migrate"
+  echo "  2. claude plugin marketplace add bkazmierzak/claude-harness"
+  echo "  3. claude plugin install verification@claude-harness plan-engine@claude-harness"
+  echo "  4. claude-harness harden"
+else
+  echo
+  echo "Next steps:"
+  echo "  1. claude plugin marketplace add bkazmierzak/claude-harness"
+  echo "  2. claude plugin install verification@claude-harness plan-engine@claude-harness"
+  echo "  3. claude-harness harden"
+fi
+
+case ":${PATH:-}:" in
+  *":${BIN_DIR}:"*) ;;
+  *)
+    echo
+    say "Add $BIN_DIR to your PATH:"
+    echo "  export PATH=\"$BIN_DIR:\$PATH\""
+    ;;
+esac

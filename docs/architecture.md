@@ -1,164 +1,170 @@
-# Architecture & Merge Engine
+# Architecture & Hardening Engine
 
-`claude-harness` is structured as a modular monorepo with a stdlib-only Python merge engine (`core/merge.py`), a schema-driven path protection manifest (`core/protected-paths.json`), a Bash 3.2+ CLI (`bin/claude-harness`) and dual-mode installer (`install.sh`), and four self-contained modules (`modules/`).
+`claude-harness v0.3.0` is structured as a dual-purpose repository: a native **3-plugin Claude Code marketplace** (`.claude-plugin/marketplace.json` + `plugins/`) paired with a slim **stdlib-only host hardening CLI** (`core/harden.py`, `core/protected-paths.json`, `core/hardening-profile.json`, `bin/claude-harness`, `install.sh`).
 
 ---
 
-## 1. Repository Layout
+## 1. Repository & Marketplace Layout
 
 ```text
 claude-harness/
-├── LICENSE                         # MIT License (Blake Kazmierzak, 2026)
-├── pyproject.toml                  # Ruff lint config, version 0.2.0 & Python >=3.9 metadata
-├── VERSION                         # Release version string (0.2.0)
-├── install.sh                      # Dual-mode installer (local checkout or pinned GitHub tarball)
-├── bin/
-│   └── claude-harness              # Bash 3.2+ CLI (version 0.2.0; install, check, update, uninstall, init-repo, status)
+├── .claude-plugin/
+│   └── marketplace.json            # Native Claude Code marketplace catalog (3 strict plugins)
+├── plugins/
+│   ├── verification/               # PreToolUse guards, Stop gate, SessionStart/UserPromptSubmit, blind-reviewer, skills, kit/
+│   │   ├── .claude-plugin/plugin.json
+│   │   ├── hooks/
+│   │   │   ├── hooks.json          # Top-level {"hooks": {...}} (6 hooks; 3 fail-closed, 3 fail-open)
+│   │   │   ├── _shared/            # Synced regular-file copies from core/runtime/ (zero symlinks)
+│   │   │   ├── guard_bash.py
+│   │   │   ├── guard_files.py
+│   │   │   ├── guard_blind_reviewer.py
+│   │   │   ├── verify_on_stop.py
+│   │   │   └── verify_session.py
+│   │   ├── agents/blind-reviewer.md
+│   │   ├── skills/{run-verify-gate,verify-bootstrap}/SKILL.md
+│   │   ├── kit/                    # Bundled Tier-1 templates installed by `claude-harness init-repo`
+│   │   └── selftest.sh
+│   ├── plan-engine/                # Multi-phase plan ledger, 11 hooks, phase-implementer/verifier, skills, schema
+│   │   ├── .claude-plugin/plugin.json
+│   │   ├── hooks/
+│   │   │   ├── hooks.json          # Top-level {"hooks": {...}} (11 hooks; 2 fail-closed, 9 fail-open)
+│   │   │   ├── _shared/            # Synced regular-file copies from core/runtime/
+│   │   │   ├── lib/fastpath.sh
+│   │   │   ├── plan_engine/        # Python 3.9+ stdlib package + protocol.md + selftest.sh + tests/
+│   │   │   └── *.sh, ledger-cli.py
+│   │   ├── agents/{phase-implementer,phase-verifier}.md
+│   │   ├── skills/{plan-init,plan-triage}/SKILL.md
+│   │   └── schema/plan-ledger.schema.json
+│   └── python-hooks/               # Opt-in pip_guard.py, ruff_on_edit.py, session-env.sh
+│       ├── .claude-plugin/plugin.json
+│       └── hooks/
+│           ├── hooks.json          # Top-level {"hooks": {...}} (3 hooks)
+│           ├── _shared/            # Synced _harness_contain.py
+│           ├── pip_guard.py
+│           ├── ruff_on_edit.py
+│           └── session-env.sh
 ├── core/
-│   ├── protected-paths.json        # Schema 2 protected path rules (edit_write_deny, sandbox_deny_read, sandbox_deny_write)
-│   ├── runtime/hooks/              # Shared runtime helpers (_harness_contain.py, _harness_state.py)
-│   └── merge.py                    # Python 3.9+ stdlib overlay, manifest (0.2.0), semantic check, uninstall engine
-├── modules/
-│   ├── verification/               # Global PreToolUse, Stop, SessionStart, UserPromptSubmit hooks & blind-reviewer
-│   ├── verification-kit/           # Project Tier-1 templates installed by `init-repo`
-│   ├── plan-engine/                # Disk-backed multi-phase plan ledger, 10 hooks, agents & skills
-│   └── python-hooks/               # Opt-in pip_guard.py and ruff_on_edit.py
-├── docs/                           # User & operator documentation
+│   ├── runtime/                    # Canonical shared runtime modules (single source of truth)
+│   │   ├── _harness_contain.py
+│   │   ├── _harness_state.py
+│   │   └── _verify_state.py
+│   ├── protected-paths.json        # Schema 3 protected path rules (host + plugin cache/registries)
+│   ├── hardening-profile.json      # Canonical sandbox.*, permissions.deny/ask, env (zero "hooks" keys)
+│   └── harden.py                   # Python 3.9+ stdlib hardening, drift check, key rotation, migration engine
+├── scripts/
+│   └── sync-shared.py              # Syncs core/runtime/* -> plugins/*/hooks/_shared/* (+ --check in CI)
+├── bin/
+│   └── claude-harness              # Bash 3.2+ slim CLI (7 subcommands: harden, unharden, migrate, init-repo, status, check, uninstall)
+├── install.sh                      # Non-mutating, pipe-safe CLI + share payload installer (+ --migrate)
+├── docs/                           # User, operator, and specification documentation
 ├── benchmarks/                     # Methodology, sanitized benchmark report, JSON summary, Pages site
 ├── tests/                          # Hermetic unit & integration test suites
-└── .github/workflows/              # ci.yml & pages.yml
+├── pyproject.toml                  # Ruff lint config, version 0.3.0 & Python >=3.9 metadata
+├── VERSION                         # Release version string (0.3.0)
+└── LICENSE                         # MIT License (Blake Kazmierzak, 2026)
 ```
 
 ---
 
-## 2. `core/protected-paths.json` (Schema 2)
+## 2. Shared Runtime Sync (`core/runtime/` & `scripts/sync-shared.py`)
 
-`core/protected-paths.json` is the single source of truth for human-owned configuration and harness paths. Schema `2` separates tool-level `Edit`/`Read` denials from OS-level `sandbox.filesystem.denyRead` / `denyWrite` paths:
+Claude Code copies plugin directories into `~/.claude/plugins/cache/<marketplace>/<plugin>/<version>/` during install and update, and external symlinks do not survive cache copying or release tarballs. Therefore:
 
-1. **`edit_write_deny`**: Expanded by `core/merge.py` into `Edit(<pattern>)` rules inside `permissions.deny` whenever a module sets `"uses_protected_paths": true` (`modules/verification`), protecting global `~/.claude` files, harness bin/share/manifest files, and repo `.claude`/`.git` targets (`~/.claude/plan-state/**` is omitted from `Edit(...)` rules to avoid Seatbelt collisions and is guarded by `guard_files.py`).
-2. **`sandbox_deny_read`**: Expanded into `sandbox.filesystem.denyRead` and `permissions.deny` `Read(...)` rules (including `~/.claude/verify-state`).
-3. **`sandbox_deny_write`**: Written directly into `sandbox.filesystem.denyWrite` (matching `modules/verification/settings.fragment.json` identically).
+- **Canonical source of truth**: `core/runtime/{_harness_contain.py,_harness_state.py,_verify_state.py}`.
+- **Synced plugin copies**:
+  - `plugins/verification/hooks/_shared/{_harness_contain.py,_harness_state.py,_verify_state.py}`
+  - `plugins/plan-engine/hooks/_shared/{_harness_contain.py,_harness_state.py,_verify_state.py}`
+  - `plugins/python-hooks/hooks/_shared/_harness_contain.py`
+- **Verification (`scripts/sync-shared.py --check`)**: Enforced in CI (`macos-latest` and `ubuntu-latest`) and verifies:
+  1. Every `_shared/` copy exists, is not a symlink, and matches `core/runtime/<file>` byte-for-byte (SHA-256).
+  2. Zero symlinks anywhere under `plugins/` or `.claude-plugin/`.
+  3. `.claude-plugin/marketplace.json`, all three `plugins/*/.claude-plugin/plugin.json`, and `pyproject.toml` match root `VERSION` (`0.3.0`).
+  4. `core/protected-paths.json` uses `"schema": 3` and `core/hardening-profile.json` contains zero `"hooks"` keys, zero `Write(...)` rules, and zero blocks on `plan-state` or `plugins/data`.
 
----
-
-## 3. Declarative Module Contract (`module.json`)
-
-Each directory under `modules/<name>/` declares a `module.json` descriptor consumed by `core/merge.py`:
-
-```json
-{
-  "name": "<name>",
-  "version": "0.2.0",
-  "default_enabled": true,
-  "files": [
-    {"src": "hooks/foo.py", "dest": "hooks/foo.py", "mode": "0755"}
-  ],
-  "runtime_dirs": ["plan-state/active", "plan-state/projects"],
-  "settings_fragment": "settings.fragment.json",
-  "claude_md_block": {"marker": "plan-engine", "file": "payload/CLAUDE.md.block"},
-  "uses_protected_paths": true,
-  "env": {},
-  "sandbox": {},
-  "permissions": {},
-  "hooks": {}
-}
-```
-
-- **Canonical module order**: `("verification", "verification-kit", "plan-engine", "python-hooks")`.
-- **Defaults**: `verification`, `verification-kit`, and `plan-engine` have `default_enabled: true`; `python-hooks` has `default_enabled: false`.
-- **CLI module resolution**: `claude-harness --only verification` automatically enables `verification-kit` alongside `verification`. Passing `--only none` disables all default modules (`--only none --with-python-hooks` installs only `python-hooks`).
+Every Python hook resolves `_shared/` deterministically relative to `__file__`, working identically under `python3 -I`, `--plugin-dir`, and `~/.claude/plugins/cache/...`.
 
 ---
 
-## 4. `core/merge.py`: Non-Destructive Overlay & Layer Precedence
+## 3. `core/protected-paths.json` (Schema 3) & `core/hardening-profile.json`
 
-`core/merge.py` exposes four subcommands (`apply`, `check`, `uninstall`, `status`) using only the Python 3.9+ standard library.
+`core/protected-paths.json` (Schema `3`) is the single source of truth for human-owned files, secrets, host state, and plugin infrastructure:
+
+1. **`read_deny`**: Expanded into `permissions.deny` `Read(<pattern>)` rules (secrets `.env*`, `**/secrets/**`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/gh`, `~/.kube`, `~/.npmrc`, `~/.netrc`, and `~/.claude/verify-state`).
+2. **`edit_write_deny`**: Expanded into `permissions.deny` `Edit(<pattern>)` rules (never `Write(...)` rules, which Claude Code rejects). Protects repo `.env*`/`.claude/settings*.json`/`.git/hooks/**`/`.git/config`, `~/.claude/{CLAUDE.md,settings.json,settings.local.json,.claude-harness-hardening.json}`, `~/.claude/verify-state/**`, `~/.local/{share,bin}/claude-harness`, **and plugin infrastructure** (`~/.claude/plugins/cache/**`, `installed_plugins.json`, `known_marketplaces.json`).
+3. **`sandbox_deny_read`**: Written into `sandbox.filesystem.denyRead` (user credential directories + `~/.claude/verify-state`).
+4. **`sandbox_deny_write`**: Written into `sandbox.filesystem.denyWrite` (host config, `verify-state`, plugin cache & registries, CLI bin/share).
+5. **`sandbox_allow_write`**: Written into `sandbox.filesystem.allowWrite` (`~/.claude/plan-state`, `~/.cache/uv`, `~/.npm`, `~/.cache/huggingface`).
+
+**Critical invariants**:
+- `~/.claude/plan-state` stays in `sandbox_allow_write` and is **never** added to `edit_write_deny` or `sandbox_deny_write` (Seatbelt turns `Edit(...)` denies into OS `denyWrite` overrides that would block `ledger-cli.py`).
+- `~/.claude/plugins/data` is **never** denied so third-party plugins using `${CLAUDE_PLUGIN_DATA}` remain writable.
+- `core/hardening-profile.json` also sets `"env": {"CLAUDE_CODE_ENABLE_TODO_TOOLS": "1"}` (required on `claude >= 2.1.295` so `TaskCreate`/`TaskUpdate`/`TaskGet`/`TaskList` are available to `/plan-init`) and contains zero `"hooks"` keys.
+
+---
+
+## 4. `core/harden.py`: Non-Destructive Overlay & Key Lifecycle
+
+`core/harden.py` replaces the legacy `v0.2.0` merge engine with five focused operations (`harden`, `unharden`, `migrate`, `check`, `status`) using only the Python 3.9+ standard library:
 
 ### Layer Precedence
 
-When merging `settings.json`, `core/merge.py` applies layers in deterministic precedence:
+$$\text{Hardening Profile} \;>\; \text{\texttt{--base} JSON} \;>\; \text{Existing Live User Keys}$$
 
-$$\text{Enabled Harness Modules} \;>\; \text{\texttt{--base} JSON} \;>\; \text{Existing Live User Keys}$$
+- Unrelated user keys (`model`, `theme`, `tui`, `permissions.allow`, custom MCP servers, user hooks, user plugins) are untouched and never claimed by `.claude-harness-hardening.json`.
+- Drop-refusal protection rejects conflicting live settings keys unless `--force` (or `--rotate-key` for owned hardening keys) is passed, and `unharden` respects `only_if_unchanged` unless `--force` is passed.
 
-1. **Strip previous harness contributions**: Prior `owned_settings` recorded in `.claude-harness-manifest.json` are removed cleanly (restoring any pre-existing user values recorded via `existed: true`).
-2. **Apply `--base` (optional)**: If `--base <file>` is provided, previous `owned_base` entries are stripped with `only_if_unchanged=True` (unless `--force`), preserving any live edits the user made directly in `settings.json` to a previously `--base`-supplied key, then the new `--base` dict is applied. When `--base` is omitted on a subsequent `install` or module toggle, the previously recorded `owned_base`, `base_path`, and `base_hash` remain intact in the manifest.
-3. **Apply active module settings**: Settings fragments and inline `env`/`permissions`/`sandbox`/`hooks` from enabled modules are overlaid on top.
-4. **Preserve unrelated user keys**: Non-overlapping user keys such as `model`, `theme`, `tui`, `permissions.allow`, custom MCP servers, user plugins, and user-authored hooks are untouched and never claimed by the manifest.
+### Host Hardening State Machine (`host_hardening_status`)
 
-### Drop-Refusal & `only_if_unchanged`
+`_harness_state.py` inspects `$CLAUDE_DIR/settings.json` for 5 mandatory controls (`sandbox.enabled`, `sandbox.allowUnsandboxedCommands=false`, `verify-state` in `denyRead` & `denyWrite`, `Read(verify-state)` & `Read(verify-state/**)` in `permissions.deny`, and `plugins/cache` in `denyWrite` & `Edit(plugins/cache/**)` in `permissions.deny`):
 
-Before writing, `core/merge.py` checks every `env` key, scalar path, and hook command contributed by `--base` or enabled modules:
-
-- If a target key or hook command already exists in live `settings.json`, is **not** marked as unmodified prior ownership from the manifest, and differs from the incoming effective value, `merge.py` refuses with exit `1` (`RefusalError`) unless `--force` is supplied.
-- On `uninstall` or module toggle-off, `only_if_unchanged` checks prevent deleting files or keys that the user edited directly after installation unless `--force` is passed.
-
-### Hook Deduplication & Path Expansion
-
-- **Hook deduplication**: Hooks under each event (`PreToolUse`, `PostToolUse`, etc.) are deduplicated per exact `command` string while preserving shared matcher groups.
-- **`$HOME/.claude/` vs. custom `--claude-dir`**:
-  - Inside `hooks` command strings, `$HOME/.claude/...` is preserved verbatim when `realpath(claude_dir) == realpath("~/.claude")`, and expanded to `realpath(claude_dir)/...` only if `merge.py` targets a non-default directory.
-  - Inside `env` values (e.g., `PLAN_ENGINE_CLI`), `$HOME/.claude/...` is always expanded to `realpath(claude_dir)/...`.
-  - At the CLI level, `bin/claude-harness` refuses `CLAUDE_CONFIG_DIR` resolving outside `$HOME/.claude` so Claude Code never runs with hook commands pointing at a different directory.
-
-### `CLAUDE.md` Marker Blocks
-
-Modules with `claude_md_block` inject content delimited by HTML comments:
-
-```markdown
-<!-- plan-engine:begin v1 -->
-...
-<!-- plan-engine:end -->
-```
-
-- User notes outside the marker block are preserved verbatim.
-- `core/merge.py` hashes the block contents into `claude_md_markers` in the manifest and refuses to overwrite locally edited block contents unless `--force` is passed.
-- On `uninstall`, only the marker block is removed; `CLAUDE.md` itself is deleted only if nothing remains outside the block.
+- **`"hardened"`**: All 5 controls present. `harden` mints `~/.claude/verify-state/hmac.key` (`0600`, 32 bytes) **only after** `settings.json` is atomically swapped.
+- **`"unhardened"`**: Controls missing and `hmac.key` absent. Runtime hooks never mint `hmac.key`; `SessionStart` warns on `stderr` + `additionalContext`; `plan-engine` runs in unkeyed `.ledger-digest` mode.
+- **`"degraded_drift"`**: Controls missing while `hmac.key` exists on disk. Runtime hooks distrust `hmac.key`, `checks-*.json`, `gate_passes`, and unsigned `stop-*.json` `"verified"` caches, and sealed plans fail closed. Plain `claude-harness harden` refuses (exit `1`), requiring `claude-harness harden --rotate-key` (which purges caches/stops, locks active plans with `needs_reseal: true`, and rotates `hmac.key`) followed by operator inspection and `claude-harness harden --reseal-plans`.
 
 ---
 
-## 5. Manifest Schema (`.claude-harness-manifest.json`)
+## 5. Hardening Metadata Schema (`.claude-harness-hardening.json`)
 
-Installed at `$CLAUDE_DIR/.claude-harness-manifest.json`, the manifest tracks exact ownership for drift detection, module toggling, and lossless uninstall:
+Written to `$CLAUDE_DIR/.claude-harness-hardening.json` (`schema: 3`):
 
 | Field | Type | Description |
 |---|---|---|
-| `schema` | `int` (`1`) | Manifest format version. |
-| `version` | `string` | Harness version (`"0.2.0"`). |
+| `schema` | `int` (`3`) | Hardening metadata schema version. |
+| `version` | `string` | Harness version (`"0.3.0"`). |
 | `harness_ref` | `string` | `"local"` or release tag/ref from `.harness-ref`. |
-| `installed_at` | `string` | UTC ISO-8601 timestamp (ignored by semantic `check`). |
-| `modules` | `list[string]` | Sorted list of currently enabled module names. |
+| `applied_at` | `string` | UTC ISO-8601 timestamp (ignored by semantic `check`). |
 | `base_path` | `string \| null` | Resolved path to `--base` JSON file, if used. |
 | `base_hash` | `string \| null` | Canonical JSON SHA-256 of the `--base` file. |
-| `owned_files` | `dict[relpath, sha256]` | Every installed file under `$CLAUDE_DIR` and its expected SHA-256. |
-| `runtime_dirs` | `list[string]` | Created runtime directories (e.g., `plan-state/active`, `plan-state/projects`). |
-| `claude_md_markers` | `dict[marker, sha256]` | Managed marker block names and expected SHA-256 digests. |
-| `owned_settings` | `object` | Exact `env`, `scalars`, `lists`, and `hooks` entries contributed by modules (including `existed` + `previous` values for restoration). |
+| `owned_settings` | `object` | Exact `env`, `scalars`, and `lists` entries added by `core/hardening-profile.json` (plus `existed`/`previous` for lossless `unharden`). |
 | `owned_base` | `object` | Exact settings contributions from `--base`. |
 
 ---
 
-## 6. Semantic Drift Check (`check`)
+## 6. Semantic Drift Check (`check`) & Cross-Plugin State (`verify-state/`)
 
-`claude-harness check` runs `core/merge.py check` read-only:
+`claude-harness check` runs read-only:
+- Refuses (exit `1`) if `detect_legacy_v2($CLAUDE_DIR)` detects unmigrated `v0.1.0`/`v0.2.0` artifacts.
+- Verifies `host_hardening_status($CLAUDE_DIR) == "hardened"`, `verify-state/hmac.key` exists as a regular `0600` 32-byte file, `.claude-harness-hardening.json` matches `schema: 3`, and `canonicalize_json(live_settings) == canonicalize_json(expected_settings)` (emitting a unified diff on drift).
 
-- **Canonical JSON comparison**: `settings.json` is compared via `canonicalize_json` (recursively sorting dictionary keys and list elements), so key/list reordering never causes false drift failures while any changed, missing, or extra owned value emits a unified diff and exits `1`.
-- **File & mode verification**: Every entry in `owned_files` must exist as a regular non-symlink file, match its recorded SHA-256, and preserve its executable bit (`0o100`) if installed executable.
-- **Runtime dirs, stale files, `CLAUDE.md`, and manifest**: Verifies `runtime_dirs` exist, no files from disabled modules remain, `CLAUDE.md` marker blocks match `claude_md_markers`, and the manifest matches (excluding `installed_at`).
+Plugins coordinate exclusively via versioned JSON under `$CLAUDE_DIR/verify-state/` (`0700`):
+- `hmac.key` (`0600`, minted only by `claude-harness harden`)
+- `checks-<repo_hash>.json` (shared HMAC-signed `just check-fast` pass cache between `verify_on_stop.py` and `plan_engine/gate.py`)
+- `stop-<repo_hash>.json` (`verify_on_stop.py` baseline HEAD, stash snapshot, retry counters, and `last_stop` `F-094` deferral state)
+- `plan-<project_hash>.json` (`plan-engine` HMAC ticket nonces, `verdicts`, `gate_passes`, `sealed`, `needs_reseal`)
 
 ---
 
-## 7. Atomic Staging, Backups, TOCTOU & Rollback
+## 7. Safety Guards, TOCTOU, Backups & Legacy Migration
 
-`bin/claude-harness` wraps `install`, `update`, and `uninstall` with transactional safety guarantees:
-
-1. **Pre-flight guards**:
-   - Refuses `CLAUDE_CONFIG_DIR` resolving outside `$HOME/.claude`.
-   - Refuses `$CLAUDE_DIR/.git` on `install` (even with `--force`).
-   - Checks Claude Code version (`>= 2.1.295` for `onFailure: "block"`, `>= 2.1.271` for `omitClaudeMd`) unless `--force` is passed or `claude` is absent.
-2. **Staging**: `core/merge.py apply --stage-dir "$stage"` renders all files, `CLAUDE.md`, `settings.json`, and manifest into a temporary staging directory before touching `$CLAUDE_DIR`.
-3. **Collision-free rotated backups**: Before modifying existing `settings.json` or modifying/deleting `CLAUDE.md`, creates `<file>.bak.<YYYYmmdd-HHMMSS>-<NN>-harness` (`NN` `00`–`99`, fallback PID) and rotates to keep at most `CLAUDE_HARNESS_MAX_BACKUPS` (default `3`).
-4. **Signal rollback**: Traps `SIGTERM`, `SIGINT`, and `SIGHUP` during disk writes to restore prior file snapshots and delete newly created files.
-5. **`settings.json` TOCTOU guard**: Computes the SHA-256 of `$CLAUDE_DIR/settings.json` before running `merge.py`, writes the new `settings.json` with mode `0600` to a temporary file, and re-hashes `$CLAUDE_DIR/settings.json` immediately before `mv -f`. If an external editor modified `settings.json` concurrently, `claude-harness` preserves the concurrent edit, rolls back all other harness files, and exits `1`.
-6. **Clean `uninstall [--dry-run] [--purge]`**:
-   - Removes unmodified `owned_files` (skipping locally modified files unless `--force`), cleans empty directories under `hooks/`, `agents/`, `skills/`, `verification-kit/`, `plan-state/` (and `__pycache__/`), restores `owned_settings` (leaving `--base` and user keys intact), strips `CLAUDE.md` marker blocks, and removes `.claude-harness-manifest.json`.
-   - Adding `--purge` also removes `$CLAUDE_DIR/verify-state/` and `$CLAUDE_DIR/plan-state/`.
+1. **Pre-flight guards (`bin/claude-harness`)**:
+   - `check_d7_guard`: Refuses `CLAUDE_CONFIG_DIR` resolving outside `$HOME/.claude` (`exit 1`).
+   - `check_git_dir`: Refuses `harden` if `$CLAUDE_DIR/.git` exists (`exit 1`).
+   - `check_claude_version`: Requires Claude Code `>= 2.1.295` for `onFailure: "block"` unless `--force` is passed or `claude` is absent from `PATH` (overridable via `CLAUDE_CODE_VERSION`).
+2. **`settings.json` TOCTOU guard & rotated backups**:
+   - Computes pre-apply SHA-256 of `$CLAUDE_DIR/settings.json`, creates a collision-free rotated backup (`*.bak.<YYYYmmdd-HHMMSS>-<NN>-harness`, max `CLAUDE_HARNESS_MAX_BACKUPS=3`), writes temp file (`0600`), re-verifies SHA-256 right before `os.replace()`, and aborts with exit `1` on concurrent modification.
+3. **Idempotent `claude-harness migrate`**:
+   - Works whether `.claude-harness-manifest.json` is present or deleted: removes SHA-256-verified `owned_files`, strips legacy hooks (all 19 script names) and `env.PLAN_ENGINE_CLI` from `settings.json`, removes signature-matched legacy agents/skills (skipping custom files unless `--force`), strips legacy `<!-- plan-engine:begin ... -->` markers from `CLAUDE.md`, and preserves all user settings, custom skills, user `CLAUDE.md` notes, and `~/.claude/plan-state/`.
+4. **Non-mutating `install.sh` & clean `uninstall`**:
+   - `install.sh` installs only `~/.local/bin/claude-harness` and `~/.local/share/claude-harness` (including `kit/` templates) without mutating `$CLAUDE_DIR` unless `--migrate` is explicitly passed.
+   - `claude-harness uninstall [--purge-state]` runs `unharden`, removes `~/.local/bin/claude-harness` and `~/.local/share/claude-harness`, and prints `claude plugin uninstall ...` commands for active harness plugins.
