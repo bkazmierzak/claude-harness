@@ -41,20 +41,20 @@ claude-harness: refused: unsupported Claude Code version (...; onFailure:block r
 
 **Fix:**
 - Upgrade Claude Code (`claude update` or your package manager), **or**
-- Rerun with `--force` if you explicitly accept degraded runtime enforcement on an older binary.
+- Rerun `claude-harness harden --force` if you explicitly accept degraded runtime enforcement on an older binary.
 - Note: If `claude` is not on `PATH` (for example in CI or container provisioning), `claude-harness` prints a warning and continues; you can also override detection with `CLAUDE_CODE_VERSION`.
 
 ---
 
-## 4. `CLAUDE_CONFIG_DIR` Relocation Refusal
+## 4. `CLAUDE_CONFIG_DIR` Relocation Refusal (`D7`)
 
 **Symptom:**
 
 ```text
-claude-harness: refusing CLAUDE_CONFIG_DIR=/some/other/dir (resolves outside ~/.claude): hook commands reference $HOME/.claude/hooks and will not run from a relocated config dir. Unset CLAUDE_CONFIG_DIR or point it at ~/.claude.
+claude-harness: refusing CLAUDE_CONFIG_DIR=/some/other/dir (resolves outside ~/.claude): hook and state paths require $HOME/.claude. Unset CLAUDE_CONFIG_DIR or point it at ~/.claude.
 ```
 
-**Why:** Hook entries in `settings.json` reference `"$HOME/.claude/hooks/..."`. Running Claude Code with `CLAUDE_CONFIG_DIR` pointing elsewhere would cause Claude Code to read `settings.json` from the relocated directory while hooks live under `$HOME/.claude`, or vice versa.
+**Why:** Host hardening rules, `verify-state`, `plan-state`, and plugin paths expect `$HOME/.claude`. Running Claude Code with `CLAUDE_CONFIG_DIR` pointing outside `$HOME/.claude` would split settings from state/plugins.
 
 **Fix:** `unset CLAUDE_CONFIG_DIR` (or set `CLAUDE_CONFIG_DIR="$HOME/.claude"`). For isolated/hermetic test runs, override `HOME` (or pass `CLAUDE_DIR` with `CLAUDE_CONFIG_DIR` unset).
 
@@ -65,11 +65,11 @@ claude-harness: refusing CLAUDE_CONFIG_DIR=/some/other/dir (resolves outside ~/.
 **Symptom:**
 
 ```text
-claude-harness: refusing to apply: ~/.claude/.git exists (in-place git checkout).
+claude-harness: refusing to harden: ~/.claude/.git exists (in-place git checkout).
   Retire it first, e.g.:  mv "~/.claude/.git" "~/claude-config-old.git"
 ```
 
-**Why:** `install` refuses (even with `--force`) when `$CLAUDE_DIR` itself is a git repository, preventing `claude-harness` from mutating files tracked by an in-place checkout.
+**Why:** `harden` refuses (even with `--force`) when `$CLAUDE_DIR` itself is a git repository, preventing `claude-harness` from mutating files tracked by an in-place checkout.
 
 **Fix:** Back up or move the `.git` directory out of `~/.claude`:
 
@@ -77,36 +77,67 @@ claude-harness: refusing to apply: ~/.claude/.git exists (in-place git checkout)
 mv "$HOME/.claude/.git" "$HOME/claude-config-old.git"
 ```
 
-If you keep personal settings in a git repo, store that repo elsewhere and apply it via `--base /path/to/settings.base.json` (see [Customization](customization.md)).
+If you keep personal settings in a git repo, store that repo elsewhere and apply it via `claude-harness harden --base /path/to/settings.base.json` (see [Customization](customization.md)).
 
 ---
 
-## 6. `settings.json` TOCTOU Mismatch & Rollback Recovery
+## 6. Legacy `v0.2.0` Double-Firing Warning or Refusal (`RM-7`)
 
 **Symptom:**
+- `SessionStart` prints `CRITICAL [claude-harness]: Legacy v0.2.0 installation detected alongside v0.3.0 plugins — hooks are double-firing.`
+- Or `claude-harness harden` / `claude-harness check` exits `1` with `Legacy v0.2.0 installation detected; run 'claude-harness migrate' before ...`.
 
-```text
-claude-harness: refusing to overwrite <claude_dir>/settings.json: it changed while apply was running (concurrent edit preserved; other changes rolled back).
-```
-
-**Why:** Another process (or editor auto-save) modified `~/.claude/settings.json` between staging and final swap. `claude-harness` preserves the concurrent `settings.json`, restores all other modified harness files from its rollback directory, and exits `1`.
-
-**Fix:** Close any editor modifying `~/.claude/settings.json`, verify its contents, and re-run `claude-harness install`. Rotated backups (`~/.claude/settings.json.bak.<timestamp>-<NN>-harness`, up to `CLAUDE_HARNESS_MAX_BACKUPS=3`) are available if needed.
-
----
-
-## 7. Drop-Refusal Errors (`apply` / `check`)
-
-**Symptom:** `core/merge.py` refuses with exit `1` because a key, env var, hook command, `owned_files` entry, or `CLAUDE.md` marker block was modified directly in `~/.claude` after installation.
+**Why:** Legacy `$HOME/.claude/hooks/*` scripts, `.claude-harness-manifest.json`, `env.PLAN_ENGINE_CLI`, or legacy agent frontmatter hooks remain in `$CLAUDE_DIR` alongside `v0.3.0` plugins.
 
 **Fix:**
-- Run `claude-harness check` to inspect the exact diff and drifted files.
-- Move personal settings into `--base <settings.base.json>` or unrelated keys in `settings.json`.
-- If you want `claude-harness` to overwrite your manual edit with the harness definition, rerun with `--force` (a backup is saved first).
+
+```bash
+claude-harness migrate
+claude-harness harden
+claude-harness check
+```
+
+`migrate` is idempotent (even if `.claude-harness-manifest.json` was manually deleted), strips legacy hook entries and `<!-- plan-engine:begin ... -->` markers, preserves your custom `CLAUDE.md`, user `settings.json`, custom skills, and `~/.claude/plan-state/`, and skips locally modified or unrecognized files unless `--force` is passed.
 
 ---
 
-## 8. `verify_on_stop.py` Fails Closed (`ContainmentUnavailable`)
+## 7. `degraded_drift` & `needs_reseal` Lockout (`RM-5` / `RM-6`)
+
+**Symptom:**
+- `SessionStart` prints `CRITICAL [claude-harness]: Host hardening drifted while hmac.key exists...`
+- `claude-harness status` shows `hardening_state: degraded_drift` or `unresealed_plans`, plain `claude-harness harden` exits `1`, or `plan-engine` blocks edits/completions on a sealed plan.
+
+**Why:** Mandatory hardening controls in `~/.claude/settings.json` (such as `sandbox.enabled`, `verify-state` `denyRead`/`denyWrite`, `Read(verify-state*)`, or `plugins/cache` protection) were removed while `~/.claude/verify-state/hmac.key` existed, potentially exposing `hmac.key`.
+
+**Fix:**
+
+```bash
+# 1. Re-harden, purge untrusted caches/stops, lock active plans needs_reseal, and rotate hmac.key
+claude-harness harden --rotate-key
+
+# 2. Inspect every listed plan-ledger.json to confirm no untrusted edits occurred during drift
+claude-harness status
+
+# 3. Explicitly re-sign inspected plans with the rotated hmac.key
+claude-harness harden --reseal-plans
+```
+
+---
+
+## 8. `settings.json` TOCTOU Mismatch & Drop-Refusal Recovery
+
+**Symptom:**
+- `refusing to overwrite <claude_dir>/settings.json: settings.json changed while harden was running`, **or**
+- `harden` exits `1` because a key in live `settings.json` conflicts with `core/hardening-profile.json` or `--base`.
+
+**Fix:**
+- Close any editor modifying `~/.claude/settings.json` and re-run `claude-harness harden` (rotated backups `~/.claude/settings.json.bak.<timestamp>-<NN>-harness`, max `CLAUDE_HARNESS_MAX_BACKUPS=3`, are saved before writes).
+- Run `claude-harness check` to inspect the unified diff of drifted keys.
+- Move personal settings into `--base <settings.base.json>` or unrelated keys in `settings.json`, or pass `--force` if you want `harden` to overwrite conflicting keys.
+
+---
+
+## 9. `verify_on_stop.py` Fails Closed (`ContainmentUnavailable`)
 
 **Symptom:** On Linux without Bubblewrap (`bwrap`) or an outer sandbox (or another host without `/usr/bin/sandbox-exec`), the `Stop` hook (or `plan-engine` `TaskCompleted` gate) blocks (`exit 2`) with `ContainmentUnavailable` when uncommitted git changes exist.
 
@@ -119,37 +150,39 @@ claude-harness: refusing to overwrite <claude_dir>/settings.json: it changed whi
 
 ---
 
-## 9. `plan-engine` Emergency Bypass (`CLAUDE_PLAN_HOOKS=off`)
+## 10. `plan-engine` Emergency Bypass (`CLAUDE_PLAN_HOOKS=off`)
 
 **Symptom:** A stuck or broken `plan-engine` state prevents normal work and you need to inspect or recover without hooks firing.
 
 **Fix:**
-
-```bash
-# Inspect current plan status or restore from .ledger.last-good.json
-python3 "$HOME/.claude/hooks/ledger-cli.py" status
-python3 "$HOME/.claude/hooks/ledger-cli.py" restore-ledger
-
-# Temporary bypass for a single shell/session
-CLAUDE_PLAN_HOOKS=off claude
-```
-
-To completely clear runtime plan state on uninstall:
-
-```bash
-claude-harness uninstall --purge
-```
+- Inside an active Claude Code session, `$PLAN_ENGINE_CLI` points to the installed plugin's `ledger-cli.py`:
+  ```bash
+  python3 "$PLAN_ENGINE_CLI" status
+  python3 "$PLAN_ENGINE_CLI" restore-ledger
+  ```
+- From your terminal, locate `ledger-cli.py` under `~/.claude/plugins/cache/` (or run with `CLAUDE_PLAN_HOOKS=off`):
+  ```bash
+  # Temporary bypass for a single shell/session
+  CLAUDE_PLAN_HOOKS=off claude
+  ```
+- To completely clear runtime plan state on unharden/uninstall:
+  ```bash
+  claude-harness unharden --purge-state
+  # or:
+  claude-harness uninstall --purge-state
+  ```
 
 ---
 
-## 10. `init-repo` Prerequisites
+## 11. `init-repo` Prerequisites
 
-**Symptom:** `claude-harness init-repo` exits with errors about `pyproject.toml`, `uv.lock`, or missing tools.
+**Symptom:** `claude-harness init-repo` exits with errors about `pyproject.toml`, `uv.lock`, missing tools, or missing `kit/`.
 
-**Checklist:** `modules/verification-kit/install.sh` supports Python/`uv` git repositories and checks:
+**Checklist:** `plugins/verification/kit/install.sh` supports Python/`uv` git repositories and checks:
 - Inside a git repository (`git rev-parse --show-toplevel`)
 - `pyproject.toml` exists at the repo root
 - `uv.lock` exists (`uv lock` to generate)
 - `uv`, `just`, `ast-grep`, and `jq` are installed on `PATH` (plus `lefthook` recommended for git hook installation)
+- `kit/` is present in `installed_plugins.json` (`verification@claude-harness`), a local checkout's `plugins/verification/kit/`, or `$CLAUDE_HARNESS_SHARE_DIR/kit/` (installed by `install.sh`)
 
 Run `claude-harness init-repo --dry-run` first to preview what will be added, kept, or merged.

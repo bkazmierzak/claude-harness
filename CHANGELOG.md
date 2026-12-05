@@ -4,6 +4,33 @@ All notable changes to `claude-harness` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-05
+
+### Added
+
+- **Native 3-Plugin Claude Code Marketplace (`.claude-plugin/marketplace.json`)**:
+  - Converted `claude-harness` into a native Claude Code marketplace publishing 3 strict plugins at `0.3.0`: `verification`, `plan-engine`, and `python-hooks` (with `plugins/*/hooks/hooks.json` using top-level `{"hooks": ...}`).
+  - Consolidated canonical shared runtime modules (`_harness_contain.py`, `_harness_state.py`, `_verify_state.py`) under `core/runtime/` and added `scripts/sync-shared.py` (`--check` enforced in CI) to maintain byte-identical regular-file copies under `plugins/*/hooks/_shared/` with zero symlinks.
+- **Slim Host-Hardening CLI & Migrator (`core/harden.py`, `core/hardening-profile.json`, `bin/claude-harness`, `install.sh`)**:
+  - Replaced `core/merge.py` and `modules/` with `core/harden.py` (`schema: 3` in `.claude-harness-hardening.json`) and a 7-subcommand CLI (`harden [--rotate-key] [--reseal-plans]`, `unharden [--purge-state]`, `migrate`, `init-repo`, `status`, `check`, `uninstall`).
+  - Added `core/protected-paths.json` Schema 3 protecting `~/.claude/plugins/cache/**`, `installed_plugins.json`, `known_marketplaces.json`, and `.claude-harness-hardening.json`, plus dynamic `--plugin-dir` self-protection (`plugin_root_paths(__file__)`), while keeping `~/.claude/plan-state` and `~/.claude/plugins/data/**` writable.
+  - Added `"env": {"CLAUDE_CODE_ENABLE_TODO_TOOLS": "1"}` to `core/hardening-profile.json` so native `TaskCreate`/`TaskUpdate`/`TaskGet`/`TaskList` tools stay enabled on `claude >= 2.1.295`.
+  - Added pure-bash `plugins/python-hooks/hooks/session-env.sh` (`SessionStart` exporting `PIP_REQUIRE_VIRTUALENV=1` to `$CLAUDE_ENV_FILE`).
+- **Risk Mitigations (`RM-1`–`RM-7`)**:
+  - **`RM-1` unconditional 3-layer fail-closed `PreToolUse` guards**: POSIX `/bin/sh` exit-code traps (no `exec`) + Python `BaseException -> 2` wrappers + `"onFailure": "block"` across all 5 fail-closed `PreToolUse` hooks (`guard_bash.py`, `guard_files.py`, `guard_blind_reviewer.py`, `pre-tool-scope-and-integrity.sh`, `verifier-readonly-bash.sh`), while preserving `[ ! -f ... ] && exit 0;` fail-open behavior on the 4 fail-open Python hooks.
+  - **`RM-2` Tier 0 `SessionStart` rule & env delivery**: Eliminated `~/.claude/CLAUDE.md` marker injection. `session-reinject.sh` exports `PLAN_ENGINE_CLI` and `PLAN_ENGINE_ACK` to `$CLAUDE_ENV_FILE` and emits `protocol.md` + host warnings + active checkpoints via `hookSpecificOutput.additionalContext`, paired with self-teaching denials. Validated with real `claude 2.1.337` on `C4` across `L2`, `L3`, and `L4` with zero `UserPromptSubmit` micro-reminders.
+  - **`RM-3` promoted subagent fastpaths & `matches_agent_type()`**: Promoted `guard_blind_reviewer.py` (`Read|Grep|Glob`) and `verifier-readonly-bash.sh` (`Bash`) from ignored agent frontmatter into plugin `hooks/hooks.json` using single POSIX `/bin/sh` `case` fastpaths + immediate `matches_agent_type()` short-circuits across all 12 `agent_type` sites.
+  - **`RM-4` `verification:blind-reviewer` isolation**: Kept `harden` out of `~/.claude/agents/`, retained `omitClaudeMd: true` on `blind-reviewer.md`, and blocked case-insensitive `CLAUDE.md` / `CLAUDE.local.md` and targeted `CLAUDE*.md` wildcards (while preserving `Glob("**/*.md")`) in `guard_blind_reviewer.py`.
+  - **`RM-5` & `RM-6` `unhardened` / `degraded_drift` / `--rotate-key` / `--reseal-plans`**: Removed all runtime `ensure_hmac_key()` calls; added `host_hardening_status()` (`hardened | unhardened | degraded_drift`) checked before `resolve_git_root()` on `SessionStart`; distrusted exposed keys, `checks-*.json`, `gate_passes`, and unsigned `stop-*.json` `"verified"` caches on `degraded_drift`; failed closed on sealed plans; refused plain `harden` in `degraded_drift`; and enforced `needs_reseal` across `verify_ledger_hmac()` and `consume_cli_ticket_and_sign()` until explicit `--reseal-plans`.
+  - **`RM-7` dual-signal legacy `v0.2.0` detector & non-mutating `install.sh`**: Added `detect_legacy_v2()` (manifest + all 19 legacy hook scripts + `env.PLAN_ENGINE_CLI` + legacy agent frontmatter hooks), `SessionStart CRITICAL` warnings, `harden`/`check` refusals, idempotent `migrate` (both manifest-present and manifest-deleted), and pipe-safe non-mutating `install.sh` (+ `--migrate`).
+
+### Changed & Removed
+
+- **Stop state naming (`_verify_state.py`)**: Renamed per-repo stop baseline/retry state files from `<repo_hash>.json` to `stop-<repo_hash>.json` and updated `plan-engine` `F-094` Stop deferral (`_cv_stop_blocked`) to check `stop-<repo_hash>.json` alongside `installed_plugins.json`.
+- **Baseline pytest probing (`plan_engine/cli.py`)**: Updated `detect-baseline` to probe `python3 -m pytest --version` before emitting `python3 -m pytest -q`, falling back to `python3 -m unittest discover -s tests -q` when `pytest` is absent.
+- **Subagent & skill identifiers**: Updated agent references to `plan-engine:phase-implementer`, `plan-engine:phase-verifier`, and `verification:blind-reviewer`, and bundled `verification-kit` templates into `plugins/verification/kit/`.
+- **Removed legacy `v0.2.0` scaffolding**: Deleted `modules/`, `core/merge.py`, `core/runtime/hooks/`, and `tests/test_merge.py` (replaced by `plugins/`, `core/harden.py`, `core/runtime/`, and `tests/test_{harden,migrate,installer,runtime_v03,sync_shared,verification_plugin}.py`).
+
 ## [0.2.0] - 2026-12-04
 
 ### Added
