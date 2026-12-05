@@ -1739,9 +1739,14 @@ def _is_direct_readonly_sanctioned_cli(argv: Sequence[str], unk: Sequence[bool])
 
 
 def _scan_shell_c(
-    tokens: Sequence[str], is_unk: Sequence[bool], start: int, *, stop_on_unk: bool
+    shell_name: str,
+    tokens: Sequence[str],
+    is_unk: Sequence[bool],
+    start: int,
+    *,
+    stop_on_unk: bool,
 ) -> Tuple[int, bool, bool]:
-    """Scan POSIX/bash/zsh options after a shell command; return (operand_idx, saw_c, saw_unk)."""
+    """Scan POSIX/bash/zsh/ksh options after a shell command; return (operand_idx, saw_c, saw_unk)."""
     j = start
     saw_c = False
     saw_unk = False
@@ -1757,16 +1762,33 @@ def _scan_shell_c(
         if x in ("--rcfile", "--init-file"):
             j += 2
             continue
-        if x in ("--", "-", "+"):
+        if x in ("--", "-"):
             j += 1
             break
+        if x == "+":
+            j += 1
+            continue
         if x.startswith("--"):
             j += 1
             continue
         if len(x) > 1 and x[0] in "-+":
-            if x[0] == "-" and "c" in x[1:]:
-                saw_c = True
-            j += 1 + x[1:].count("o") + x[1:].count("O")
+            extra = 0
+            if shell_name in ("zsh", "ksh", "mksh"):
+                for ci, ch in enumerate(x[1:]):
+                    if ch == "c":
+                        saw_c = True
+                    elif ch == "o":
+                        if ci == len(x) - 2:
+                            extra += 1
+                        else:
+                            break
+            else:
+                for ch in x[1:]:
+                    if ch == "c":
+                        saw_c = True
+                    elif ch in ("o", "O"):
+                        extra += 1
+            j += 1 + extra
             continue
         break
     return j, saw_c, saw_unk
@@ -1810,7 +1832,7 @@ def _argv_invokes_mutating_cli(
                     return True
                 continue
             if name in SHELLS:
-                j, saw_c, saw_unk = _scan_shell_c(argv, unk, i + 1, stop_on_unk=False)
+                j, saw_c, saw_unk = _scan_shell_c(name, argv, unk, i + 1, stop_on_unk=False)
                 c_code = argv[j] if saw_c and j < len(argv) and not unk[j] else None
                 c_unk = saw_c and j < len(argv) and unk[j]
                 if saw_c:
@@ -4188,7 +4210,7 @@ def _nested_shell_problem(seq: List[Word], cwds: List[Optional[str]], state_dir:
             code = " ".join(x.value for x in rest)
         elif name in SHELLS:
             j, has_c, _saw_unk = _scan_shell_c(
-                [s.value for s in seq], [not s.known for s in seq], i + 1, stop_on_unk=True
+                name, [s.value for s in seq], [not s.known for s in seq], i + 1, stop_on_unk=True
             )
             if has_c and j < len(seq):
                 code = seq[j].value

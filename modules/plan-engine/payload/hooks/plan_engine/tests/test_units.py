@@ -4938,6 +4938,15 @@ class TestChainedTicketsAndMutatingCliGuard(unittest.TestCase):
                         'bash +oc errexit -c \'python3 "$PLAN_ENGINE_CLI" link-task P1 1\'',
                         'bash -c - \'python3 "$PLAN_ENGINE_CLI" link-task P1 1\'',
                         'bash -c + \'python3 "$PLAN_ENGINE_CLI" link-task P1 1\'',
+                        'zsh -oerrexit -c \'python3 "$PLAN_ENGINE_CLI" link-task P1 1\'',
+                        'zsh -eoerrexit -c \'python3 "$PLAN_ENGINE_CLI" link-task P1 1\'',
+                        'zsh -co errexit \'python3 "$PLAN_ENGINE_CLI" link-task P1 1\'',
+                        'ksh -oerrexit -c \'python3 "$PLAN_ENGINE_CLI" link-task P1 1\'',
+                        'bash + -c \'python3 "$PLAN_ENGINE_CLI" link-task P1 1\'',
+                        'bash -c + -e \'python3 "$PLAN_ENGINE_CLI" link-task P1 1\'',
+                        'bash +c \'python3 "$PLAN_ENGINE_CLI" link-task P1 1\'',
+                        'zsh +c \'python3 "$PLAN_ENGINE_CLI" link-task P1 1\'',
+                        'bash +oc errexit \'python3 "$PLAN_ENGINE_CLI" link-task P1 1\'',
                         'bash <<\'EOF\'\nbash -c \'bash -c "bash -c \\"python3 \\$PLAN_ENGINE_CLI status\\""\'\nEOF',
                         'bash <<\'EOF\'\nbash -c \'bash -c "eval python3 \\$PLAN_ENGINE_CLI status"\'\nEOF',
                         'echo link-task | stdbuf -o0 xargs python3 "$PLAN_ENGINE_CLI"',
@@ -4971,6 +4980,10 @@ class TestChainedTicketsAndMutatingCliGuard(unittest.TestCase):
                         'bash -c -- \'python3 "$PLAN_ENGINE_CLI" status\'',
                         'bash -oc errexit \'python3 "$PLAN_ENGINE_CLI" status\'',
                         'bash -c - \'python3 "$PLAN_ENGINE_CLI" status\'',
+                        'zsh -oerrexit -c \'python3 "$PLAN_ENGINE_CLI" status\'',
+                        'bash + -c \'python3 "$PLAN_ENGINE_CLI" status\'',
+                        'bash -c + -e \'python3 "$PLAN_ENGINE_CLI" status\'',
+                        'bash +c \'python3 "$PLAN_ENGINE_CLI" status\'',
                         'bash -c \'cat\' <<< \'python3 "$PLAN_ENGINE_CLI" status\'',
                         'caffeinate -t 5 python3 "$PLAN_ENGINE_CLI" status',
                         'stdbuf -o0 bash <<\'EOF\'\npython3 "$PLAN_ENGINE_CLI" status\nEOF',
@@ -4986,9 +4999,18 @@ class TestChainedTicketsAndMutatingCliGuard(unittest.TestCase):
                         'bash -oo errexit nounset -c "rm -rf ~/.claude"',
                         'bash -c - "rm -rf ~/.claude"',
                         'bash -c + "rm -rf ~/.claude"',
+                        'zsh -oerrexit -c "rm -rf ~/.claude"',
+                        'zsh -eoerrexit -c "rm -rf ~/.claude"',
+                        'zsh -co errexit "rm -rf ~/.claude"',
+                        'ksh -oerrexit -c "rm -rf ~/.claude"',
+                        'bash + -c "rm -rf ~/.claude"',
+                        'bash -c + -e "rm -rf ~/.claude"',
+                        'bash +c "rm -rf ~/.claude"',
+                        'bash +oc errexit "rm -rf ~/.claude"',
                     ):
                         self.assertIsNotNone(guards.check_bash(nested_bad, d, p.state_dir, ""), nested_bad)
                     self.assertIsNone(guards.check_bash('bash -oc errexit "echo safe"', d, p.state_dir, ""))
+                    self.assertIsNone(guards.check_bash('zsh -oerrexit -c "echo safe"', d, p.state_dir, ""))
             finally:
                 os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
 
