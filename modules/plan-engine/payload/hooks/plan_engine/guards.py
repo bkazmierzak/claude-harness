@@ -1464,7 +1464,7 @@ def ledger_cli_ticket_info(
                 elif len(seg.argv) == 2:
                     arg = seg.argv[1]
                     arg_k = seg.argv_kinds[1] if len(seg.argv_kinds) > 1 else "u" * len(arg)
-                    if arg == "-" or "[" in arg or _has_unsafe_cli_var(arg, arg_k):
+                    if arg.startswith(("-", "+")) or "[" in arg or _has_unsafe_cli_var(arg, arg_k):
                         return None, None, None
                     if _plumbing_arg_hits_protected(arg, arg_k, cur_cwds, state_dir):
                         return None, None, None
@@ -1533,6 +1533,50 @@ def ledger_cli_ticket_subcmd(
     return sub
 
 
+_SIMPLE_LAUNCHERS = {
+    "stdbuf": "ioe",
+    "ionice": "cnpPu",
+    "taskset": "c",
+    "setsid": "",
+    "caffeinate": "tw",
+    "watch": "nd",
+    "strace": "eops",
+    "ltrace": "eops",
+}
+_SIMPLE_LAUNCHER_LONG_VALS = frozenset({
+    "--input", "--output", "--error", "--class", "--classdata", "--interval",
+})
+
+
+def _skip_cli_launcher_opts(
+    out_a: List[str],
+    out_u: List[bool],
+    short_val_opts: str,
+    long_val_opts: FrozenSet[str],
+) -> None:
+    while out_a and not out_u[0]:
+        v = out_a[0]
+        if v == "--":
+            out_a.pop(0)
+            out_u.pop(0)
+            return
+        if not v.startswith("-") or v == "-":
+            return
+        if v.startswith("--"):
+            pop_cnt = 2 if ("=" not in v and v in long_val_opts and len(out_a) > 1) else 1
+        else:
+            takes_next = False
+            for c_idx, ch in enumerate(v[1:]):
+                if ch in short_val_opts:
+                    if c_idx == len(v) - 2:
+                        takes_next = True
+                    break
+            pop_cnt = 2 if (takes_next and len(out_a) > 1) else 1
+        for _ in range(pop_cnt):
+            out_a.pop(0)
+            out_u.pop(0)
+
+
 def _strip_cli_wrappers(argv: Sequence[str], unk: Sequence[bool]) -> Tuple[List[str], List[bool]]:
     out_a = list(argv)
     out_u = list(unk)
@@ -1560,30 +1604,18 @@ def _strip_cli_wrappers(argv: Sequence[str], unk: Sequence[bool]) -> Tuple[List[
                     continue
                 break
             continue
-        if base == "timeout":
+        if base in ("timeout", "gtimeout"):
             out_a.pop(0)
             out_u.pop(0)
-            while out_a and not out_u[0]:
-                w = out_a[0]
-                if w == "--":
-                    out_a.pop(0)
-                    out_u.pop(0)
-                    break
-                if w in ("-k", "-s", "--kill-after", "--signal"):
-                    out_a.pop(0)
-                    out_u.pop(0)
-                    if out_a:
-                        out_a.pop(0)
-                        out_u.pop(0)
-                    continue
-                if w.startswith("-"):
-                    out_a.pop(0)
-                    out_u.pop(0)
-                    continue
-                if re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", w):
-                    out_a.pop(0)
-                    out_u.pop(0)
-                break
+            _skip_cli_launcher_opts(out_a, out_u, "ks", frozenset({"--kill-after", "--signal"}))
+            if out_a and not out_u[0] and re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", out_a[0]):
+                out_a.pop(0)
+                out_u.pop(0)
+            continue
+        if base in _SIMPLE_LAUNCHERS:
+            out_a.pop(0)
+            out_u.pop(0)
+            _skip_cli_launcher_opts(out_a, out_u, _SIMPLE_LAUNCHERS[base], _SIMPLE_LAUNCHER_LONG_VALS)
             continue
         break
     return out_a, out_u
@@ -1721,7 +1753,7 @@ def _argv_invokes_mutating_cli(
     base = os.path.basename(argv[0]) if not unk[0] else ""
     pos = _program_positions(argv)
     if base not in DATA_ONLY_CMDS and has_cli_marker and any(
-        not unk[idx] and os.path.basename(argv[idx]) in _ARGS_FROM_INPUT for idx in pos
+        not unk[i] and os.path.basename(w) in _ARGS_FROM_INPUT for i, w in enumerate(argv)
     ):
         return True
     if base not in DATA_ONLY_CMDS:
@@ -1732,7 +1764,10 @@ def _argv_invokes_mutating_cli(
             if name == "eval":
                 if all(not u for u in unk[i + 1:]):
                     code = " ".join(argv[i + 1:])
-                    if depth < CHECK_BASH_MAX_DEPTH and _mentions_mutating_cli_text(
+                    if depth >= CHECK_BASH_MAX_DEPTH:
+                        if has_cli_marker or _text_has_cli_marker(code):
+                            return True
+                    elif _mentions_mutating_cli_text(
                         code, cwds, state_dir, depth + 1, has_cli_marker
                     ):
                         return True
@@ -1742,9 +1777,7 @@ def _argv_invokes_mutating_cli(
             if name in SHELLS:
                 j = i + 1
                 saw_unk = False
-                has_c = False
-                c_code: Optional[str] = None
-                c_unk = False
+                saw_c = False
                 while j < len(argv):
                     if unk[j]:
                         saw_unk = True
@@ -1760,25 +1793,22 @@ def _argv_invokes_mutating_cli(
                     if x.startswith("--"):
                         j += 1
                         continue
-                    if len(x) > 1 and x[0] == "-" and "c" in x[1:]:
-                        has_c = True
-                        idx_c = x[1:].index("c") + 1
-                        inline = x[idx_c + 1:]
-                        if inline:
-                            c_code = inline
-                        elif j + 1 < len(argv):
-                            c_code = argv[j + 1]
-                            c_unk = unk[j + 1]
-                        break
                     if len(x) > 1 and x[0] in "-+":
-                        j += 1
+                        if x[0] == "-" and "c" in x[1:]:
+                            saw_c = True
+                        j += 2 if x[-1] in ("o", "O") else 1
                         continue
                     break
-                if has_c:
+                c_code = argv[j] if saw_c and j < len(argv) and not unk[j] else None
+                c_unk = saw_c and j < len(argv) and unk[j]
+                if saw_c:
                     if c_unk or c_code is None:
                         if has_cli_marker:
                             return True
-                    elif depth < CHECK_BASH_MAX_DEPTH and _mentions_mutating_cli_text(
+                    elif depth >= CHECK_BASH_MAX_DEPTH:
+                        if has_cli_marker or _text_has_cli_marker(c_code):
+                            return True
+                    elif _mentions_mutating_cli_text(
                         c_code, cwds, state_dir, depth + 1, has_cli_marker
                     ):
                         return True
@@ -1984,9 +2014,14 @@ def _mentions_mutating_cli_text(
                 if not stripped or stripped_unk[0] or _is_direct_readonly_sanctioned_cli(stripped, stripped_unk):
                     continue
                 s_base = os.path.basename(stripped[0])
-                is_sh = s_base in SHELLS
-                is_interp = not is_sh and (
-                    _PYTHON_RE.fullmatch(s_base) is not None or s_base.rstrip("0123456789.") in INTERPRETERS
+                if s_base in DATA_ONLY_CMDS:
+                    continue
+                tok_bases = [os.path.basename(w) for w, u in zip(stripped, stripped_unk) if not u]
+                is_sh = any(tb in SHELLS for tb in tok_bases)
+                is_interp = any(
+                    tb not in SHELLS
+                    and (_PYTHON_RE.fullmatch(tb) is not None or tb.rstrip("0123456789.") in INTERPRETERS)
+                    for tb in tok_bases
                 )
                 if not (is_sh or is_interp):
                     continue
@@ -3173,21 +3208,6 @@ def _patch_scope_problem(rest: List[Word], redirects: Sequence[Tuple[str, str]],
         if len(operands) > 1 and not patch_words:
             patch_words.append(operands[1])
     return _diff_scope_problem("patch", patch_words, redirects, redirect_kinds, strip, eff_cwds, env, scope)
-
-
-_SIMPLE_LAUNCHERS = {
-    "stdbuf": "ioe",
-    "ionice": "cnpPu",
-    "taskset": "c",
-    "setsid": "",
-    "caffeinate": "tw",
-    "watch": "nd",
-    "strace": "eops",
-    "ltrace": "eops",
-}
-_SIMPLE_LAUNCHER_LONG_VALS = frozenset({
-    "--input", "--output", "--error", "--class", "--classdata", "--interval",
-})
 
 
 def _skip_launcher_opts(rest: Sequence[Word], short_val_opts: str,

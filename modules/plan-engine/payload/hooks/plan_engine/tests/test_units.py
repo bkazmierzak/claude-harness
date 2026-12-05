@@ -4895,6 +4895,78 @@ class TestChainedTicketsAndMutatingCliGuard(unittest.TestCase):
                 else:
                     os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
 
+    def test_re_reviewer_round4_regressions(self):
+        import io
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
+            d, h = os.path.realpath(d), os.path.realpath(h)
+            try:
+                with mock.patch.dict(
+                    os.environ,
+                    {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h, "PLAN_ENGINE_CLI": core.CLI_PATH},
+                    clear=False,
+                ):
+                    p = self._init_3phase_repo(d, h)
+                    hs = core.harness_state()
+                    hs.sign_ledger_host(h, p.state_dir, core.read_ledger_bytes(p))
+
+                    # 3. Option-only / directory-stack cd forms rejected for ticketing
+                    for cd_smuggle in (
+                        'cd -- && python3 "$PLAN_ENGINE_CLI" status',
+                        'cd -L && python3 "$PLAN_ENGINE_CLI" status',
+                        'cd -P && python3 "$PLAN_ENGINE_CLI" status',
+                        'cd -e && python3 "$PLAN_ENGINE_CLI" status',
+                        'cd -s && python3 "$PLAN_ENGINE_CLI" status',
+                        'cd -q && python3 "$PLAN_ENGINE_CLI" status',
+                        'cd -@ && python3 "$PLAN_ENGINE_CLI" status',
+                        'cd +1 && python3 "$PLAN_ENGINE_CLI" status',
+                        'cd -1 && python3 "$PLAN_ENGINE_CLI" status',
+                    ):
+                        self.assertIsNone(guards.ledger_cli_ticket_info(cd_smuggle, d, p.state_dir)[0], cd_smuggle)
+
+                    # 1, 2, 4. Shell -c cluster/multi-flag forms, depth >= CHECK_BASH_MAX_DEPTH, and launcher wrappers
+                    mutating_round4 = [
+                        'bash -ce \'python3 "$PLAN_ENGINE_CLI" link-task P1 1\'',
+                        'bash -cx \'python3 "$PLAN_ENGINE_CLI" link-task P1 1\'',
+                        'bash -ec \'python3 "$PLAN_ENGINE_CLI" link-task P1 1\'',
+                        'bash -c -e \'python3 "$PLAN_ENGINE_CLI" link-task P1 1\'',
+                        'bash -c -- \'python3 "$PLAN_ENGINE_CLI" link-task P1 1\'',
+                        'bash -co errexit \'python3 "$PLAN_ENGINE_CLI" link-task P1 1\'',
+                        'bash <<\'EOF\'\nbash -c \'bash -c "bash -c \\"python3 \\$PLAN_ENGINE_CLI status\\""\'\nEOF',
+                        'bash <<\'EOF\'\nbash -c \'bash -c "eval python3 \\$PLAN_ENGINE_CLI status"\'\nEOF',
+                        'echo link-task | stdbuf -o0 xargs python3 "$PLAN_ENGINE_CLI"',
+                        'echo link-task | caffeinate -t 5 xargs python3 "$PLAN_ENGINE_CLI"',
+                        'find . -exec xargs python3 "$PLAN_ENGINE_CLI" \\;',
+                        'caffeinate -t 5 bash <<\'EOF\'\npython3 "$PLAN_ENGINE_CLI" link-task P1 1\nEOF',
+                        'stdbuf -o0 python3 <<< \'import os; os.system(os.environ["PLAN_ENGINE_CLI"])\'',
+                        'setsid python3 <<\'EOF\'\nfrom plan_engine import cli; cli.main(["link-task", "P1", "1"])\nEOF',
+                        'gtimeout 5 bash -ce \'python3 "$PLAN_ENGINE_CLI" link-task P1 1\'',
+                        'find . -exec bash -s {} + <<\'EOF\'\npython3 "$PLAN_ENGINE_CLI" link-task P1 1\nEOF',
+                        'find . -exec python3 - \\; <<\'EOF\'\nfrom plan_engine import cli; cli.main(["link-task", "P1", "1"])\nEOF',
+                    ]
+                    for bad_cmd in mutating_round4:
+                        self.assertIsNone(guards.ledger_cli_ticket_info(bad_cmd, d, p.state_dir)[0], bad_cmd)
+                        self.assertTrue(guards.mentions_mutating_ledger_cli(bad_cmd, d, p.state_dir), bad_cmd)
+                        with mock.patch.object(sys, "stderr", io.StringIO()):
+                            rc = hooks.on_pre_tool({
+                                "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-r4",
+                                "tool_input": {"command": bad_cmd},
+                            })
+                        self.assertEqual(rc, 2, bad_cmd)
+
+                    # Read-only / benign launcher and shell -c equivalents stay False
+                    for ok_cmd in (
+                        'bash -ce \'python3 "$PLAN_ENGINE_CLI" status\'',
+                        'bash -c -e \'python3 "$PLAN_ENGINE_CLI" status\'',
+                        'bash -c -- \'python3 "$PLAN_ENGINE_CLI" status\'',
+                        'caffeinate -t 5 python3 "$PLAN_ENGINE_CLI" status',
+                        'stdbuf -o0 bash <<\'EOF\'\npython3 "$PLAN_ENGINE_CLI" status\nEOF',
+                        'gtimeout 5 python3 "$PLAN_ENGINE_CLI" status',
+                        'cat bash <<< \'python3 "$PLAN_ENGINE_CLI" link-task P1 1\'',
+                    ):
+                        self.assertFalse(guards.mentions_mutating_ledger_cli(ok_cmd, d, p.state_dir), ok_cmd)
+            finally:
+                os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
+
     def test_plan_init_skill_and_render_forbid_cli_aliasing(self):
         skill_path = os.path.join(
             os.path.dirname(core.HOOKS_DIR), "skills", "plan-init", "SKILL.md"
