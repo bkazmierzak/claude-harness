@@ -138,8 +138,12 @@ class TestVerificationHooksJsonAndRM1(unittest.TestCase):
             home.mkdir()
 
             # 1. Missing python3 on PATH -> all 3 fail-closed wrappers exit 2 with BLOCKED:
+            # Avoid putting /bin on PATH because on Ubuntu usrmerge /bin -> /usr/bin includes python3.
             empty_bin = tmp / "empty-bin"
             empty_bin.mkdir()
+            cat_bin = shutil.which("cat")
+            if cat_bin:
+                os.symlink(cat_bin, empty_bin / "cat")
             for matcher, payload in (
                 ("Bash", '{"tool_input":{"command":"ls"}}'),
                 ("Edit|Write|MultiEdit|NotebookEdit", '{"tool_input":{"file_path":"a.py"}}'),
@@ -152,7 +156,7 @@ class TestVerificationHooksJsonAndRM1(unittest.TestCase):
                     ["/bin/sh", "-c", pre_by_matcher[matcher]],
                     cwd=str(tmp),
                     env={
-                        "PATH": f"{empty_bin}:/bin",
+                        "PATH": str(empty_bin),
                         "HOME": str(home),
                         "CLAUDE_PLUGIN_ROOT": str(PLUGIN_DIR),
                     },

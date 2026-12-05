@@ -529,7 +529,11 @@ class TestMissingHookFileAndPythonIsolatedMode(unittest.TestCase):
                 payload,
                 plugin_root=proot,
                 cwd=non_git_dir,
-                extra_env={"CLAUDE_PROJECT_DIR": str(non_git_dir)},
+                extra_env={
+                    "CLAUDE_PROJECT_DIR": str(non_git_dir),
+                    "GIT_CONFIG_NOSYSTEM": "1",
+                    "GIT_CONFIG_GLOBAL": "/dev/null",
+                },
             )
             self.assertEqual(res.returncode, want_rc, f"cmd={cmd!r} payload={payload!r} stderr={res.stderr!r}")
 
