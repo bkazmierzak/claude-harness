@@ -4701,7 +4701,7 @@ class TestChainedTicketsAndMutatingCliGuard(unittest.TestCase):
                         'python3 "$(echo "$PLAN_ENGINE_CLI")" status',
                         'printf -v C %s "$PLAN_ENGINE_CLI" && python3 "$C" status',
                         'echo P1 | xargs python3 "$PLAN_ENGINE_CLI" status',
-                        'python3 -c \'print("ledger-cli.py status")\'',
+                        'python3 -c \'print("hello")\'',
                         'python3 src/forge.py && python3 "$PLAN_ENGINE_CLI" status',
                     ):
                         self.assertFalse(guards.mentions_mutating_ledger_cli(ro_cmd, d, p.state_dir), ro_cmd)
@@ -4737,6 +4737,76 @@ class TestChainedTicketsAndMutatingCliGuard(unittest.TestCase):
                     self.assertIsNone(
                         guards.ledger_cli_ticket_info('python3 "$PLAN_ENGINE_CLI" status &', d, p.state_dir)[0]
                     )
+            finally:
+                os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
+
+    def test_re_reviewer_round2_regressions(self):
+        import io
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
+            d, h = os.path.realpath(d), os.path.realpath(h)
+            try:
+                with mock.patch.dict(
+                    os.environ,
+                    {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h, "PLAN_ENGINE_CLI": core.CLI_PATH},
+                    clear=False,
+                ):
+                    p = self._init_3phase_repo(d, h)
+                    hs = core.harness_state()
+                    hs.sign_ledger_host(h, p.state_dir, core.read_ledger_bytes(p))
+
+                    # 1. verify-state smuggling via bare cd, glob/brace cd, unquoted brace plumbing, glob/brace CLI args
+                    for smuggle_cmd in (
+                        'cd && cd .claude && cat verify-state/hmac.key && python3 "$PLAN_ENGINE_CLI" status',
+                        'cd ~/.clau* && cat verify-state/hmac.key && python3 "$PLAN_ENGINE_CLI" status',
+                        'cd ~/.cl{au,x}de && python3 "$PLAN_ENGINE_CLI" status',
+                        'cat ~/.claude/verify-{state,x}/hmac.key && python3 "$PLAN_ENGINE_CLI" status',
+                        'cat ~/.claude/{hooks/../verify-state,foo}/hmac.key && python3 "$PLAN_ENGINE_CLI" status',
+                        'python3 "$PLAN_ENGINE_CLI" init --spec ~/.claude/verify-stat*/hmac.key',
+                        'python3 "$PLAN_ENGINE_CLI" init --spec "$HOME"/.claude/verify-{state,x}/hmac.key',
+                        'python3 "$PLAN_ENGINE_CLI" init --spec $HOME/.claude/verify-{state,x}/hmac.key',
+                        'python3 "$PLAN_ENGINE_CLI" init --spec=~/.claude/verify-stat*/hmac.key',
+                    ):
+                        self.assertIsNone(guards.ledger_cli_ticket_info(smuggle_cmd, d, p.state_dir)[0], smuggle_cmd)
+
+                    # 2. xargs, -W/-X Python flags, unknown flags before -c, -c split subcmd, stdin heredocs, printf -v subscript/dynamic
+                    mutating_round2 = [
+                        'printf "%s\\n" "$PLAN_ENGINE_CLI" | xargs -I @ python3 @ link-task P1 1',
+                        'printf "%s\\n" "$PLAN_ENGINE_CLI" | xargs -I @ python3 @ status',
+                        'printf "%s\\n" "$PLAN_ENGINE_CLI" link-task P1 1 | xargs python3',
+                        'python3 -Wonce "$PLAN_ENGINE_CLI" link-task P1 1',
+                        'python3 -Wmodule "$PLAN_ENGINE_CLI" link-task P1 1',
+                        'python3 -Ximporttime "$PLAN_ENGINE_CLI" link-task P1 1',
+                        'python3 -W once "$PLAN_ENGINE_CLI" link-task P1 1',
+                        'python3 "$UNKNOWN_FLAG" -c \'import os; os.system(os.environ["PLAN_ENGINE_CLI"])\'',
+                        'python3 -c \'import subprocess, os; subprocess.run(["python3", os.environ["PLAN_ENGINE_CLI"], "link" + "-task", "P1", "1"])\'',
+                        'python3 -c \'print("ledger-cli.py status")\'',
+                        'python3 <<\'EOF\'\nimport os, subprocess\nsubprocess.run(["python3", os.environ["PLAN_ENGINE_CLI"], "link" + "-task", "P1", "1"])\nEOF',
+                        'python3 - <<\'EOF\'\nfrom plan_engine import cli\ncli.main(["link-task", "P1", "1"])\nEOF',
+                        'node <<\'EOF\'\nrequire("child_process").execFileSync("python3", [process.env.PLAN_ENGINE_CLI, "link-task"])\nEOF',
+                        'bash - <<\'EOF\'\npython3 "$PLAN_ENGINE_CLI" link-task P1 1\nEOF',
+                        'printf -vC[0] %s "$PLAN_ENGINE_CLI"; python3 "${C[0]}" link-task P1 1',
+                        'C=src/app.py; N=C; printf -v "$N" %s "$PLAN_ENGINE_CLI"; python3 "$C" link-task P1 1',
+                    ]
+                    for bad_cmd in mutating_round2:
+                        self.assertIsNone(guards.ledger_cli_ticket_info(bad_cmd, d, p.state_dir)[0], bad_cmd)
+                        self.assertTrue(guards.mentions_mutating_ledger_cli(bad_cmd, d, p.state_dir), bad_cmd)
+                        with mock.patch.object(sys, "stderr", io.StringIO()):
+                            rc = hooks.on_pre_tool({
+                                "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-r2",
+                                "tool_input": {"command": bad_cmd},
+                            })
+                        self.assertEqual(rc, 2, bad_cmd)
+
+                    # Read-only / benign cases stay False
+                    for ok_cmd in (
+                        'python3 -Wonce "$PLAN_ENGINE_CLI" status',
+                        'python3 -Wmodule "$PLAN_ENGINE_CLI" status',
+                        'python3 -Ximporttime "$PLAN_ENGINE_CLI" status',
+                        'echo foo | xargs python3 src/app.py && python3 "$PLAN_ENGINE_CLI" status',
+                        'python3 <<\'EOF\'\nprint(1 + 1)\nEOF',
+                        'bash - <<\'EOF\'\npython3 "$PLAN_ENGINE_CLI" status\nEOF',
+                    ):
+                        self.assertFalse(guards.mentions_mutating_ledger_cli(ok_cmd, d, p.state_dir), ok_cmd)
             finally:
                 os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
 

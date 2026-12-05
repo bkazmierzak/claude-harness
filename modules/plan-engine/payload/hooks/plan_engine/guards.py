@@ -915,14 +915,25 @@ def _program_positions(argv: Sequence[str]) -> List[int]:
                     j += 2 if w in _PY_VALUE_OPTS | _SHELL_VALUE_OPTS else 1
                     continue
                 letters = w[1:]
-                if "c" in letters or (not python and "e" in letters and base in ("node", "perl",
-                                                                                 "ruby")):
+                if python:
+                    handled_val = False
+                    for li, ch in enumerate(letters):
+                        if ch in ("W", "X"):
+                            j += 1 if li + 1 < len(letters) else 2
+                            handled_val = True
+                            break
+                        if ch == "c":
+                            return pos
+                        if ch == "m":
+                            if li + 1 == len(letters) and j + 1 < len(argv):
+                                pos.append(j + 1)
+                            return pos
+                    if not handled_val:
+                        j += 1
+                    continue
+                if "c" in letters or ("e" in letters and base in ("node", "perl", "ruby")):
                     return pos   # inline code, not a script (checked for markers on its own)
-                if python and "m" in letters:
-                    if letters.endswith("m") and j + 1 < len(argv):
-                        pos.append(j + 1)
-                    return pos
-                j += 2 if (w in _PY_VALUE_OPTS if python else w in _SHELL_VALUE_OPTS) else 1
+                j += 2 if w in _SHELL_VALUE_OPTS else 1
                 continue
             break   # the script operand (already recorded)
         if j < len(argv):
@@ -1142,27 +1153,83 @@ def _token_mentions_verify_state(w: str, cwds: Sequence[str], state_dir: Optiona
     return False
 
 
+def _expand_safe_vars_with_kinds(w: str, k: str, cwd: str) -> Tuple[str, str]:
+    kinds = k or "u" * len(w)
+    out_w: List[str] = []
+    out_k: List[str] = []
+    i, n = 0, len(w)
+    tmp = os.environ.get("TMPDIR") or "/tmp"
+    vals = {"HOME": home(), "PWD": cwd, "TMPDIR": tmp}
+    while i < n:
+        c, q = w[i], kinds[i]
+        if c == "$" and q in "udl":
+            m = _NAME_RE.match(w, i + 1)
+            mb = _BRACED_NAME_RE.match(w, i + 1) if (not m and i + 1 < n and w[i + 1] == "{") else None
+            name = m.group(0) if m else (mb.group(1) if mb else None)
+            end = m.end() if m else (mb.end() if mb else i + 1)
+            if name in vals and set(kinds[i:end]) == {q}:
+                rep = vals[name]
+                out_w.append(rep)
+                out_k.append(("s" if q in "dl" else "u") * len(rep))
+                i = end
+                continue
+        out_w.append(c)
+        out_k.append(q)
+        i += 1
+    return "".join(out_w), "".join(out_k)
+
+
+def _glob_or_brace_candidates(w: str, k: str, cwd: str) -> Optional[List[str]]:
+    ew, ek = _expand_safe_vars_with_kinds(w, k, cwd)
+    if not unquoted_chars(ew, ek, GLOB_META + EXTGLOB_META + "{}"):
+        return [ew]
+    prefixes: List[Tuple[str, str]] = []
+    for idx, ch in enumerate(ew):
+        if ch == "/" and idx > 0 and unquoted_chars(ew[:idx], ek[:idx], GLOB_META + EXTGLOB_META + "{}"):
+            prefixes.append((ew[:idx], ek[:idx]))
+    prefixes.append((ew, ek))
+    out: List[str] = []
+    for pw, pk in prefixes:
+        expanded = shell_words(pw, pk, cwd)
+        if expanded is None:
+            return None
+        out.extend(expanded)
+    return out
+
+
 def _plumbing_arg_hits_protected(w: str, k: str, cwds: Sequence[str], state_dir: Optional[str]) -> bool:
     if _token_mentions_verify_state(w, cwds, state_dir):
         return True
     if any(_mentions_protected(w, c, state_dir) for c in cwds):
         return True
-    if unquoted_chars(w, k, GLOB_META + EXTGLOB_META):
-        prefixes: List[Tuple[str, str]] = []
-        for idx, ch in enumerate(w):
-            if ch == "/" and idx > 0 and unquoted_chars(w[:idx], k[:idx], GLOB_META + EXTGLOB_META):
-                prefixes.append((w[:idx], k[:idx]))
-        prefixes.append((w, k))
+    if unquoted_chars(w, k, GLOB_META + EXTGLOB_META + "{}"):
         for c in cwds:
-            for pw, pk in prefixes:
-                expanded = shell_words(pw, pk, c)
-                if expanded is None:
+            cands = _glob_or_brace_candidates(w, k, c)
+            if cands is None:
+                return True
+            for cand in cands:
+                if _token_mentions_verify_state(cand, cwds, state_dir) or _mentions_protected(
+                    cand, c, state_dir
+                ):
                     return True
-                for cand in expanded:
-                    if _token_mentions_verify_state(cand, cwds, state_dir) or _mentions_protected(
-                        cand, c, state_dir
-                    ):
-                        return True
+    return False
+
+
+def _cli_glob_hits_verify_state(w: str, k: str, cwds: Sequence[str], state_dir: Optional[str]) -> bool:
+    parts: List[Tuple[str, str]] = [(w, k)]
+    if "=" in w:
+        eq_idx = w.index("=")
+        parts.append((w[eq_idx + 1:], k[eq_idx + 1:] if len(k) == len(w) else ""))
+    for pw, pk in parts:
+        if not pw or not unquoted_chars(pw, pk, GLOB_META + EXTGLOB_META + "{}"):
+            continue
+        for c in cwds:
+            cands = _glob_or_brace_candidates(pw, pk, c)
+            if cands is None:
+                return True
+            for cand in cands:
+                if _token_mentions_verify_state(cand, cwds, state_dir):
+                    return True
     return False
 
 
@@ -1335,6 +1402,8 @@ def ledger_cli_ticket_info(
                         return None, None, None
                     if _token_mentions_verify_state(w, cur_cwds, state_dir):
                         return None, None, None
+                    if i != script and _cli_glob_hits_verify_state(w, k, cur_cwds, state_dir):
+                        return None, None, None
                 if kind[0] == "cli":
                     sub = _canonical_cli_subcmd(kind[1])
                     if sub is None or sub == "hook":
@@ -1355,19 +1424,24 @@ def ledger_cli_ticket_info(
             if cmd_word == "cd":
                 if len(seg.argv) > 2:
                     return None, None, None
-                if len(seg.argv) == 2:
+                if len(seg.argv) == 1:
+                    cur_cwds = [home()]
+                elif len(seg.argv) == 2:
                     arg = seg.argv[1]
                     arg_k = seg.argv_kinds[1] if len(seg.argv_kinds) > 1 else "u" * len(arg)
                     if "[" in arg or _has_unsafe_cli_var(arg, arg_k):
                         return None, None, None
                     if _plumbing_arg_hits_protected(arg, arg_k, cur_cwds, state_dir):
                         return None, None, None
+                    if unquoted_chars(arg, arg_k, GLOB_META + EXTGLOB_META + "{}"):
+                        return None, None, None
                     for c in list(cur_cwds):
                         exp_cd = _expand_cli_arg(arg, c)
-                        if not any(ch in exp_cd for ch in "$`*?[\n"):
-                            cand_c = os.path.realpath(exp_cd if os.path.isabs(exp_cd) else os.path.join(c, exp_cd))
-                            if cand_c not in cur_cwds:
-                                cur_cwds.append(cand_c)
+                        if any(ch in exp_cd for ch in "$`*?[{}\n"):
+                            return None, None, None
+                        cand_c = os.path.realpath(exp_cd if os.path.isabs(exp_cd) else os.path.join(c, exp_cd))
+                        if cand_c not in cur_cwds:
+                            cur_cwds.append(cand_c)
             else:
                 if cmd_word == "printf":
                     p_argv = (
@@ -1585,6 +1659,8 @@ def _shell_reads_stdin(argv: Sequence[str], unk: Sequence[bool]) -> bool:
         if unk[j]:
             return False
         x = argv[j]
+        if x == "-":
+            return True
         if x in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file"):
             j += 2
             continue
@@ -1603,6 +1679,101 @@ def _shell_reads_stdin(argv: Sequence[str], unk: Sequence[bool]) -> bool:
             continue
         break
     return j >= len(argv) or has_s
+
+
+def _interpreter_reads_stdin(argv: Sequence[str], unk: Sequence[bool]) -> bool:
+    if not argv or unk[0]:
+        return False
+    name = os.path.basename(argv[0])
+    is_py = _PYTHON_RE.fullmatch(name) is not None
+    if name in SHELLS or not (is_py or name.rstrip("0123456789.") in INTERPRETERS):
+        return False
+    flag = "c" if is_py else "e"
+    j = 1
+    while j < len(argv):
+        if unk[j]:
+            return False
+        x = argv[j]
+        if x == "-":
+            return True
+        if x == "--":
+            j += 1
+            break
+        if not x.startswith("-"):
+            return False
+        if x.startswith("--"):
+            j += 2 if is_py and x in _PY_VALUE_OPTS else 1
+            continue
+        if is_py:
+            handled_val = False
+            for li, ch in enumerate(x[1:]):
+                if ch in ("W", "X"):
+                    j += 1 if li + 1 < len(x[1:]) else 2
+                    handled_val = True
+                    break
+                if ch in ("c", "m"):
+                    return False
+            if not handled_val:
+                j += 1
+            continue
+        if flag in x[1:]:
+            return False
+        j += 1
+    return j >= len(argv)
+
+
+def _xargs_placeholders(argv: Sequence[str], unk: Sequence[bool], limit: int) -> Set[str]:
+    placeholders: Set[str] = {"{}"}
+    j = 0
+    while j < limit:
+        if unk[j]:
+            j += 1
+            continue
+        x = argv[j]
+        if x in ("-I", "-J"):
+            if j + 1 < limit and not unk[j + 1] and argv[j + 1]:
+                placeholders.add(argv[j + 1])
+            j += 2
+            continue
+        if x.startswith(("-I", "-J")) and len(x) > 2:
+            placeholders.add(x[2:])
+        elif x.startswith("-i") and len(x) > 2:
+            placeholders.add(x[2:])
+        elif x.startswith("--replace="):
+            val = x[len("--replace="):]
+            if val:
+                placeholders.add(val)
+        j += 1
+    return placeholders
+
+
+def _python_script_pos(argv: Sequence[str], unk: Sequence[bool], py_idx: int) -> Tuple[Optional[int], bool]:
+    j = py_idx + 1
+    while j < len(argv):
+        if unk[j]:
+            return j, False
+        x = argv[j]
+        if x == "--":
+            j += 1
+            return (j if j < len(argv) else None), False
+        if not x.startswith("-") or x == "-":
+            return j, False
+        if x.startswith("--"):
+            j += 2 if x in _PY_VALUE_OPTS else 1
+            continue
+        handled_val = False
+        for li, ch in enumerate(x[1:]):
+            if ch in ("W", "X"):
+                j += 1 if li + 1 < len(x[1:]) else 2
+                handled_val = True
+                break
+            if ch == "c":
+                return None, True
+            if ch == "m":
+                return (j + 1 if li + 1 == len(x[1:]) and j + 1 < len(argv) else j), False
+        if not handled_val:
+            j += 1
+    return None, False
 
 
 def _argv_invokes_mutating_cli(
@@ -1658,12 +1829,40 @@ def _argv_invokes_mutating_cli(
                 j = i + 1
                 while j < len(argv):
                     if unk[j]:
-                        break
+                        j += 1
+                        continue
                     x = argv[j]
                     if x == "--" or not x.startswith("-"):
                         break
                     if x.startswith("--"):
                         j += 2 if is_py and x in _PY_VALUE_OPTS else 1
+                        continue
+                    if is_py:
+                        found_c = False
+                        step = 1
+                        for li, ch in enumerate(x[1:]):
+                            if ch in ("W", "X"):
+                                step = 1 if li + 1 < len(x[1:]) else 2
+                                break
+                            if ch == "m":
+                                step = 1
+                                break
+                            if ch == "c":
+                                inline = x[2 + li:]
+                                code_str = (
+                                    inline
+                                    if inline
+                                    else (argv[j + 1] if j + 1 < len(argv) and not unk[j + 1] else None)
+                                )
+                                if code_str is None and j + 1 < len(argv) and unk[j + 1] and has_cli_marker:
+                                    return True
+                                if code_str is not None and any(m in code_str for m in _CLI_MARKERS):
+                                    return True
+                                found_c = True
+                                break
+                        if found_c:
+                            break
+                        j += step
                         continue
                     if flag in x[1:]:
                         idx_flag = x[1:].index(flag) + 1
@@ -1676,20 +1875,29 @@ def _argv_invokes_mutating_cli(
                         if code_str is None and j + 1 < len(argv) and unk[j + 1] and has_cli_marker:
                             return True
                         if code_str is not None and any(m in code_str for m in _CLI_MARKERS):
-                            if any(s in code_str for s in _MUTATING_CLI_SUBS) or "save_ledger" in code_str:
-                                return True
+                            return True
                         break
-                    j += 2 if is_py and x in _PY_VALUE_OPTS else 1
+                    j += 1
 
     pos = _program_positions(argv)
     from_input = any(not unk[idx] and os.path.basename(argv[idx]) in _ARGS_FROM_INPUT for idx in pos)
+    if from_input and has_cli_marker:
+        for p in pos:
+            if not unk[p] and _PYTHON_RE.fullmatch(os.path.basename(argv[p])) is not None:
+                placeholders = _xargs_placeholders(argv, unk, p)
+                s_idx, is_inline = _python_script_pos(argv, unk, p)
+                if not is_inline:
+                    if s_idx is None:
+                        return True
+                    if unk[s_idx] or any(ph in argv[s_idx] for ph in placeholders):
+                        return True
     for idx in pos:
         w = argv[idx]
         has_py = any(
             not unk[j] and _PYTHON_RE.fullmatch(os.path.basename(argv[j])) is not None
             for j in range(idx)
         )
-        if unk[idx] or (from_input and has_py and "{}" in w):
+        if unk[idx]:
             if has_cli_marker and (has_py or from_input):
                 if _cli_args_may_mutate(argv[idx + 1:], unk[idx + 1:], from_input=from_input):
                     return True
@@ -1760,16 +1968,17 @@ def _mentions_mutating_cli_text(
                 ):
                     return True
                 stripped, stripped_unk = _strip_cli_wrappers(argv, unk)
-                if (
-                    _shell_reads_stdin(stripped, stripped_unk)
-                    and lexed.heredocs
-                    and depth < CHECK_BASH_MAX_DEPTH
-                ):
-                    for _d, _q, body in lexed.heredocs:
-                        if _mentions_mutating_cli_text(
-                            body, seg_cwds, state_dir, depth + 1, has_cli_marker
-                        ):
-                            return True
+                if lexed.heredocs and depth < CHECK_BASH_MAX_DEPTH:
+                    if _shell_reads_stdin(stripped, stripped_unk):
+                        for _d, _q, body in lexed.heredocs:
+                            if _mentions_mutating_cli_text(
+                                body, seg_cwds, state_dir, depth + 1, has_cli_marker
+                            ):
+                                return True
+                    elif _interpreter_reads_stdin(stripped, stripped_unk):
+                        for _d, _q, body in lexed.heredocs:
+                            if any(m in body for m in _CLI_MARKERS):
+                                return True
     return False
 
 
@@ -2135,12 +2344,41 @@ def _shell_env(segs: Sequence[Segment], cwds: Sequence[Optional[str]]) -> Env:
                 else:
                     bind(seg.argv[1], None)
             elif b0 in VAR_BINDERS or b0 in ("export", "readonly"):
+                if b0 == "printf":
+                    p_args = seg.argv[1:]
+                    i_arg = 0
+                    while i_arg < len(p_args):
+                        pw = p_args[i_arg]
+                        if pw == "--":
+                            break
+                        if pw == "-v":
+                            if i_arg + 1 < len(p_args):
+                                tgt_base = p_args[i_arg + 1].split("[", 1)[0]
+                                if _NAME_RE.fullmatch(tgt_base):
+                                    bind(tgt_base, None)
+                                else:
+                                    for existing_name in list(assigned) + list(env):
+                                        if existing_name in ("HOME", "PWD", "PLAN_ENGINE_CLI"):
+                                            continue
+                                        bind(existing_name, None)
+                            i_arg += 2
+                            continue
+                        if pw.startswith("-v"):
+                            tgt_base = pw[2:].split("[", 1)[0]
+                            if _NAME_RE.fullmatch(tgt_base):
+                                bind(tgt_base, None)
+                            else:
+                                for existing_name in list(assigned) + list(env):
+                                    if existing_name in ("HOME", "PWD", "PLAN_ENGINE_CLI"):
+                                        continue
+                                    bind(existing_name, None)
+                            i_arg += 1
+                            continue
+                        break
+                    continue
                 for w, k in zip(seg.argv[1:], seg.argv_kinds[1:]):
                     if b0 in ("export", "readonly") and _NAME_RE.fullmatch(w):
                         continue  # exporting does not change the value
-                    if b0 == "printf" and w.startswith("-v") and _NAME_RE.fullmatch(w[2:]):
-                        bind(w[2:], None)
-                        continue
                     bind_word(w, k, env)
         env = dict(base)
         for name, vals_set in assigned.items():
