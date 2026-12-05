@@ -1,0 +1,1590 @@
+#!/usr/bin/env python3
+"""Slim host-hardening, drift-check, key-rotation/reseal, and v0.2.0->v0.3.0 migration engine."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import copy
+import datetime
+import difflib
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import sys
+import tempfile
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+_CORE_DIR = Path(__file__).resolve().parent
+_RUNTIME_DIR = _CORE_DIR / "runtime"
+if str(_RUNTIME_DIR) not in sys.path:
+    sys.path.insert(0, str(_RUNTIME_DIR))
+
+import _harness_state  # noqa: E402
+
+HARDENING_SCHEMA = 3
+HARDENING_FILENAME = ".claude-harness-hardening.json"
+LEGACY_MANIFEST_FILENAME = ".claude-harness-manifest.json"
+VOLATILE_HARDENING_KEYS = frozenset({"applied_at"})
+PURGE_DIRS = ("verify-state", "plan-state")
+LEGACY_CLEANUP_PARENTS = frozenset({"hooks", "agents", "skills", "verification-kit"})
+
+LEGACY_AGENT_PATHS = (
+    "agents/blind-reviewer.md",
+    "agents/phase-verifier.md",
+    "agents/phase-implementer.md",
+)
+LEGACY_SKILL_DIRS = (
+    "skills/plan-init",
+    "skills/plan-triage",
+    "skills/run-verify-gate",
+    "skills/verify-bootstrap",
+)
+_PLAN_ENGINE_MARKER_RE = re.compile(
+    r"(?:\r?\n)*<!-- plan-engine:begin\b[^>]*-->.*?<!-- plan-engine:end -->(?:\r?\n)*",
+    re.DOTALL,
+)
+_FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.S)
+
+
+class UsageError(Exception):
+    """Raised on invalid CLI arguments or profile/schema errors (exit 2)."""
+
+
+class RefusalError(Exception):
+    """Raised on safety/drop/legacy/drift/TOCTOU refusal (exit 1)."""
+
+
+def _harness_version(harness_dir: str) -> str:
+    ver_p = Path(harness_dir) / "VERSION"
+    try:
+        text = ver_p.read_text(encoding="utf-8").strip()
+        if text:
+            return text
+    except OSError:
+        pass
+    return "0.3.0"
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _file_sha256_or_absent(path: str) -> str:
+    if not os.path.isfile(path):
+        return "ABSENT"
+    return sha256_file(path)
+
+
+def canonicalize_json(obj: Any) -> Any:
+    """Recursively sort dict keys and list elements for order-insensitive comparison."""
+    if isinstance(obj, dict):
+        return {k: canonicalize_json(obj[k]) for k in sorted(obj)}
+    if isinstance(obj, list):
+        items = [canonicalize_json(x) for x in obj]
+        return sorted(
+            items,
+            key=lambda x: json.dumps(x, sort_keys=True, separators=(",", ":"), ensure_ascii=False),
+        )
+    return obj
+
+
+def canonical_json_hash(obj: Any) -> str:
+    encoded = json.dumps(
+        canonicalize_json(obj),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return sha256_bytes(encoded)
+
+
+def atomic_write_text(path: str, content: str, mode: int = 0o644) -> None:
+    parent = os.path.dirname(path) or "."
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".harden-", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(content)
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except BaseException:
+        if os.path.lexists(tmp_path):
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
+        raise
+
+
+def _unique_backup_path(base: str, ts: str) -> str:
+    for n in range(100):
+        cand = f"{base}.bak.{ts}-{n:02d}-harness"
+        if not os.path.lexists(cand):
+            return cand
+    return f"{base}.bak.{ts}-{os.getpid()}-harness"
+
+
+def _rotate_backups(base: str, max_backups: int = 3) -> None:
+    keep = max(1, int(max_backups))
+    files = sorted(glob.glob(base + ".bak.*-harness"))
+    for old in files[: max(0, len(files) - keep)]:
+        with contextlib.suppress(OSError):
+            os.remove(old)
+
+
+def _backup_file(path: str, *, max_backups: int = 3, backup_ts: str | None = None) -> str | None:
+    if not os.path.isfile(path):
+        return None
+    ts = backup_ts or time.strftime("%Y%m%d-%H%M%S")
+    bak = _unique_backup_path(path, ts)
+    shutil.copy2(path, bak)
+    _rotate_backups(path, max_backups=max_backups)
+    return bak
+
+
+def validate_rel_path(rel: str, label: str) -> str:
+    if not rel or not isinstance(rel, str):
+        raise UsageError(f"invalid empty {label} path")
+    norm = rel.replace("\\", "/")
+    if norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":"):
+        raise UsageError(f"path traversal / absolute path rejected for {label}: {rel!r}")
+    parts = [p for p in norm.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise UsageError(f"unsafe relative path rejected for {label}: {rel!r}")
+    return "/".join(parts)
+
+
+def load_json_dict(path: str, label: str, *, usage_on_error: bool = True) -> dict[str, Any]:
+    if not os.path.isfile(path):
+        msg = f"{label} not found: {path}"
+        raise UsageError(msg) if usage_on_error else RefusalError(msg)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError) as exc:
+        msg = f"invalid JSON in {label} ({path}): {exc}"
+        raise UsageError(msg) if usage_on_error else RefusalError(msg) from exc
+    if not isinstance(data, dict):
+        msg = f"{label} must be a JSON object: {path}"
+        raise UsageError(msg) if usage_on_error else RefusalError(msg)
+    return data
+
+
+def load_protected_paths(harness_dir: str) -> dict[str, list[str]]:
+    prot_path = os.path.join(harness_dir, "core", "protected-paths.json")
+    data = load_json_dict(prot_path, "core/protected-paths.json", usage_on_error=True)
+    if data.get("schema") != 3:
+        raise UsageError(f"core/protected-paths.json must have schema == 3 (got {data.get('schema')!r})")
+    out: dict[str, list[str]] = {}
+    for key in (
+        "read_deny",
+        "edit_write_deny",
+        "sandbox_deny_read",
+        "sandbox_deny_write",
+        "sandbox_allow_write",
+    ):
+        val = data.get(key, [])
+        if not isinstance(val, list) or not all(isinstance(item, str) for item in val):
+            raise UsageError(f"core/protected-paths.json '{key}' must be a list of strings")
+        out[key] = list(val)
+    return out
+
+
+def build_hardening_profile(harness_dir: str) -> dict[str, Any]:
+    prot = load_protected_paths(harness_dir)
+    profile_path = os.path.join(harness_dir, "core", "hardening-profile.json")
+    raw = load_json_dict(profile_path, "core/hardening-profile.json", usage_on_error=True)
+    if "hooks" in raw:
+        raise UsageError("core/hardening-profile.json must not contain 'hooks'")
+
+    profile = copy.deepcopy(raw)
+    deny_list = profile.setdefault("permissions", {}).setdefault("deny", [])
+    if not isinstance(deny_list, list):
+        raise UsageError("core/hardening-profile.json permissions.deny must be a list")
+
+    for pat in prot["read_deny"]:
+        rule = f"Read({pat})"
+        if rule not in deny_list:
+            deny_list.append(rule)
+    for pat in prot["edit_write_deny"]:
+        rule = f"Edit({pat})"
+        if rule not in deny_list:
+            deny_list.append(rule)
+
+    for rule in deny_list:
+        if not isinstance(rule, str):
+            raise UsageError("permissions.deny entries must be strings")
+        if rule.startswith("Write("):
+            raise UsageError(f"Write(...) deny rules are forbidden: {rule!r}")
+        if "plan-state" in rule or "plugins/data" in rule:
+            raise UsageError(f"permissions.deny must not block {rule!r}")
+
+    fs = profile.setdefault("sandbox", {}).setdefault("filesystem", {})
+    for target_key, prot_key in (
+        ("denyRead", "sandbox_deny_read"),
+        ("denyWrite", "sandbox_deny_write"),
+        ("allowWrite", "sandbox_allow_write"),
+    ):
+        lst = fs.setdefault(target_key, [])
+        if not isinstance(lst, list):
+            raise UsageError(f"sandbox.filesystem.{target_key} must be a list")
+        for pat in prot[prot_key]:
+            if pat not in lst:
+                lst.append(pat)
+        if target_key in ("denyRead", "denyWrite"):
+            for item in lst:
+                if "plan-state" in item or "plugins/data" in item:
+                    raise UsageError(f"sandbox.filesystem.{target_key} must not contain {item!r}")
+
+    return profile
+
+
+def _decompose_settings(
+    data: dict[str, Any],
+) -> tuple[
+    dict[str, Any],
+    dict[tuple[str, ...], Any],
+    dict[tuple[str, ...], list[Any]],
+]:
+    env_map: dict[str, Any] = {}
+    scalar_map: dict[tuple[str, ...], Any] = {}
+    list_map: dict[tuple[str, ...], list[Any]] = {}
+
+    def walk(node: dict[str, Any], prefix: tuple[str, ...]) -> None:
+        for k, v in node.items():
+            path = (*prefix, k)
+            if isinstance(v, dict):
+                walk(v, path)
+            elif isinstance(v, list):
+                list_map[path] = copy.deepcopy(v)
+            else:
+                scalar_map[path] = copy.deepcopy(v)
+
+    for key, val in data.items():
+        if key == "env":
+            if isinstance(val, dict):
+                env_map = copy.deepcopy(val)
+        elif key == "hooks":
+            continue
+        elif isinstance(val, dict):
+            walk(val, (key,))
+        elif isinstance(val, list):
+            list_map[(key,)] = copy.deepcopy(val)
+        else:
+            scalar_map[(key,)] = copy.deepcopy(val)
+    return env_map, scalar_map, list_map
+
+
+def _get_at_path(data: dict[str, Any], path: tuple[str, ...]) -> tuple[bool, Any]:
+    cur: Any = data
+    for seg in path:
+        if not isinstance(cur, dict) or seg not in cur:
+            return False, None
+        cur = cur[seg]
+    return True, cur
+
+
+def _set_at_path(data: dict[str, Any], path: tuple[str, ...], val: Any) -> None:
+    cur = data
+    for seg in path[:-1]:
+        nxt = cur.get(seg)
+        if not isinstance(nxt, dict):
+            nxt = {}
+            cur[seg] = nxt
+        cur = nxt
+    cur[path[-1]] = copy.deepcopy(val)
+
+
+def _pop_at_path(data: dict[str, Any], path: tuple[str, ...]) -> None:
+    trail: list[tuple[dict[str, Any], str]] = []
+    cur: Any = data
+    for seg in path[:-1]:
+        if not isinstance(cur, dict) or seg not in cur:
+            return
+        trail.append((cur, seg))
+        cur = cur[seg]
+    if isinstance(cur, dict) and path[-1] in cur:
+        del cur[path[-1]]
+    if isinstance(cur, dict) and not cur:
+        for parent, key in reversed(trail):
+            if isinstance(parent.get(key), dict) and not parent[key]:
+                del parent[key]
+            else:
+                break
+
+
+def _encode_path(path: tuple[str, ...]) -> str:
+    return ".".join(path)
+
+
+def _decode_path(key: str, entry: Any) -> tuple[str, ...]:
+    if isinstance(entry, dict) and isinstance(entry.get("path"), list):
+        return tuple(str(x) for x in entry["path"])
+    return tuple(key.split("."))
+
+
+def _empty_owned() -> dict[str, Any]:
+    return {"env": {}, "scalars": {}, "lists": {}}
+
+
+def _strip_owned_layer(
+    settings: dict[str, Any],
+    owned: dict[str, Any],
+    *,
+    only_if_unchanged: bool = False,
+) -> dict[str, Any]:
+    res = copy.deepcopy(settings)
+    if not isinstance(owned, dict):
+        return res
+
+    env_owned = owned.get("env")
+    if isinstance(env_owned, dict) and isinstance(res.get("env"), dict):
+        for ek, rec in env_owned.items():
+            if not isinstance(rec, dict) or ek not in res["env"]:
+                continue
+            if only_if_unchanged and res["env"][ek] != rec.get("value"):
+                continue
+            if rec.get("existed"):
+                res["env"][ek] = copy.deepcopy(rec.get("previous"))
+            else:
+                del res["env"][ek]
+        if not res["env"]:
+            del res["env"]
+
+    scalars_owned = owned.get("scalars")
+    if isinstance(scalars_owned, dict):
+        for skey, rec in scalars_owned.items():
+            if not isinstance(rec, dict):
+                continue
+            path = _decode_path(skey, rec)
+            exists, cur_val = _get_at_path(res, path)
+            if not exists:
+                continue
+            if only_if_unchanged and cur_val != rec.get("value"):
+                continue
+            if rec.get("existed"):
+                _set_at_path(res, path, rec.get("previous"))
+            else:
+                _pop_at_path(res, path)
+
+    lists_owned = owned.get("lists")
+    list_paths = owned.get("list_paths", {}) if isinstance(owned.get("list_paths"), dict) else {}
+    if isinstance(lists_owned, dict):
+        for lkey, items in lists_owned.items():
+            if not isinstance(items, list):
+                continue
+            path = tuple(list_paths[lkey]) if lkey in list_paths else tuple(lkey.split("."))
+            exists, cur_val = _get_at_path(res, path)
+            if not exists or not isinstance(cur_val, list):
+                continue
+            remaining = list(cur_val)
+            for owned_item in items:
+                for idx, cur_item in enumerate(remaining):
+                    if cur_item == owned_item:
+                        remaining.pop(idx)
+                        break
+            if remaining:
+                _set_at_path(res, path, remaining)
+            else:
+                _pop_at_path(res, path)
+
+    return res
+
+
+def _apply_layer(
+    settings: dict[str, Any],
+    layer: dict[str, Any],
+    *,
+    force: bool,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    res = copy.deepcopy(settings)
+    owned = _empty_owned()
+    list_paths: dict[str, list[str]] = {}
+    env_in, scalars_in, lists_in = _decompose_settings(layer)
+
+    if env_in:
+        dst_env = res.get("env")
+        if not isinstance(dst_env, dict):
+            dst_env = {}
+            res["env"] = dst_env
+        for ek, ev in env_in.items():
+            if ek in dst_env:
+                if dst_env[ek] == ev:
+                    continue
+                if force:
+                    owned["env"][ek] = {
+                        "value": copy.deepcopy(ev),
+                        "existed": True,
+                        "previous": copy.deepcopy(dst_env[ek]),
+                    }
+                    dst_env[ek] = copy.deepcopy(ev)
+            else:
+                owned["env"][ek] = {
+                    "value": copy.deepcopy(ev),
+                    "existed": False,
+                    "previous": None,
+                }
+                dst_env[ek] = copy.deepcopy(ev)
+
+    for path, val in scalars_in.items():
+        exists, cur_val = _get_at_path(res, path)
+        skey = _encode_path(path)
+        entry_meta: dict[str, Any] = {"value": copy.deepcopy(val)}
+        if any("." in seg for seg in path):
+            entry_meta["path"] = list(path)
+        if exists:
+            if cur_val == val:
+                continue
+            if force:
+                entry_meta["existed"] = True
+                entry_meta["previous"] = copy.deepcopy(cur_val)
+                owned["scalars"][skey] = entry_meta
+                _set_at_path(res, path, val)
+        else:
+            entry_meta["existed"] = False
+            entry_meta["previous"] = None
+            owned["scalars"][skey] = entry_meta
+            _set_at_path(res, path, val)
+
+    for path, items in lists_in.items():
+        exists, cur_val = _get_at_path(res, path)
+        if not exists or not isinstance(cur_val, list):
+            cur_list: list[Any] = []
+            _set_at_path(res, path, cur_list)
+            _, cur_val = _get_at_path(res, path)
+        added_items: list[Any] = []
+        for item in items:
+            if item not in cur_val:
+                cur_val.append(copy.deepcopy(item))
+                added_items.append(copy.deepcopy(item))
+        if added_items:
+            lkey = _encode_path(path)
+            owned["lists"][lkey] = added_items
+            if any("." in seg for seg in path):
+                list_paths[lkey] = list(path)
+    if list_paths:
+        owned["list_paths"] = list_paths
+
+    return res, owned
+
+
+def _check_drop_refusals(
+    live_settings: dict[str, Any],
+    old_state: dict[str, Any] | None,
+    base_dict: dict[str, Any] | None,
+    profile_settings: dict[str, Any],
+    *,
+    repair_owned: bool = False,
+) -> list[str]:
+    refusals: list[str] = []
+    old_owned = old_state.get("owned_settings", {}) if isinstance(old_state, dict) else {}
+    old_base = old_state.get("owned_base", {}) if isinstance(old_state, dict) else {}
+
+    old_mod_env = old_owned.get("env", {}) if isinstance(old_owned.get("env"), dict) else {}
+    old_base_env = old_base.get("env", {}) if isinstance(old_base.get("env"), dict) else {}
+
+    old_mod_scalars: dict[tuple[str, ...], Any] = {}
+    if isinstance(old_owned.get("scalars"), dict):
+        for k, rec in old_owned["scalars"].items():
+            if isinstance(rec, dict):
+                old_mod_scalars[_decode_path(k, rec)] = rec.get("value")
+
+    old_base_scalars: dict[tuple[str, ...], Any] = {}
+    if isinstance(old_base.get("scalars"), dict):
+        for k, rec in old_base["scalars"].items():
+            if isinstance(rec, dict):
+                old_base_scalars[_decode_path(k, rec)] = rec.get("value")
+
+    live_env = live_settings.get("env", {}) if isinstance(live_settings.get("env"), dict) else {}
+    b_env, b_scalars, _ = _decompose_settings(base_dict) if base_dict is not None else ({}, {}, {})
+    p_env, p_scalars, _ = _decompose_settings(profile_settings)
+
+    for ek in sorted(set(b_env) | set(p_env)):
+        if ek not in live_env:
+            continue
+        live_val = live_env[ek]
+        in_base = ek in b_env
+        in_prof = ek in p_env
+        eff_val = p_env[ek] if in_prof else b_env[ek]
+
+        if ek in old_mod_env:
+            is_owned = repair_owned or live_val == old_mod_env[ek].get("value")
+        elif ek in old_base_env:
+            is_owned = live_val == old_base_env[ek].get("value")
+        else:
+            is_owned = False
+        if is_owned:
+            continue
+
+        if live_val != eff_val:
+            refusals.append(
+                f"settings.json.env.{ek}: {json.dumps(live_val)} would become {json.dumps(eff_val)}"
+            )
+        elif in_base and in_prof and live_val != b_env[ek]:
+            refusals.append(
+                f"settings.json.env.{ek}: {json.dumps(live_val)} conflicts with --base value {json.dumps(b_env[ek])}"
+            )
+
+    for path in sorted(set(b_scalars) | set(p_scalars)):
+        exists, live_val = _get_at_path(live_settings, path)
+        if not exists:
+            continue
+        in_base = path in b_scalars
+        in_prof = path in p_scalars
+        eff_val = p_scalars[path] if in_prof else b_scalars[path]
+
+        if path in old_mod_scalars:
+            is_owned = repair_owned or live_val == old_mod_scalars[path]
+        elif path in old_base_scalars:
+            is_owned = live_val == old_base_scalars[path]
+        else:
+            is_owned = False
+        if is_owned:
+            continue
+
+        if live_val != eff_val:
+            refusals.append(
+                f"settings.json.{'.'.join(path)}: {json.dumps(live_val)} would become {json.dumps(eff_val)}"
+            )
+        elif in_base and in_prof and live_val != b_scalars[path]:
+            refusals.append(
+                f"settings.json.{'.'.join(path)}: {json.dumps(live_val)} conflicts with --base value {json.dumps(b_scalars[path])}"
+            )
+
+    return refusals
+
+
+def _resolve_base(base_arg: str | None) -> tuple[str | None, str | None, dict[str, Any] | None]:
+    if not base_arg:
+        return None, None, None
+    abs_base = os.path.realpath(os.path.expanduser(base_arg))
+    data = load_json_dict(abs_base, "--base", usage_on_error=True)
+    return abs_base, canonical_json_hash(data), data
+
+
+def _read_json_if_dict(path: str) -> dict[str, Any] | None:
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _build_hardening_record(
+    *,
+    version: str,
+    harness_ref: str,
+    base_path: str | None,
+    base_hash: str | None,
+    owned_settings: dict[str, Any],
+    owned_base: dict[str, Any],
+    applied_at: str | None = None,
+) -> dict[str, Any]:
+    ts = applied_at or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {
+        "schema": HARDENING_SCHEMA,
+        "version": version,
+        "harness_ref": harness_ref,
+        "applied_at": ts,
+        "base_path": base_path,
+        "base_hash": base_hash,
+        "owned_settings": owned_settings,
+        "owned_base": owned_base,
+    }
+
+
+def _collect_unresealed_plans(claude_dir: str) -> list[dict[str, str]]:
+    vdir = Path(claude_dir) / "verify-state"
+    out: list[dict[str, str]] = []
+    if not vdir.is_dir():
+        return out
+    for ppath in sorted(vdir.glob("plan-*.json")):
+        data = _read_json_if_dict(str(ppath))
+        if isinstance(data, dict) and data.get("needs_reseal"):
+            sdir = str(data.get("state_dir") or "")
+            proj_root = str(data.get("project_root") or "")
+            ledger_path = str(Path(sdir) / "plan-ledger.json") if sdir else ""
+            out.append(
+                {
+                    "project_root": proj_root,
+                    "state_dir": sdir,
+                    "ledger_path": ledger_path,
+                }
+            )
+    return out
+
+
+def _collect_installed_plugins(claude_dir: str) -> list[dict[str, str]]:
+    inst_path = Path(claude_dir) / "plugins" / "installed_plugins.json"
+    data = _read_json_if_dict(str(inst_path))
+    if not isinstance(data, dict):
+        return []
+    raw_plugins = data.get("plugins") if isinstance(data.get("plugins"), dict) else data
+    out: list[dict[str, str]] = []
+    for key in sorted(raw_plugins):
+        if not isinstance(key, str):
+            continue
+        if not (
+            key.endswith("@claude-harness")
+            or key in ("verification", "plan-engine", "python-hooks")
+        ):
+            continue
+        val = raw_plugins[key]
+        entries = val if isinstance(val, list) else ([val] if isinstance(val, dict) else [])
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            out.append(
+                {
+                    "name": key,
+                    "version": str(entry.get("version") or "unknown"),
+                    "installPath": str(entry.get("installPath") or ""),
+                }
+            )
+    return out
+
+
+def _hmac_key_info(claude_dir: str) -> dict[str, Any]:
+    kpath = Path(claude_dir) / "verify-state" / "hmac.key"
+    if not os.path.lexists(str(kpath)):
+        return {"present": False, "path": str(kpath), "mode": None, "valid_length": False}
+    try:
+        st = os.lstat(str(kpath))
+        mode_str = f"{stat.S_IMODE(st.st_mode):04o}"
+        is_reg = stat.S_ISREG(st.st_mode)
+        valid_len = is_reg and len(kpath.read_bytes()) == 32
+    except OSError:
+        return {"present": True, "path": str(kpath), "mode": None, "valid_length": False}
+    return {
+        "present": True,
+        "path": str(kpath),
+        "mode": mode_str,
+        "valid_length": valid_len,
+    }
+
+
+def cmd_harden(
+    args: argparse.Namespace,
+    *,
+    _pre_swap_hook: Callable[[], None] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    claude_dir = os.path.abspath(os.path.expanduser(args.claude_dir))
+    harness_dir = os.path.abspath(os.path.expanduser(args.harness_dir))
+    home = str(Path(claude_dir).parent)
+
+    # RM-7: Refuse if legacy v0.1.0/v0.2.0 artifacts remain
+    legacy_findings = _harness_state.detect_legacy_v2(claude_dir)
+    if legacy_findings:
+        raise RefusalError(
+            "Legacy v0.2.0 installation detected; run 'claude-harness migrate' before hardening:\n  - "
+            + "\n  - ".join(legacy_findings)
+        )
+
+    # RM-5/RM-6: Refuse plain harden during degraded_drift; require --rotate-key
+    cur_status, cur_missing = _harness_state.host_hardening_status(claude_dir)
+    if cur_status == "degraded_drift" and not args.rotate_key:
+        raise RefusalError(
+            f"Host is in degraded_drift (missing controls: {', '.join(cur_missing)}; "
+            "hmac.key exists on disk). Run 'claude-harness harden --rotate-key' to re-harden, "
+            "purge untrusted caches, and rotate hmac.key."
+        )
+
+    profile_settings = build_hardening_profile(harness_dir)
+    hardening_path = os.path.join(claude_dir, HARDENING_FILENAME)
+    old_hardening = _read_json_if_dict(hardening_path)
+    base_path, base_hash, base_dict = _resolve_base(args.base)
+
+    settings_path = os.path.join(claude_dir, "settings.json")
+    warnings: list[str] = []
+    live_settings: dict[str, Any] = {}
+    if os.path.lexists(settings_path):
+        try:
+            live_settings = load_json_dict(settings_path, "settings.json", usage_on_error=False)
+        except RefusalError as exc:
+            if not args.force:
+                raise
+            live_settings = {}
+            warnings.append(f"--force: replacing invalid live settings.json ({exc})")
+
+    refusals = _check_drop_refusals(
+        live_settings,
+        old_hardening,
+        base_dict,
+        profile_settings,
+        repair_owned=bool(args.rotate_key),
+    )
+    if refusals and not args.force:
+        raise RefusalError("\n".join(refusals))
+
+    stripped = copy.deepcopy(live_settings)
+    if isinstance(old_hardening, dict) and isinstance(old_hardening.get("owned_settings"), dict):
+        stripped = _strip_owned_layer(
+            stripped,
+            old_hardening["owned_settings"],
+            only_if_unchanged=not (args.force or args.rotate_key),
+        )
+
+    if base_dict is not None:
+        if isinstance(old_hardening, dict) and isinstance(old_hardening.get("owned_base"), dict):
+            stripped = _strip_owned_layer(
+                stripped, old_hardening["owned_base"], only_if_unchanged=not args.force
+            )
+        post_base, new_owned_base = _apply_layer(stripped, base_dict, force=args.force)
+        eff_base_path = base_path
+        eff_base_hash = base_hash
+    else:
+        post_base = stripped
+        if isinstance(old_hardening, dict) and isinstance(old_hardening.get("owned_base"), dict):
+            new_owned_base = copy.deepcopy(old_hardening["owned_base"])
+            eff_base_path = old_hardening.get("base_path")
+            eff_base_hash = old_hardening.get("base_hash")
+        else:
+            new_owned_base = _empty_owned()
+            eff_base_path = None
+            eff_base_hash = None
+
+    final_settings, new_owned_settings = _apply_layer(post_base, profile_settings, force=True)
+    new_record = _build_hardening_record(
+        version=_harness_version(harness_dir),
+        harness_ref=args.harness_ref or "local",
+        base_path=eff_base_path,
+        base_hash=eff_base_hash,
+        owned_settings=new_owned_settings,
+        owned_base=new_owned_base,
+    )
+
+    kpath = _harness_state.verify_state_dir(home, claude_dir=claude_dir) / "hmac.key"
+    if args.dry_run:
+        return 0, {
+            "status": "ok",
+            "action": "harden",
+            "dry_run": True,
+            "claude_dir": claude_dir,
+            "hardening_state": cur_status,
+            "hmac_key_path": str(kpath),
+            "rotated_key": bool(args.rotate_key),
+            "deleted_checks": [],
+            "cleared_stops": [],
+            "unresealed_plans": _collect_unresealed_plans(claude_dir),
+            "resealed_plans": [],
+            "backup_path": None,
+            "warnings": warnings,
+        }
+
+    os.makedirs(claude_dir, exist_ok=True)
+    settings_hash_before = _file_sha256_or_absent(settings_path)
+    max_backups = getattr(args, "max_backups", 3)
+    backup_ts = getattr(args, "backup_ts", None)
+    backup_path = _backup_file(settings_path, max_backups=max_backups, backup_ts=backup_ts)
+
+    settings_text = json.dumps(final_settings, indent=2, ensure_ascii=False) + "\n"
+    fd, tmp_settings = tempfile.mkstemp(prefix=".settings.", dir=claude_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(settings_text)
+        os.chmod(tmp_settings, 0o600)
+        if _pre_swap_hook is not None:
+            _pre_swap_hook()
+        settings_hash_now = _file_sha256_or_absent(settings_path)
+        if settings_hash_now != settings_hash_before:
+            raise RefusalError(
+                f"refusing to overwrite {settings_path}: settings.json changed while harden was running"
+            )
+        os.replace(tmp_settings, settings_path)
+    except BaseException:
+        if os.path.lexists(tmp_settings):
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_settings)
+        raise
+
+    atomic_write_text(
+        hardening_path,
+        json.dumps(new_record, indent=2, ensure_ascii=False) + "\n",
+        mode=0o644,
+    )
+
+    # Mint / rotate / reseal hmac.key ONLY after settings.json succeeded
+    hardened_now, missing_now = _harness_state.is_host_hardened(claude_dir)
+    if not hardened_now:
+        raise RefusalError(
+            f"settings.json written, but host is still not hardened ({', '.join(missing_now)})"
+        )
+
+    deleted_checks: list[str] = []
+    cleared_stops: list[str] = []
+    resealed_plans: list[dict[str, str]] = []
+    if args.rotate_key:
+        rot = _harness_state.purge_untrusted_state_and_rotate_key(home, claude_dir=claude_dir)
+        deleted_checks = list(rot.get("deleted_checks", []))
+        cleared_stops = list(rot.get("cleared_stops", []))
+        unresealed_plans = list(rot.get("unresealed_plans", []))
+        if args.reseal_plans:
+            resealed_plans = _harness_state.reseal_plans(home, claude_dir=claude_dir)
+            unresealed_plans = _collect_unresealed_plans(claude_dir)
+    elif args.reseal_plans:
+        _harness_state.mint_hmac_key(home, rotate=False, claude_dir=claude_dir)
+        resealed_plans = _harness_state.reseal_plans(home, claude_dir=claude_dir)
+        unresealed_plans = _collect_unresealed_plans(claude_dir)
+    else:
+        _harness_state.mint_hmac_key(home, rotate=False, claude_dir=claude_dir)
+        unresealed_plans = _collect_unresealed_plans(claude_dir)
+
+    final_status, _ = _harness_state.host_hardening_status(claude_dir)
+    return 0, {
+        "status": "ok",
+        "action": "harden",
+        "dry_run": False,
+        "claude_dir": claude_dir,
+        "hardening_state": final_status,
+        "hmac_key_path": str(kpath),
+        "rotated_key": bool(args.rotate_key),
+        "deleted_checks": deleted_checks,
+        "cleared_stops": cleared_stops,
+        "unresealed_plans": unresealed_plans,
+        "resealed_plans": resealed_plans,
+        "backup_path": backup_path,
+        "warnings": warnings,
+    }
+
+
+def cmd_unharden(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    claude_dir = os.path.abspath(os.path.expanduser(args.claude_dir))
+    hardening_path = os.path.join(claude_dir, HARDENING_FILENAME)
+    record = _read_json_if_dict(hardening_path)
+    settings_path = os.path.join(claude_dir, "settings.json")
+    purge_state = bool(getattr(args, "purge_state", False) or getattr(args, "purge", False))
+    max_backups = getattr(args, "max_backups", 3)
+    backup_ts = getattr(args, "backup_ts", None)
+
+    settings_action = "unchanged"
+    removed_hardening_file = False
+    purged_paths: list[str] = []
+
+    if record is not None and os.path.isfile(settings_path) and isinstance(record.get("owned_settings"), dict):
+        try:
+            live_settings = load_json_dict(settings_path, "settings.json", usage_on_error=False)
+        except RefusalError as exc:
+            if not args.force:
+                raise
+            settings_action = f"skipped invalid JSON ({exc})"
+        else:
+            stripped = _strip_owned_layer(
+                live_settings, record["owned_settings"], only_if_unchanged=not args.force
+            )
+            if stripped != live_settings:
+                settings_action = "stripped_owned"
+                if not args.dry_run:
+                    _backup_file(settings_path, max_backups=max_backups, backup_ts=backup_ts)
+                    atomic_write_text(
+                        settings_path,
+                        json.dumps(stripped, indent=2, ensure_ascii=False) + "\n",
+                        mode=0o600,
+                    )
+            elif not args.force:
+                forced = _strip_owned_layer(live_settings, record["owned_settings"], only_if_unchanged=False)
+                if forced != live_settings:
+                    settings_action = "preserved_modified"
+
+    if os.path.lexists(hardening_path):
+        removed_hardening_file = True
+        if not args.dry_run:
+            os.unlink(hardening_path)
+
+    if purge_state:
+        for pdir in PURGE_DIRS:
+            target = os.path.join(claude_dir, pdir)
+            if os.path.lexists(target):
+                purged_paths.append(pdir)
+                if not args.dry_run:
+                    if os.path.isdir(target) and not os.path.islink(target):
+                        shutil.rmtree(target)
+                    else:
+                        os.unlink(target)
+
+    status_str = "ok" if (record is not None or purged_paths or removed_hardening_file) else "not_hardened"
+    return 0, {
+        "status": status_str,
+        "action": "unharden",
+        "dry_run": bool(args.dry_run),
+        "claude_dir": claude_dir,
+        "settings_action": settings_action,
+        "removed_hardening_file": removed_hardening_file,
+        "purged_paths": purged_paths,
+    }
+
+
+def _legacy_hook_prefixes(claude_dir: str) -> tuple[str, ...]:
+    cdir = claude_dir.rstrip("/")
+    return (
+        "~/.claude/hooks/",
+        "$HOME/.claude/hooks/",
+        "${HOME}/.claude/hooks/",
+        f"{cdir}/hooks/",
+        f"{os.path.abspath(cdir).rstrip('/')}/hooks/",
+        f"{os.path.realpath(cdir).rstrip('/')}/hooks/",
+    )
+
+
+def _is_legacy_hook_command(cmd: str, prefixes: tuple[str, ...]) -> bool:
+    for script in _harness_state.LEGACY_V2_HOOK_SCRIPTS:
+        if any(f"{prefix}{script}" in cmd for prefix in prefixes):
+            return True
+    return False
+
+
+def _strip_legacy_settings_entries(
+    settings: dict[str, Any],
+    claude_dir: str,
+) -> tuple[dict[str, Any], list[str], bool]:
+    res = copy.deepcopy(settings)
+    prefixes = _legacy_hook_prefixes(claude_dir)
+    stripped_hooks: list[str] = []
+    stripped_env = False
+
+    hooks = res.get("hooks")
+    if isinstance(hooks, dict):
+        new_events: dict[str, Any] = {}
+        for event, groups in hooks.items():
+            if not isinstance(groups, list):
+                new_events[event] = groups
+                continue
+            new_groups: list[Any] = []
+            for group in groups:
+                if not isinstance(group, dict):
+                    new_groups.append(group)
+                    continue
+                inner = group.get("hooks")
+                if not isinstance(inner, list):
+                    new_groups.append(group)
+                    continue
+                kept_inner: list[Any] = []
+                for hk in inner:
+                    cmd = hk.get("command") if isinstance(hk, dict) else None
+                    if isinstance(cmd, str) and _is_legacy_hook_command(cmd, prefixes):
+                        stripped_hooks.append(cmd)
+                        continue
+                    kept_inner.append(hk)
+                if kept_inner:
+                    g_copy = copy.deepcopy(group)
+                    g_copy["hooks"] = kept_inner
+                    new_groups.append(g_copy)
+            if new_groups:
+                new_events[event] = new_groups
+        if new_events:
+            res["hooks"] = new_events
+        else:
+            del res["hooks"]
+
+    env = res.get("env")
+    if isinstance(env, dict):
+        cli_val = env.get("PLAN_ENGINE_CLI")
+        if isinstance(cli_val, str):
+            cli_targets = tuple(f"{prefix}ledger-cli.py" for prefix in prefixes)
+            if any(target in cli_val for target in cli_targets):
+                del env["PLAN_ENGINE_CLI"]
+                stripped_env = True
+                if not env:
+                    del res["env"]
+
+    return res, stripped_hooks, stripped_env
+
+
+def _matches_legacy_agent_signature(rel: str, content: str) -> bool:
+    fm_match = _FRONTMATTER_RE.match(content)
+    fm = fm_match.group(1) if fm_match else ""
+    if rel == "agents/blind-reviewer.md":
+        if "name: blind-reviewer" in fm and (
+            ".claude/hooks/guard_blind_reviewer.py" in fm
+            or "omitClaudeMd: true" in fm
+            or "clean-room code reviewer" in content
+        ):
+            return True
+    elif rel == "agents/phase-verifier.md":
+        if "name: phase-verifier" in fm and (
+            ".claude/hooks/verifier-readonly-bash.sh" in fm
+            or "You are an independent verifier." in content
+            or "PLAN_ENGINE_CLI" in content
+        ):
+            return True
+    elif rel == "agents/phase-implementer.md" and (
+        "name: phase-implementer" in fm
+        and (
+            "You implement exactly one phase of the project's active plan." in content
+            or ".claude/hooks/ack-reanchor.sh" in content
+            or "PLAN_ENGINE_CLI" in content
+        )
+    ):
+        return True
+    return False
+
+
+def _matches_legacy_skill_signature(skill_rel: str, skill_dir: Path) -> bool:
+    if not skill_dir.is_dir() or skill_dir.is_symlink():
+        return False
+    entries = list(skill_dir.iterdir())
+    if any(p.name != "SKILL.md" or p.is_dir() or p.is_symlink() for p in entries):
+        return False
+    skill_md = skill_dir / "SKILL.md"
+    if not skill_md.is_file():
+        return False
+    try:
+        content = skill_md.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+
+    fm_match = _FRONTMATTER_RE.match(content)
+    fm = fm_match.group(1) if fm_match else ""
+    skill_name = skill_rel.split("/")[-1]
+    if f"name: {skill_name}" not in fm:
+        return False
+
+    if skill_name == "plan-init":
+        return (
+            "PLAN_ENGINE_CLI" in content
+            or "plan-ledger.schema.json" in content
+            or "ledger-cli" in content
+        )
+    if skill_name == "plan-triage":
+        return (
+            "PLAN_ENGINE_CLI" in content
+            or "plan-ledger.schema.json" in content
+            or "ledger-cli" in content
+        )
+    if skill_name == "run-verify-gate":
+        return "blind-reviewer" in content or "just check-fast" in content
+    if skill_name == "verify-bootstrap":
+        return (
+            "verification-kit" in content
+            or ".claude/verification.lock" in content
+            or "Tier-1 deterministic verification" in content
+        )
+    return False
+
+
+def _strip_plan_engine_markers(text: str) -> tuple[str, bool]:
+    if not _PLAN_ENGINE_MARKER_RE.search(text):
+        return text, False
+    # Replace one or more marker blocks cleanly, preserving surrounding text spacing
+    cur = text
+    while True:
+        m = _PLAN_ENGINE_MARKER_RE.search(cur)
+        if not m:
+            break
+        before = cur[: m.start()]
+        after = cur[m.end() :]
+        if before.strip() and after.strip():
+            cur = before.rstrip("\r\n") + "\n\n" + after.lstrip("\r\n")
+        elif before.strip():
+            cur = before.rstrip("\r\n") + "\n"
+        elif after.strip():
+            cur = after.lstrip("\r\n")
+        else:
+            cur = ""
+    return cur, True
+
+
+def _cleanup_legacy_empty_dirs(claude_dir: str, rel_paths: list[str]) -> None:
+    root_real = os.path.realpath(claude_dir)
+    for rel in rel_paths:
+        parent = os.path.dirname(os.path.join(claude_dir, rel))
+        while parent:
+            parent_real = os.path.realpath(parent)
+            if parent_real == root_real or not parent_real.startswith(root_real + os.sep):
+                break
+            rel_parent = os.path.relpath(parent_real, root_real).replace(os.sep, "/")
+            top = rel_parent.split("/")[0]
+            if top not in LEGACY_CLEANUP_PARENTS:
+                break
+            pycache = os.path.join(parent, "__pycache__")
+            if os.path.isdir(pycache):
+                shutil.rmtree(pycache, ignore_errors=True)
+            try:
+                os.rmdir(parent)
+            except OSError:
+                break
+            parent = os.path.dirname(parent)
+
+
+def cmd_migrate(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    claude_dir = os.path.abspath(os.path.expanduser(args.claude_dir))
+    manifest_path = os.path.join(claude_dir, LEGACY_MANIFEST_FILENAME)
+    max_backups = getattr(args, "max_backups", 3)
+    backup_ts = getattr(args, "backup_ts", None)
+
+    manifest: dict[str, Any] | None = None
+    warnings: list[str] = []
+    if os.path.lexists(manifest_path):
+        try:
+            manifest = load_json_dict(manifest_path, LEGACY_MANIFEST_FILENAME, usage_on_error=False)
+        except RefusalError as exc:
+            if not args.force:
+                raise
+            warnings.append(f"--force: ignoring invalid legacy manifest ({exc})")
+            manifest = None
+
+    removed_files: list[str] = []
+    skipped_modified: list[str] = []
+    skipped_custom: list[str] = []
+
+    # 1. Remove manifest-tracked owned_files (excluding plan-state / verify-state)
+    owned_files = manifest.get("owned_files") if isinstance(manifest, dict) else None
+    if isinstance(owned_files, dict):
+        for rel, expected_sha in sorted(owned_files.items()):
+            try:
+                safe_rel = validate_rel_path(rel, "manifest.owned_files")
+            except UsageError:
+                continue
+            top = safe_rel.split("/")[0]
+            if top in PURGE_DIRS:
+                continue
+            target = os.path.join(claude_dir, safe_rel)
+            if not os.path.lexists(target):
+                continue
+            if (
+                not args.force
+                and os.path.isfile(target)
+                and not os.path.islink(target)
+                and isinstance(expected_sha, str)
+                and sha256_file(target) != expected_sha
+            ):
+                skipped_modified.append(safe_rel)
+                warnings.append(f"skipping locally modified legacy file: {safe_rel}")
+                continue
+            removed_files.append(safe_rel)
+            if not args.dry_run and not os.path.isdir(target):
+                os.unlink(target)
+
+    # 2. Signature-matched legacy agents & skills (catches manifest-deleted or partial states)
+    for rel in LEGACY_AGENT_PATHS:
+        if rel in removed_files or rel in skipped_modified:
+            continue
+        target = os.path.join(claude_dir, rel)
+        if not os.path.lexists(target):
+            continue
+        if os.path.islink(target) or not os.path.isfile(target):
+            if args.force:
+                removed_files.append(rel)
+                if not args.dry_run and not os.path.isdir(target):
+                    os.unlink(target)
+            else:
+                skipped_custom.append(rel)
+                warnings.append(f"skipping unrecognized/custom agent entry: {rel}")
+            continue
+        text = Path(target).read_text(encoding="utf-8", errors="replace")
+        if args.force or _matches_legacy_agent_signature(rel, text):
+            removed_files.append(rel)
+            if not args.dry_run:
+                os.unlink(target)
+        else:
+            skipped_custom.append(rel)
+            warnings.append(f"skipping unrecognized/custom agent file: {rel} (use --force to remove)")
+
+    for skill_rel in LEGACY_SKILL_DIRS:
+        sdir = Path(claude_dir) / skill_rel
+        if not os.path.lexists(str(sdir)):
+            continue
+        if any(f.startswith(skill_rel + "/") for f in skipped_modified):
+            continue
+        if args.force or _matches_legacy_skill_signature(skill_rel, sdir):
+            removed_files.append(skill_rel)
+            if not args.dry_run:
+                if sdir.is_dir() and not sdir.is_symlink():
+                    shutil.rmtree(sdir)
+                else:
+                    sdir.unlink()
+        else:
+            skipped_custom.append(skill_rel)
+            warnings.append(f"skipping unrecognized/custom skill dir: {skill_rel} (use --force to remove)")
+
+    if not args.dry_run and removed_files:
+        _cleanup_legacy_empty_dirs(claude_dir, removed_files)
+        for pdir in LEGACY_CLEANUP_PARENTS:
+            p_abs = Path(claude_dir) / pdir
+            if p_abs.is_dir() and not p_abs.is_symlink():
+                pycache = p_abs / "__pycache__"
+                if pycache.is_dir():
+                    shutil.rmtree(pycache, ignore_errors=True)
+                with contextlib.suppress(OSError):
+                    p_abs.rmdir()
+
+    # 3. Clean settings.json (manifest owned_settings if present + all 19 legacy hooks + env.PLAN_ENGINE_CLI)
+    settings_path = os.path.join(claude_dir, "settings.json")
+    settings_action = "unchanged"
+    stripped_hooks_count = 0
+    stripped_plan_engine_cli = False
+    if os.path.isfile(settings_path):
+        try:
+            live_settings = load_json_dict(settings_path, "settings.json", usage_on_error=False)
+        except RefusalError as exc:
+            if not args.force:
+                raise
+            warnings.append(f"--force: skipping invalid settings.json ({exc})")
+            settings_action = f"skipped invalid JSON ({exc})"
+        else:
+            updated = copy.deepcopy(live_settings)
+            if isinstance(manifest, dict) and isinstance(manifest.get("owned_settings"), dict):
+                updated = _strip_owned_layer(
+                    updated, manifest["owned_settings"], only_if_unchanged=not args.force
+                )
+            updated, stripped_hooks, stripped_plan_engine_cli = _strip_legacy_settings_entries(
+                updated, claude_dir
+            )
+            stripped_hooks_count = len(stripped_hooks)
+            if updated != live_settings:
+                settings_action = "migrated"
+                if not args.dry_run:
+                    _backup_file(settings_path, max_backups=max_backups, backup_ts=backup_ts)
+                    atomic_write_text(
+                        settings_path,
+                        json.dumps(updated, indent=2, ensure_ascii=False) + "\n",
+                        mode=0o600,
+                    )
+
+    # 4. Strip <!-- plan-engine:begin ... -->...<!-- plan-engine:end --> from CLAUDE.md
+    claude_md_path = os.path.join(claude_dir, "CLAUDE.md")
+    claude_md_action = "unchanged"
+    if os.path.isfile(claude_md_path):
+        orig_md = Path(claude_md_path).read_text(encoding="utf-8").replace("\r\n", "\n")
+        new_md, stripped_marker = _strip_plan_engine_markers(orig_md)
+        if stripped_marker:
+            if not new_md.strip():
+                claude_md_action = "deleted"
+                if not args.dry_run:
+                    _backup_file(claude_md_path, max_backups=max_backups, backup_ts=backup_ts)
+                    os.unlink(claude_md_path)
+            else:
+                claude_md_action = "stripped_markers"
+                if not args.dry_run:
+                    _backup_file(claude_md_path, max_backups=max_backups, backup_ts=backup_ts)
+                    atomic_write_text(claude_md_path, new_md.rstrip("\n") + "\n", mode=0o644)
+
+    # 5. Delete legacy manifest
+    removed_manifest = False
+    if os.path.lexists(manifest_path):
+        removed_manifest = True
+        if not args.dry_run:
+            os.unlink(manifest_path)
+
+    return 0, {
+        "status": "ok",
+        "action": "migrate",
+        "dry_run": bool(args.dry_run),
+        "claude_dir": claude_dir,
+        "removed_files": removed_files,
+        "skipped_modified": skipped_modified,
+        "skipped_custom": skipped_custom,
+        "stripped_hooks_count": stripped_hooks_count,
+        "stripped_plan_engine_cli": stripped_plan_engine_cli,
+        "settings_action": settings_action,
+        "claude_md_action": claude_md_action,
+        "removed_manifest": removed_manifest,
+        "warnings": warnings,
+    }
+
+
+def cmd_check(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    claude_dir = os.path.abspath(os.path.expanduser(args.claude_dir))
+    harness_dir = os.path.abspath(os.path.expanduser(args.harness_dir))
+    hardening_path = os.path.join(claude_dir, HARDENING_FILENAME)
+
+    legacy_findings = _harness_state.detect_legacy_v2(claude_dir)
+    if legacy_findings:
+        raise RefusalError(
+            "Legacy v0.2.0 installation detected; run 'claude-harness migrate' before checking:\n  - "
+            + "\n  - ".join(legacy_findings)
+        )
+
+    profile_settings = build_hardening_profile(harness_dir)
+    base_path, base_hash, base_dict = _resolve_base(args.base)
+    old_hardening = _read_json_if_dict(hardening_path)
+
+    h_state, missing_controls = _harness_state.host_hardening_status(claude_dir)
+    drift_items: list[str] = []
+    diffs: list[str] = []
+
+    if h_state != "hardened":
+        for ctrl in missing_controls:
+            drift_items.append(f"missing control: {ctrl}")
+
+    key_info = _hmac_key_info(claude_dir)
+    if not key_info["present"]:
+        drift_items.append("missing: verify-state/hmac.key")
+    elif not key_info["valid_length"]:
+        drift_items.append("invalid: verify-state/hmac.key (must be 32-byte regular file)")
+    elif key_info["mode"] != "0600":
+        drift_items.append(f"mode drift: verify-state/hmac.key ({key_info['mode']} != 0600)")
+
+    if old_hardening is None:
+        drift_items.append(f"missing: {HARDENING_FILENAME}")
+    elif old_hardening.get("schema") != HARDENING_SCHEMA:
+        drift_items.append(f"schema mismatch: {HARDENING_FILENAME} (expected {HARDENING_SCHEMA})")
+
+    settings_path = os.path.join(claude_dir, "settings.json")
+    if not os.path.isfile(settings_path):
+        if "missing control: settings.json missing or invalid" not in drift_items:
+            drift_items.append("missing: settings.json")
+    else:
+        try:
+            live_settings = load_json_dict(settings_path, "settings.json", usage_on_error=False)
+        except RefusalError as exc:
+            drift_items.append(str(exc))
+        else:
+            stripped = copy.deepcopy(live_settings)
+            if isinstance(old_hardening, dict) and isinstance(old_hardening.get("owned_settings"), dict):
+                stripped = _strip_owned_layer(stripped, old_hardening["owned_settings"])
+            if base_dict is not None:
+                if isinstance(old_hardening, dict) and isinstance(old_hardening.get("owned_base"), dict):
+                    stripped = _strip_owned_layer(
+                        stripped, old_hardening["owned_base"], only_if_unchanged=True
+                    )
+                post_base, _ = _apply_layer(stripped, base_dict, force=True)
+            else:
+                post_base = stripped
+            expected_settings, _ = _apply_layer(post_base, profile_settings, force=True)
+            if canonicalize_json(live_settings) != canonicalize_json(expected_settings):
+                drift_items.append("differs: settings.json")
+                live_pretty = json.dumps(
+                    canonicalize_json(live_settings), indent=2, ensure_ascii=False
+                ).splitlines()
+                exp_pretty = json.dumps(
+                    canonicalize_json(expected_settings), indent=2, ensure_ascii=False
+                ).splitlines()
+                diffs.extend(
+                    difflib.unified_diff(
+                        live_pretty,
+                        exp_pretty,
+                        fromfile="live/settings.json",
+                        tofile="expected/settings.json",
+                        lineterm="",
+                    )
+                )
+
+    _ = base_path, base_hash
+    has_drift = bool(drift_items)
+    payload: dict[str, Any] = {
+        "status": "drift" if has_drift else "clean",
+        "action": "check",
+        "claude_dir": claude_dir,
+        "hardening_state": h_state,
+        "missing_controls": missing_controls,
+        "drift": has_drift,
+        "drift_items": drift_items,
+        "diffs": diffs,
+    }
+    return (1 if has_drift else 0), payload
+
+
+def cmd_status(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    claude_dir = os.path.abspath(os.path.expanduser(args.claude_dir))
+    hardening_path = os.path.join(claude_dir, HARDENING_FILENAME)
+    record = _read_json_if_dict(hardening_path)
+
+    h_state, missing_controls = _harness_state.host_hardening_status(claude_dir)
+    key_info = _hmac_key_info(claude_dir)
+    plugins = _collect_installed_plugins(claude_dir)
+    legacy_findings = _harness_state.detect_legacy_v2(claude_dir)
+    unresealed_plans = _collect_unresealed_plans(claude_dir)
+
+    return 0, {
+        "status": "ok",
+        "action": "status",
+        "claude_dir": claude_dir,
+        "hardened": h_state == "hardened",
+        "hardening_state": h_state,
+        "missing_controls": missing_controls,
+        "hmac_key": key_info,
+        "hardening_file_present": record is not None,
+        "version": record.get("version") if record else None,
+        "applied_at": record.get("applied_at") if record else None,
+        "plugins": plugins,
+        "legacy_findings": legacy_findings,
+        "unresealed_plans": unresealed_plans,
+        "settings_exists": os.path.isfile(os.path.join(claude_dir, "settings.json")),
+    }
+
+
+def _format_human(payload: dict[str, Any]) -> str:
+    action = payload.get("action")
+    if action == "harden":
+        prefix = "[dry-run] " if payload.get("dry_run") else ""
+        lines = [
+            f"{prefix}hardening_state: {payload.get('hardening_state')} ({payload.get('claude_dir')})"
+        ]
+        if payload.get("rotated_key"):
+            lines.append(
+                f"rotated hmac.key (deleted {len(payload.get('deleted_checks', []))} check cache(s), "
+                f"cleared {len(payload.get('cleared_stops', []))} stop state(s))"
+            )
+        unresealed = payload.get("unresealed_plans") or []
+        if unresealed:
+            lines.append("Unresealed active plans (inspect plan-ledger.json before re-sealing):")
+            for plan in unresealed:
+                lines.append(
+                    f"  - project={plan.get('project_root') or '(unknown)'} ledger={plan.get('ledger_path')}"
+                )
+            lines.append("Next: inspect each plan-ledger.json, then run 'claude-harness harden --reseal-plans'")
+        resealed = payload.get("resealed_plans") or []
+        if resealed:
+            lines.append(f"resealed plans: {len(resealed)}")
+        for w in payload.get("warnings", []):
+            lines.append(f"warning: {w}")
+        return "\n".join(lines)
+    if action == "unharden":
+        prefix = "[dry-run] " if payload.get("dry_run") else ""
+        if payload.get("status") == "not_hardened":
+            return f"{prefix}host is not hardened ({payload.get('claude_dir')})"
+        return (
+            f"{prefix}unhardened {payload.get('claude_dir')}: "
+            f"settings={payload.get('settings_action')}, purged={payload.get('purged_paths')}"
+        )
+    if action == "migrate":
+        prefix = "[dry-run] " if payload.get("dry_run") else ""
+        lines = [
+            f"{prefix}migrated {payload.get('claude_dir')}: "
+            f"removed {len(payload.get('removed_files', []))} item(s), "
+            f"settings={payload.get('settings_action')}, claude_md={payload.get('claude_md_action')}"
+        ]
+        for w in payload.get("warnings", []):
+            lines.append(f"warning: {w}")
+        return "\n".join(lines)
+    if action == "check":
+        if not payload.get("drift"):
+            return f"clean: {payload['claude_dir']} is hardened and matches profile"
+        lines = [f"drift detected in {payload['claude_dir']} (state={payload.get('hardening_state')}):"]
+        lines.extend(f"  - {item}" for item in payload.get("drift_items", []))
+        lines.extend(payload.get("diffs", []))
+        return "\n".join(lines)
+    if action == "status":
+        hmac_info = payload.get("hmac_key") or {}
+        lines = [
+            f"claude_dir: {payload.get('claude_dir')}",
+            f"hardening_state: {payload.get('hardening_state')}",
+            f"hmac_key: present={hmac_info.get('present')} mode={hmac_info.get('mode')}",
+            f"plugins: {len(payload.get('plugins', []))}",
+        ]
+        for p in payload.get("plugins", []):
+            lines.append(f"  - {p.get('name')} ({p.get('version')})")
+        if payload.get("missing_controls"):
+            lines.append(f"missing_controls: {', '.join(payload['missing_controls'])}")
+        if payload.get("legacy_findings"):
+            lines.append("legacy_findings:")
+            for lf in payload["legacy_findings"]:
+                lines.append(f"  - {lf}")
+        if payload.get("unresealed_plans"):
+            lines.append("unresealed_plans:")
+            for up in payload["unresealed_plans"]:
+                lines.append(f"  - {up.get('ledger_path')}")
+        return "\n".join(lines)
+    return json.dumps(payload, indent=2)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    default_harness = str(_CORE_DIR.parent)
+    parser = argparse.ArgumentParser(
+        prog="harden.py",
+        description="Host hardening, drift check, key rotation/reseal, and v0.2.0 migrator for claude-harness.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    for name in ("harden", "unharden", "migrate", "check", "status"):
+        sp = sub.add_parser(name)
+        sp.add_argument("--claude-dir", default=None, help="Target .claude directory")
+        sp.add_argument("--harness-dir", default=default_harness, help="Path to claude-harness root")
+        sp.add_argument("--base", default=None, help="Optional user settings.base.json")
+        sp.add_argument("--harness-ref", default=None, help="Harness ref/tag recorded in metadata")
+        sp.add_argument("--dry-run", action="store_true", help="Compute changes without writing")
+        sp.add_argument("--force", action="store_true", help="Override drop/conflict refusals")
+        sp.add_argument("--json", action="store_true", help="Emit machine-readable JSON on stdout")
+        sp.add_argument("--max-backups", type=int, default=3, help="Max retained backup files")
+        sp.add_argument("--backup-ts", default=None, help="Override backup timestamp")
+        if name == "harden":
+            sp.add_argument(
+                "--rotate-key",
+                action="store_true",
+                help="Purge untrusted caches/stops, mark active plans needs_reseal, and rotate hmac.key",
+            )
+            sp.add_argument(
+                "--reseal-plans",
+                action="store_true",
+                help="Re-sign inspected active plans with active hmac.key",
+            )
+        if name == "unharden":
+            sp.add_argument(
+                "--purge-state",
+                "--purge",
+                dest="purge_state",
+                action="store_true",
+                help="Remove verify-state/ and plan-state/ on unharden",
+            )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 2
+        return 0 if code == 0 else 2
+
+    if not args.claude_dir:
+        args.claude_dir = str(_harness_state.resolve_claude_dir())
+
+    try:
+        if args.command == "harden":
+            rc, payload = cmd_harden(args)
+        elif args.command == "unharden":
+            rc, payload = cmd_unharden(args)
+        elif args.command == "migrate":
+            rc, payload = cmd_migrate(args)
+        elif args.command == "check":
+            rc, payload = cmd_check(args)
+        elif args.command == "status":
+            rc, payload = cmd_status(args)
+        else:
+            raise UsageError(f"unknown subcommand: {args.command}")
+    except UsageError as exc:
+        if getattr(args, "json", False):
+            print(json.dumps({"status": "error", "error": str(exc)}, indent=2))
+        else:
+            print(f"harden.py: error: {exc}", file=sys.stderr)
+        return 2
+    except RefusalError as exc:
+        if getattr(args, "json", False):
+            print(json.dumps({"status": "refused", "error": str(exc)}, indent=2))
+        else:
+            print(f"harden.py: refused: {exc}", file=sys.stderr)
+        return 1
+    except (OSError, PermissionError) as exc:
+        if getattr(args, "json", False):
+            print(json.dumps({"status": "error", "error": str(exc)}, indent=2))
+        else:
+            print(f"harden.py: error: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        print(_format_human(payload))
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

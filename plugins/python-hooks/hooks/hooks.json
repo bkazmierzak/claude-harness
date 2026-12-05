@@ -1,0 +1,40 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ ! -f \"${CLAUDE_PLUGIN_ROOT}/hooks/pip_guard.py\" ] && exit 0; _in=$(cat); case \"$_in\" in *[Pp][Ii][Pp]*|*[Uu][Vv]*|*[Cc][Oo][Nn][Dd][Aa]*|*[Pp][Yy][Tt][Hh][Oo][Nn]*|*[Pp][Yy][Pp][Yy]*|*[Pp][Oo][Ee][Tt][Rr][Yy]*|*[Pp][Dd][Mm]*|*[Rr][Yy][Ee]*|*[Hh][Aa][Tt][Cc][Hh]*|*[Mm][Aa][Mm][Bb][Aa]*|*easy_install*|*\\\\*) printf '%s' \"$_in\" | exec python3 -I \"${CLAUDE_PLUGIN_ROOT}/hooks/pip_guard.py\" ;; *) exit 0 ;; esac",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ ! -f \"${CLAUDE_PLUGIN_ROOT}/hooks/ruff_on_edit.py\" ] && exit 0; _in=$(cat); case \"$_in\" in *.py\\\"*|*.pyi\\\"*) printf '%s' \"$_in\" | exec python3 -I \"${CLAUDE_PLUGIN_ROOT}/hooks/ruff_on_edit.py\" ;; *) exit 0 ;; esac",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks/session-env.sh\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

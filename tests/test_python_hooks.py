@@ -11,7 +11,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-HOOKS_DIR = Path(__file__).resolve().parents[1] / "modules" / "python-hooks" / "hooks"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+PLUGIN_ROOT = REPO_ROOT / "plugins" / "python-hooks"
+HOOKS_DIR = PLUGIN_ROOT / "hooks"
 if str(HOOKS_DIR) not in sys.path:
     sys.path.insert(0, str(HOOKS_DIR))
 
@@ -536,6 +538,224 @@ class TestRuffOnEdit(unittest.TestCase):
                     encoding="utf-8",
                 )
                 self.assertEqual(ruff_on_edit._uv_lock_ruff_version(uv_lock), "0.5.0")
+
+
+class TestPythonHooksPlugin(unittest.TestCase):
+    def test_hooks_json_registers_3_hooks_with_plugin_root_and_fail_open_guards(self):
+        hooks_json_path = HOOKS_DIR / "hooks.json"
+        self.assertTrue(hooks_json_path.is_file(), f"Missing {hooks_json_path}")
+        raw = json.loads(hooks_json_path.read_text(encoding="utf-8"))
+        self.assertIsInstance(raw, dict)
+        self.assertEqual(set(raw.keys()), {"hooks"})
+        hooks = raw["hooks"]
+        self.assertEqual(set(hooks.keys()), {"PreToolUse", "PostToolUse", "SessionStart"})
+
+        pre = hooks["PreToolUse"]
+        self.assertEqual(len(pre), 1)
+        self.assertEqual(pre[0].get("matcher"), "Bash")
+        self.assertEqual(len(pre[0].get("hooks", [])), 1)
+        pip_hook = pre[0]["hooks"][0]
+        self.assertEqual(pip_hook.get("type"), "command")
+        self.assertEqual(pip_hook.get("timeout"), 10)
+        pip_cmd = pip_hook["command"]
+        self.assertIn('${CLAUDE_PLUGIN_ROOT}/hooks/pip_guard.py', pip_cmd)
+        self.assertIn('[ ! -f "${CLAUDE_PLUGIN_ROOT}/hooks/pip_guard.py" ] && exit 0;', pip_cmd)
+        self.assertIn('exec python3 -I "${CLAUDE_PLUGIN_ROOT}/hooks/pip_guard.py"', pip_cmd)
+        self.assertNotIn("$HOME/.claude", pip_cmd)
+        self.assertNotIn("~/.claude", pip_cmd)
+
+        post = hooks["PostToolUse"]
+        self.assertEqual(len(post), 1)
+        self.assertEqual(post[0].get("matcher"), "Edit|Write|MultiEdit")
+        self.assertEqual(len(post[0].get("hooks", [])), 1)
+        ruff_hook = post[0]["hooks"][0]
+        self.assertEqual(ruff_hook.get("type"), "command")
+        self.assertEqual(ruff_hook.get("timeout"), 30)
+        ruff_cmd = ruff_hook["command"]
+        self.assertIn('${CLAUDE_PLUGIN_ROOT}/hooks/ruff_on_edit.py', ruff_cmd)
+        self.assertIn('[ ! -f "${CLAUDE_PLUGIN_ROOT}/hooks/ruff_on_edit.py" ] && exit 0;', ruff_cmd)
+        self.assertIn('exec python3 -I "${CLAUDE_PLUGIN_ROOT}/hooks/ruff_on_edit.py"', ruff_cmd)
+        self.assertIn('*.py\\"*|*.pyi\\"*', ruff_cmd)
+        self.assertNotIn("$HOME/.claude", ruff_cmd)
+        self.assertNotIn("~/.claude", ruff_cmd)
+
+        sess = hooks["SessionStart"]
+        self.assertEqual(len(sess), 1)
+        self.assertEqual(sess[0].get("matcher"), "startup|resume|clear|compact")
+        self.assertEqual(len(sess[0].get("hooks", [])), 1)
+        env_hook = sess[0]["hooks"][0]
+        self.assertEqual(env_hook.get("type"), "command")
+        self.assertEqual(env_hook.get("timeout"), 5)
+        self.assertEqual(env_hook["command"], 'bash "${CLAUDE_PLUGIN_ROOT}/hooks/session-env.sh"')
+
+        # Verify _shared/_harness_contain.py resolution under python3 -I with poisoned PYTHONPATH
+        with tempfile.TemporaryDirectory() as td:
+            tmp_root = Path(td)
+            poison_dir = tmp_root / "poison"
+            poison_dir.mkdir()
+            (poison_dir / "_harness_contain.py").write_text(
+                "raise RuntimeError('PYTHONPATH hijacked')\n", encoding="utf-8"
+            )
+            tmp_plugin = tmp_root / "python-hooks"
+            shutil.copytree(PLUGIN_ROOT, tmp_plugin)
+
+            py_dir = str(Path(sys.executable).resolve().parent)
+            env = {
+                "PATH": f"{py_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "HOME": str(tmp_root),
+                "TMPDIR": str(tmp_root),
+                "PYTHONPATH": str(poison_dir),
+                "CLAUDE_PLUGIN_ROOT": str(tmp_plugin),
+                "VIRTUAL_ENV": "",
+                "CONDA_DEFAULT_ENV": "",
+                "LC_ALL": "C",
+                "LANG": "C",
+            }
+
+            # Present hooks execute cleanly under python3 -I
+            res_pip_deny = subprocess.run(
+                ["/bin/sh", "-c", pip_cmd],
+                cwd=str(tmp_root),
+                env=env,
+                input=json.dumps({"tool_input": {"command": "pip install requests"}}),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(res_pip_deny.returncode, 0, res_pip_deny.stderr)
+            self.assertEqual(
+                json.loads(res_pip_deny.stdout)["hookSpecificOutput"]["permissionDecision"],
+                "deny",
+            )
+
+            non_git_py = tmp_root / "sample.py"
+            non_git_py.write_text("x = 1\n", encoding="utf-8")
+            res_ruff_ok = subprocess.run(
+                ["/bin/sh", "-c", ruff_cmd],
+                cwd=str(tmp_root),
+                env=env,
+                input=json.dumps({"tool_input": {"file_path": str(non_git_py)}}),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(res_ruff_ok.returncode, 0, res_ruff_ok.stderr)
+
+            # Fail-open missing-file guards exit 0 when scripts are removed
+            (tmp_plugin / "hooks" / "pip_guard.py").unlink()
+            (tmp_plugin / "hooks" / "ruff_on_edit.py").unlink()
+            for cmd, payload in (
+                (pip_cmd, json.dumps({"tool_input": {"command": "pip install requests"}})),
+                (ruff_cmd, json.dumps({"tool_input": {"file_path": str(non_git_py)}})),
+            ):
+                res_missing = subprocess.run(
+                    ["/bin/sh", "-c", cmd],
+                    cwd=str(tmp_root),
+                    env=env,
+                    input=payload,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(res_missing.returncode, 0, res_missing.stderr)
+                self.assertEqual(res_missing.stdout, "")
+
+    def test_ruff_on_edit_resolves_shared_relative_to_file(self):
+        # Verify ruff_on_edit.py resolves _shared/ relative to __file__, not modules/ or core/runtime/
+        ruff_src = (HOOKS_DIR / "ruff_on_edit.py").read_text(encoding="utf-8")
+        self.assertIn("_shared", ruff_src)
+        self.assertNotIn("core/runtime", ruff_src)
+        self.assertNotIn("modules/", ruff_src)
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_root = Path(td)
+            isolated_plugin = tmp_root / "isolated-plugin"
+            shutil.copytree(PLUGIN_ROOT, isolated_plugin)
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-c",
+                    (
+                        "import sys; sys.path.insert(0, sys.argv[1]); "
+                        "import ruff_on_edit; "
+                        "assert ruff_on_edit._harness_contain.__file__.startswith(sys.argv[1])"
+                    ),
+                    str(isolated_plugin / "hooks"),
+                ],
+                cwd=str(tmp_root),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_session_env_exports_pip_require_virtualenv_to_claude_env_file(self):
+        script = HOOKS_DIR / "session-env.sh"
+        self.assertTrue(script.is_file(), f"Missing {script}")
+        self.assertTrue(os.access(script, os.X_OK), f"{script} must be executable (0755)")
+
+        with tempfile.TemporaryDirectory() as td:
+            env_file = Path(td) / "claude.env"
+            env_file.write_text("export EXISTING_VAR=keep\n", encoding="utf-8")
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": td,
+                "CLAUDE_ENV_FILE": str(env_file),
+                "LC_ALL": "C",
+                "LANG": "C",
+            }
+            res = subprocess.run(
+                ["bash", str(script)],
+                cwd=td,
+                env=env,
+                input='{"hook_event_name":"SessionStart","source":"startup"}',
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stdout, "")
+            self.assertEqual(res.stderr, "")
+            content = env_file.read_text(encoding="utf-8")
+            self.assertIn("export EXISTING_VAR=keep\n", content)
+            self.assertIn("export PIP_REQUIRE_VIRTUALENV=1\n", content)
+
+            check_env = subprocess.run(
+                ["bash", "-c", f'. "{env_file}" && printf "%s" "$PIP_REQUIRE_VIRTUALENV"'],
+                cwd=td,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(check_env.returncode, 0, check_env.stderr)
+            self.assertEqual(check_env.stdout, "1")
+
+    def test_session_env_noops_cleanly_when_claude_env_file_unset(self):
+        script = HOOKS_DIR / "session-env.sh"
+        self.assertTrue(script.is_file(), f"Missing {script}")
+
+        with tempfile.TemporaryDirectory() as td:
+            for extra in ({}, {"CLAUDE_ENV_FILE": ""}):
+                env = {
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                    "HOME": td,
+                    "LC_ALL": "C",
+                    "LANG": "C",
+                }
+                env.update(extra)
+                res = subprocess.run(
+                    ["bash", str(script)],
+                    cwd=td,
+                    env=env,
+                    input='{"hook_event_name":"SessionStart","source":"startup"}',
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(res.stdout, "")
+                self.assertEqual(res.stderr, "")
 
 
 if __name__ == "__main__":

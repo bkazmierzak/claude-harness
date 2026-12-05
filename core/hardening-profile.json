@@ -1,0 +1,96 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(**/.env)",
+      "Read(**/.env.*)",
+      "Read(**/secrets/**)",
+      "Read(~/.ssh)",
+      "Read(~/.ssh/**)",
+      "Read(~/.aws)",
+      "Read(~/.aws/**)",
+      "Read(~/.gnupg)",
+      "Read(~/.gnupg/**)",
+      "Read(~/.config/gh)",
+      "Read(~/.config/gh/**)",
+      "Read(~/.kube)",
+      "Read(~/.kube/**)",
+      "Read(~/.npmrc)",
+      "Read(~/.npmrc/**)",
+      "Read(~/.netrc)",
+      "Read(~/.netrc/**)",
+      "Read(~/.claude/verify-state)",
+      "Read(~/.claude/verify-state/**)",
+      "Edit(**/.env)",
+      "Edit(**/.env.*)",
+      "Edit(**/secrets/**)",
+      "Edit(**/.claude/settings.json)",
+      "Edit(**/.claude/settings.local.json)",
+      "Edit(**/.git/hooks/**)",
+      "Edit(**/.git/config)",
+      "Edit(~/.claude/CLAUDE.md)",
+      "Edit(~/.claude/settings.json)",
+      "Edit(~/.claude/settings.local.json)",
+      "Edit(~/.claude/plugins/cache/**)",
+      "Edit(~/.claude/plugins/installed_plugins.json)",
+      "Edit(~/.claude/plugins/known_marketplaces.json)",
+      "Edit(~/.claude/verify-state/**)",
+      "Edit(~/.claude/.claude-harness-hardening.json)",
+      "Edit(~/.local/share/claude-harness/**)",
+      "Edit(~/.local/bin/claude-harness)"
+    ],
+    "ask": [
+      "Bash(git push *)",
+      "Bash(gh *)"
+    ]
+  },
+  "sandbox": {
+    "enabled": true,
+    "failIfUnavailable": false,
+    "allowUnsandboxedCommands": false,
+    "excludedCommands": [
+      "gh *",
+      "git push *"
+    ],
+    "filesystem": {
+      "denyRead": [
+        "~/.ssh",
+        "~/.aws",
+        "~/.gnupg",
+        "~/.config/gh",
+        "~/.kube",
+        "~/.npmrc",
+        "~/.netrc",
+        "~/.claude/verify-state"
+      ],
+      "denyWrite": [
+        "~/.claude/CLAUDE.md",
+        "~/.claude/settings.json",
+        "~/.claude/settings.local.json",
+        "~/.claude/plugins/cache",
+        "~/.claude/plugins/installed_plugins.json",
+        "~/.claude/plugins/known_marketplaces.json",
+        "~/.claude/verify-state",
+        "~/.claude/.claude-harness-hardening.json",
+        "~/.local/share/claude-harness",
+        "~/.local/bin/claude-harness"
+      ],
+      "allowWrite": [
+        "~/.claude/plan-state",
+        "~/.cache/uv",
+        "~/.npm",
+        "~/.cache/huggingface"
+      ]
+    },
+    "network": {
+      "allowedDomains": [
+        "pypi.org",
+        "files.pythonhosted.org",
+        "registry.npmjs.org",
+        "api.anthropic.com"
+      ]
+    }
+  },
+  "env": {
+    "CLAUDE_CODE_ENABLE_TODO_TOOLS": "1"
+  }
+}
