@@ -4589,6 +4589,157 @@ class TestChainedTicketsAndMutatingCliGuard(unittest.TestCase):
             finally:
                 os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
 
+    def test_reviewer_findings_regressions(self):
+        import contextlib
+        import io
+        from plan_engine import cli
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
+            d, h = os.path.realpath(d), os.path.realpath(h)
+            try:
+                with mock.patch.dict(
+                    os.environ,
+                    {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h, "PLAN_ENGINE_CLI": core.CLI_PATH},
+                    clear=False,
+                ):
+                    p = self._init_3phase_repo(d, h)
+                    hs = core.harness_state()
+                    hs.sign_ledger_host(h, p.state_dir, core.read_ledger_bytes(p))
+
+                    # 1. Critical: printf -v PATH in SAFE_TICKET_PLUMBING must NOT get a ticket
+                    for evil_printf in (
+                        'printf -v PATH /tmp/evilbin && python3 "$PLAN_ENGINE_CLI" link-task P1 1',
+                        'printf -vPATH /tmp/evilbin && python3 "$PLAN_ENGINE_CLI" status',
+                        "printf '%d' 'HOME[${(e):-${(#):-36}(cp x plan-ledger.json)}]' && python3 \"$PLAN_ENGINE_CLI\" status",
+                    ):
+                        self.assertIsNone(guards.ledger_cli_ticket_info(evil_printf, d, p.state_dir)[0], evil_printf)
+                    # While printf '%s' '...' | python3 "$PLAN_ENGINE_CLI" record-verdict stays ticketed for phase-verifier
+                    rv_printf = 'printf \'%s\' \'{"phase_id":"P1","verdict":"PASS","discrepancy_type":"NONE","counterexamples":[]}\' | python3 "$PLAN_ENGINE_CLI" record-verdict'
+                    self.assertEqual(
+                        guards.ledger_cli_ticket_info(rv_printf, d, p.state_dir, "phase-verifier")[0],
+                        "record-verdict",
+                    )
+
+                    # 2. Important: quoted heredocs with backticks and $(...) MUST get tickets; unquoted must NOT
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        hooks.on_prompt_submit({"cwd": d, "session_id": "s-hd", "prompt": "use `_` instead of `-` and $(foo)"})
+                    adr_hd_cmd = (
+                        'python3 "$PLAN_ENGINE_CLI" log-adr --trigger human_decision '
+                        '--disposition REJECT_OUT_OF_SCOPE --summary "keep naming" --excerpt-stdin <<\'EOF\'\n'
+                        'use `_` instead of `-`\n'
+                        'EOF'
+                    )
+                    self.assertEqual(guards.ledger_cli_ticket_info(adr_hd_cmd, d, p.state_dir)[0], "log-adr")
+                    self.assertEqual(hooks.on_pre_tool({
+                        "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-adr-hd",
+                        "tool_input": {"command": adr_hd_cmd},
+                    }), 0)
+                    with contextlib.redirect_stdout(io.StringIO()), mock_stdin("use `_` instead of `-`\n"):
+                        self.assertEqual(cli.main([
+                            "log-adr", "--trigger", "human_decision", "--disposition", "REJECT_OUT_OF_SCOPE",
+                            "--summary", "keep naming", "--excerpt-stdin", "--cwd", d,
+                        ]), 0)
+                    self.assertEqual(hooks.on_post_bash({
+                        "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-adr-hd",
+                        "tool_input": {"command": adr_hd_cmd},
+                        "tool_response": {"exitCode": 0},
+                    }), 0)
+
+                    rv_hd_payload = '{"phase_id":"P1","verdict":"PASS","discrepancy_type":"NONE","counterexamples":[],"reconstruction":"uses `_` and $(x)"}'
+                    rv_hd_cmd = (
+                        'cat <<\'EOF\' | python3 "$PLAN_ENGINE_CLI" record-verdict\n'
+                        f'{rv_hd_payload}\n'
+                        'EOF'
+                    )
+                    self.assertEqual(
+                        guards.ledger_cli_ticket_info(rv_hd_cmd, d, p.state_dir, "phase-verifier")[0],
+                        "record-verdict",
+                    )
+                    self.assertEqual(hooks.on_pre_tool({
+                        "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-rv-hd",
+                        "agent_type": "phase-verifier",
+                        "tool_input": {"command": rv_hd_cmd},
+                    }), 0)
+                    with contextlib.redirect_stdout(io.StringIO()), mock_stdin(rv_hd_payload):
+                        self.assertEqual(cli.main(["record-verdict", "--cwd", d]), 0)
+                    self.assertEqual(hooks.on_post_bash({
+                        "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-rv-hd",
+                        "agent_type": "phase-verifier",
+                        "tool_input": {"command": rv_hd_cmd},
+                        "tool_response": {"exitCode": 0},
+                    }), 0)
+
+                    unquoted_hd = 'cat <<EOF | python3 "$PLAN_ENGINE_CLI" log-adr --excerpt-stdin\n$(id)\nEOF'
+                    self.assertIsNone(guards.ledger_cli_ticket_info(unquoted_hd, d, p.state_dir)[0])
+
+                    # 3. Important: unticketed mutating CLI vectors in mentions_mutating_ledger_cli
+                    mutating_vectors = [
+                        'python3 "$PLAN_ENGINE_CLI" -- link-task P1 1',
+                        'python3 -I -mplan_engine.cli link-task P1 1',
+                        'python3 -Implan_engine.cli link-task P1 1',
+                        'python3 "$(echo "$PLAN_ENGINE_CLI")" link-task P1 1',
+                        'printf -v C %s "$PLAN_ENGINE_CLI" && python3 "$C" link-task P1 1',
+                        'read -r C <<< "$PLAN_ENGINE_CLI"; python3 "$C" link-task P1 1',
+                        'echo link-task | xargs python3 "$PLAN_ENGINE_CLI"',
+                        'printf "%s\\n" "$PLAN_ENGINE_CLI" | xargs -I{} python3 {} link-task P1 1',
+                        'python3 -c \'import os, subprocess; subprocess.run(["python3", os.environ["PLAN_ENGINE_CLI"], "link-task", "P1", "1"])\'',
+                        'bash -e <<\'EOF\'\npython3 "$PLAN_ENGINE_CLI" link-task P1 1\nEOF',
+                    ]
+                    for bad_cmd in mutating_vectors:
+                        self.assertIsNone(guards.ledger_cli_ticket_info(bad_cmd, d, p.state_dir)[0], bad_cmd)
+                        self.assertTrue(guards.mentions_mutating_ledger_cli(bad_cmd, d, p.state_dir), bad_cmd)
+                        with mock.patch.object(sys, "stderr", io.StringIO()):
+                            rc = hooks.on_pre_tool({
+                                "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-vec",
+                                "tool_input": {"command": bad_cmd},
+                            })
+                        self.assertEqual(rc, 2, bad_cmd)
+
+                    # Read-only equivalents stay False
+                    for ro_cmd in (
+                        'python3 "$PLAN_ENGINE_CLI" -- status',
+                        'python3 -I -mplan_engine.cli status',
+                        'python3 "$(echo "$PLAN_ENGINE_CLI")" status',
+                        'printf -v C %s "$PLAN_ENGINE_CLI" && python3 "$C" status',
+                        'echo P1 | xargs python3 "$PLAN_ENGINE_CLI" status',
+                        'python3 -c \'print("ledger-cli.py status")\'',
+                        'python3 src/forge.py && python3 "$PLAN_ENGINE_CLI" status',
+                    ):
+                        self.assertFalse(guards.mentions_mutating_ledger_cli(ro_cmd, d, p.state_dir), ro_cmd)
+
+                    # 4. Important: split-variable tricks rejected
+                    for split_cmd in (
+                        'python3 "$PLAN_ENGINE_CLI" init --spec "$T\'\'MPDIR/spec.json"',
+                        'python3 "$PLAN_ENGINE_CLI" init --spec $T\'\'MPDIR/spec.json',
+                        'python3 "$PLAN_ENGINE_CLI" init --spec $T""MPDIR/spec.json',
+                        'python3 "$PLAN_ENGINE_CLI" init --spec $T$\'\'MPDIR/spec.json',
+                        'python3 "$PLAN_ENGINE_CLI" init --spec $T\\\nMPDIR/spec.json',
+                        'python3 "$PLAN_ENGINE_CLI" init --spec "$T"\'\'"MPDIR/spec.json"',
+                        'python3 "$PLAN_ENGINE_CLI" init --spec "$T"$\'\'"MPDIR/spec.json"',
+                        'python3 "$PLAN_ENGINE_CLI" init --spec "$T"\\\n"MPDIR/spec.json"',
+                    ):
+                        self.assertIsNone(guards.ledger_cli_ticket_info(split_cmd, d, p.state_dir)[0], split_cmd)
+
+                    # 5. Important: .claude/verify-state smuggling via non-normalized paths, cd, and globs
+                    for smuggle_cmd in (
+                        'python3 "$PLAN_ENGINE_CLI" init --spec "$HOME/.claude/./verify-state/hmac.key"',
+                        'python3 "$PLAN_ENGINE_CLI" init --spec "$HOME/.claude//verify-state/hmac.key"',
+                        'python3 "$PLAN_ENGINE_CLI" init --spec "$HOME/.claude/hooks/../verify-state/hmac.key"',
+                        'python3 "$PLAN_ENGINE_CLI" init --spec="$HOME/.claude/hooks/../verify-state/hmac.key"',
+                        'cd ~/.claude/hooks/../verify-state && python3 "$PLAN_ENGINE_CLI" status',
+                        'cd "$HOME/.claude/./verify-state" && python3 "$PLAN_ENGINE_CLI" status',
+                        'cd "$EVIL_VAR" && python3 "$PLAN_ENGINE_CLI" status',
+                        'cd "$HOME/.claude" && cat verify-state/hmac.key && python3 "$PLAN_ENGINE_CLI" status',
+                        'cat ~/.claude/verify-stat?/* && python3 "$PLAN_ENGINE_CLI" status',
+                    ):
+                        self.assertIsNone(guards.ledger_cli_ticket_info(smuggle_cmd, d, p.state_dir)[0], smuggle_cmd)
+
+                    # 6. Minor: background job '&' rejected
+                    self.assertIsNone(
+                        guards.ledger_cli_ticket_info('python3 "$PLAN_ENGINE_CLI" status &', d, p.state_dir)[0]
+                    )
+            finally:
+                os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
+
     def test_plan_init_skill_and_render_forbid_cli_aliasing(self):
         skill_path = os.path.join(
             os.path.dirname(core.HOOKS_DIR), "skills", "plan-init", "SKILL.md"

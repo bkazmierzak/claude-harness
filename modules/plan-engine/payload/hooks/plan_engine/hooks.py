@@ -662,7 +662,7 @@ def on_pre_tool(data: Dict[str, Any]) -> int:
             if (
                 subcmd is None
                 and hs is not None
-                and (sealed or ctx.ledger is not None)
+                and sealed
                 and guards.mentions_mutating_ledger_cli(cmd, cwd, proj.state_dir)
             ):
                 return block(ctx, "pre-tool", _UNTICKETED_CLI_MSG.format(cli=core.cli_cmd()))
@@ -722,7 +722,7 @@ def on_pre_tool(data: Dict[str, Any]) -> int:
         if (
             subcmd is None
             and hs is not None
-            and (hs.is_sealed(core.home(), proj.state_dir) or ctx.ledger is not None)
+            and hs.is_sealed(core.home(), proj.state_dir)
             and guards.mentions_mutating_ledger_cli(cmd, cwd, proj.state_dir)
         ):
             return block(ctx, "pre-tool", _UNTICKETED_CLI_MSG.format(cli=core.cli_cmd()))
