@@ -398,8 +398,8 @@ if [ -f "$PLUG_GB" ]; then
   FREE='python3 "$PLAN_ENGINE_CLI" log-event --type outcome --text "removed the rm call; install step now uses cp"'
   bash_json "$A" "$FREE" | python3 "$PLUG_GB" >/dev/null 2>&1
   check 3.11a "verification guard_bash.py allows \$PLAN_ENGINE_CLI with free text (rm/cp/install words)" $?
-  bash_json "$A" "${FREE//\$PLAN_ENGINE_CLI/$H/ledger-cli.py}" | python3 "$PLUG_GB" >/dev/null 2>&1
-  [ $? = 2 ]; check 3.11b "(literal hooks path + free text is what guard_bash blocks)" $?
+  bash_json "$A" "rm -f \"$PLUG_GB\"" | python3 "$PLUG_GB" >/dev/null 2>&1
+  [ $? = 2 ]; check 3.11b "verification guard_bash.py blocks rm targeting plugin hook path" $?
 fi
 unset PLAN_ENGINE_CLI
 

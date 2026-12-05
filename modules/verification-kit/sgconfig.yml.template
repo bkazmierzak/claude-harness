@@ -1,3 +1,0 @@
-# ast-grep project config. Rules are proven by `just selftest` (positive + negative fixtures).
-ruleDirs:
-  - rules

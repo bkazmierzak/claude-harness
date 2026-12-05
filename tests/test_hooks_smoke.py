@@ -1,10 +1,11 @@
-"""Smoke and contract tests for hook failure parity, clean-room ordering, blind review, and python3 -I."""
+"""Smoke and contract tests for plugin hooks.json parity, RM-1 fail-closed/open, clean-room ordering, blind review, and python3 -I."""
 
 from __future__ import annotations
 
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -13,14 +14,17 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-MERGE_PY = REPO_ROOT / "core" / "merge.py"
-BLIND_REVIEWER_MD = REPO_ROOT / "modules" / "verification" / "agents" / "blind-reviewer.md"
-PHASE_VERIFIER_MD = REPO_ROOT / "modules" / "plan-engine" / "payload" / "agents" / "phase-verifier.md"
-BLIND_DIFF_REVIEW_SH = REPO_ROOT / "modules" / "verification-kit" / "scripts" / "blind-diff-review.sh"
+CORE_RUNTIME_DIR = REPO_ROOT / "core" / "runtime"
+HARDENING_PROFILE = REPO_ROOT / "core" / "hardening-profile.json"
+VERIFICATION_PLUGIN = REPO_ROOT / "plugins" / "verification"
+PLAN_ENGINE_PLUGIN = REPO_ROOT / "plugins" / "plan-engine"
+PYTHON_HOOKS_PLUGIN = REPO_ROOT / "plugins" / "python-hooks"
+BLIND_REVIEWER_MD = VERIFICATION_PLUGIN / "agents" / "blind-reviewer.md"
+PHASE_VERIFIER_MD = PLAN_ENGINE_PLUGIN / "agents" / "phase-verifier.md"
+BLIND_DIFF_REVIEW_SH = VERIFICATION_PLUGIN / "kit" / "scripts" / "blind-diff-review.sh"
 
 
-def _parse_frontmatter_pretool_hooks(md_path: Path) -> list[dict[str, Any]]:
-    """Parse hooks.PreToolUse entries from YAML frontmatter without external deps."""
+def _has_frontmatter_hooks(md_path: Path) -> bool:
     text = md_path.read_text(encoding="utf-8")
     lines = text.splitlines()
     if not lines or lines[0].strip() != "---":
@@ -32,61 +36,18 @@ def _parse_frontmatter_pretool_hooks(md_path: Path) -> list[dict[str, Any]]:
             break
     if end_idx is None:
         raise AssertionError(f"missing closing frontmatter delimiter in {md_path}")
-    fm_lines = lines[1:end_idx]
+    return any(re.match(r"^\s*hooks\s*:", ln) for ln in lines[1:end_idx])
 
-    entries: list[dict[str, Any]] = []
-    in_hooks = False
-    in_pretool = False
-    in_group_hooks = False
-    cur: dict[str, Any] | None = None
 
-    def _unquote(val: str) -> Any:
-        val = val.strip()
-        if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
-            if val.startswith('"'):
-                return json.loads(val)
-            return val[1:-1]
-        if val.isdigit():
-            return int(val)
-        return val
-
-    for raw in fm_lines:
-        if not raw.strip() or raw.lstrip().startswith("#"):
-            continue
-        indent = len(raw) - len(raw.lstrip(" "))
-        stripped = raw.strip()
-        if indent == 0:
-            in_hooks = stripped == "hooks:"
-            in_pretool = False
-            in_group_hooks = False
-            continue
-        if not in_hooks:
-            continue
-        if indent == 2:
-            in_pretool = stripped == "PreToolUse:"
-            in_group_hooks = False
-            continue
-        if not in_pretool:
-            continue
-        if indent == 6 and stripped == "hooks:":
-            in_group_hooks = True
-            continue
-        if indent <= 6 and stripped.startswith("- "):
-            in_group_hooks = False
-            continue
-        if not in_group_hooks:
-            continue
-        if stripped.startswith("- "):
-            cur = {}
-            entries.append(cur)
-            rest = stripped[2:].strip()
-            if ":" in rest:
-                k, v = rest.split(":", 1)
-                cur[k.strip()] = _unquote(v)
-        elif cur is not None and ":" in stripped:
-            k, v = stripped.split(":", 1)
-            cur[k.strip()] = _unquote(v)
-    return entries
+def _load_plugin_hooks(plugin_root: Path) -> dict[str, list[dict[str, Any]]]:
+    hooks_json = plugin_root / "hooks" / "hooks.json"
+    data = json.loads(hooks_json.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or set(data.keys()) != {"hooks"}:
+        raise AssertionError(f"{hooks_json} must have top-level {{'hooks': ...}} wrapper")
+    hooks = data["hooks"]
+    if not isinstance(hooks, dict):
+        raise AssertionError(f"{hooks_json} hooks must be an object")
+    return hooks
 
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -124,19 +85,31 @@ def _init_review_repo(repo: Path) -> None:
 
 
 class TestAgentFrontmatterAndPhaseVerifierContract(unittest.TestCase):
-    def test_agent_frontmatter_fail_closed_parity(self) -> None:
-        br_hooks = _parse_frontmatter_pretool_hooks(BLIND_REVIEWER_MD)
-        self.assertEqual(len(br_hooks), 1, br_hooks)
-        self.assertEqual(br_hooks[0].get("timeout"), 15)
-        self.assertEqual(br_hooks[0].get("onFailure"), "block")
-        self.assertIn("python3 -I", str(br_hooks[0].get("command")))
-        self.assertIn("guard_blind_reviewer.py", str(br_hooks[0].get("command")))
+    def test_agent_frontmatter_promoted_to_hooks_json_fail_closed_parity(self) -> None:
+        self.assertFalse(_has_frontmatter_hooks(BLIND_REVIEWER_MD), "blind-reviewer.md must not define hooks:")
+        self.assertIn("omitClaudeMd: true", BLIND_REVIEWER_MD.read_text(encoding="utf-8"))
+        self.assertFalse(_has_frontmatter_hooks(PHASE_VERIFIER_MD), "phase-verifier.md must not define hooks:")
 
-        pv_hooks = _parse_frontmatter_pretool_hooks(PHASE_VERIFIER_MD)
-        self.assertEqual(len(pv_hooks), 1, pv_hooks)
-        self.assertEqual(pv_hooks[0].get("timeout"), 15)
-        self.assertEqual(pv_hooks[0].get("onFailure"), "block")
-        self.assertIn("verifier-readonly-bash.sh", str(pv_hooks[0].get("command")))
+        ver_hooks = _load_plugin_hooks(VERIFICATION_PLUGIN)
+        br_groups = [g for g in ver_hooks["PreToolUse"] if g.get("matcher") == "Read|Grep|Glob"]
+        self.assertEqual(len(br_groups), 1, br_groups)
+        br_hk = br_groups[0]["hooks"][0]
+        self.assertEqual(br_hk.get("timeout"), 15)
+        self.assertEqual(br_hk.get("onFailure"), "block")
+        self.assertIn("*blind-reviewer*", br_hk["command"])
+        self.assertIn("python3 -I", br_hk["command"])
+        self.assertIn("guard_blind_reviewer.py", br_hk["command"])
+        self.assertNotIn("exec ", br_hk["command"])
+
+        pe_hooks = _load_plugin_hooks(PLAN_ENGINE_PLUGIN)
+        pv_groups = [g for g in pe_hooks["PreToolUse"] if g.get("matcher") == "Bash"]
+        self.assertEqual(len(pv_groups), 1, pv_groups)
+        pv_hk = pv_groups[0]["hooks"][0]
+        self.assertEqual(pv_hk.get("timeout"), 15)
+        self.assertEqual(pv_hk.get("onFailure"), "block")
+        self.assertIn("*phase-verifier*", pv_hk["command"])
+        self.assertIn("verifier-readonly-bash.sh", pv_hk["command"])
+        self.assertNotIn("exec ", pv_hk["command"])
 
     def test_phase_verifier_two_stage_clean_room_ordering(self) -> None:
         text = PHASE_VERIFIER_MD.read_text(encoding="utf-8")
@@ -374,9 +347,10 @@ class TestMissingHookFileAndPythonIsolatedMode(unittest.TestCase):
         self.home_dir = self.tmp_root / "home"
         self.home_dir.mkdir(parents=True, exist_ok=True)
         self.claude_dir = self.home_dir / ".claude"
+        self.claude_dir.mkdir(parents=True, exist_ok=True)
         self.poison_dir = self.tmp_root / "poison-pythonpath"
         self.poison_dir.mkdir(parents=True, exist_ok=True)
-        for mod in ("_verify_state.py", "_harness_contain.py"):
+        for mod in ("_verify_state.py", "_harness_contain.py", "_harness_state.py"):
             (self.poison_dir / mod).write_text(
                 "raise RuntimeError('PYTHONPATH hijacked')\n", encoding="utf-8"
             )
@@ -384,38 +358,12 @@ class TestMissingHookFileAndPythonIsolatedMode(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def _apply(self, claude_dir: Path) -> dict[str, Any]:
-        env = {
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            "HOME": str(self.home_dir),
-            "LC_ALL": "C",
-            "LANG": "C",
-            "PYTHONDONTWRITEBYTECODE": "1",
-        }
-        res = subprocess.run(
-            [
-                sys.executable,
-                str(MERGE_PY),
-                "apply",
-                "--claude-dir",
-                str(claude_dir),
-                "--modules",
-                "verification,verification-kit,plan-engine,python-hooks",
-            ],
-            cwd=str(REPO_ROOT),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        self.assertEqual(res.returncode, 0, res.stderr)
-        return json.loads((claude_dir / "settings.json").read_text(encoding="utf-8"))
-
     def _run_shell_cmd(
         self,
         cmd: str,
         payload: str,
         *,
+        plugin_root: Path,
         cwd: Path | None = None,
         extra_env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
@@ -423,6 +371,8 @@ class TestMissingHookFileAndPythonIsolatedMode(unittest.TestCase):
         env = {
             "PATH": f"{py_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
             "HOME": str(self.home_dir),
+            "CLAUDE_DIR": str(self.claude_dir),
+            "CLAUDE_PLUGIN_ROOT": str(plugin_root),
             "TMPDIR": str(self.tmp_root),
             "PYTHONPATH": str(self.poison_dir),
             "LC_ALL": "C",
@@ -432,7 +382,7 @@ class TestMissingHookFileAndPythonIsolatedMode(unittest.TestCase):
         if extra_env:
             env.update(extra_env)
         return subprocess.run(
-            ["bash", "-c", cmd],
+            ["/bin/sh", "-c", cmd],
             cwd=str(cwd or self.tmp_root),
             env=env,
             input=payload,
@@ -441,104 +391,232 @@ class TestMissingHookFileAndPythonIsolatedMode(unittest.TestCase):
             timeout=30,
         )
 
-    def test_labels_isolated_execution_relocated_expansion_and_missing_file_fail_open(self) -> None:
-        settings = self._apply(self.claude_dir)
-        cmds_by_label: dict[str, list[tuple[str, dict[str, Any]]]] = {}
-        for event, groups in settings["hooks"].items():
+    def _collect_plugin_commands(
+        self, plugin_root: Path
+    ) -> dict[str, list[tuple[str, str, dict[str, Any]]]]:
+        hooks = _load_plugin_hooks(plugin_root)
+        by_script: dict[str, list[tuple[str, str, dict[str, Any]]]] = {}
+        for event, groups in hooks.items():
             for g in groups:
+                matcher = str(g.get("matcher", ""))
                 for h in g.get("hooks", []):
                     cmd = h["command"]
-                    m = re.search(r"/\.claude/hooks/([^\"'\s]+)", cmd)
+                    m = re.search(r'\$\{CLAUDE_PLUGIN_ROOT\}/hooks/([^"\'\s]+)', cmd)
                     self.assertIsNotNone(m, cmd)
                     assert m is not None
-                    cmds_by_label.setdefault(m.group(1), []).append((event, h))
+                    by_script.setdefault(m.group(1), []).append((event, matcher, h))
+        return by_script
 
-        for fail_closed in ("guard_bash.py", "guard_files.py"):
-            self.assertIn(fail_closed, cmds_by_label)
-            for _ev, h in cmds_by_label[fail_closed]:
-                self.assertEqual(h.get("onFailure"), "block")
-                self.assertIn("python3 -I ", h["command"])
+    def test_rm1_fail_closed_5_security_hooks_and_fail_open_4_python_hooks(self) -> None:
+        profile = json.loads(HARDENING_PROFILE.read_text(encoding="utf-8"))
+        self.assertNotIn("hooks", profile)
 
-        fail_open_scripts = ("pip_guard.py", "ruff_on_edit.py", "verify_on_stop.py", "verify_session.py")
-        for script in fail_open_scripts:
-            self.assertIn(script, cmds_by_label)
-            for _ev, h in cmds_by_label[script]:
-                self.assertIn("[ ! -f ", h["command"])
-                self.assertIn("python3 -I ", h["command"])
+        ver_cmds = self._collect_plugin_commands(VERIFICATION_PLUGIN)
+        pe_cmds = self._collect_plugin_commands(PLAN_ENGINE_PLUGIN)
+        py_cmds = self._collect_plugin_commands(PYTHON_HOOKS_PLUGIN)
+
+        fail_closed_specs = [
+            ("verification", VERIFICATION_PLUGIN, ver_cmds, "guard_bash.py"),
+            ("verification", VERIFICATION_PLUGIN, ver_cmds, "guard_files.py"),
+            ("verification", VERIFICATION_PLUGIN, ver_cmds, "guard_blind_reviewer.py"),
+            ("plan-engine", PLAN_ENGINE_PLUGIN, pe_cmds, "pre-tool-scope-and-integrity.sh"),
+            ("plan-engine", PLAN_ENGINE_PLUGIN, pe_cmds, "verifier-readonly-bash.sh"),
+        ]
+        for pname, _proot, cmd_map, script in fail_closed_specs:
+            self.assertIn(script, cmd_map, f"Missing {script} in {pname}")
+            for ev, _matcher, h in cmd_map[script]:
+                self.assertEqual(ev, "PreToolUse")
+                self.assertEqual(h.get("onFailure"), "block", script)
+                self.assertIsInstance(h.get("timeout"), int, script)
+                self.assertNotIn("[ ! -f ", h["command"], script)
+                self.assertNotIn("exec ", h["command"], script)
+
+        fail_open_specs = [
+            ("python-hooks", PYTHON_HOOKS_PLUGIN, py_cmds, "pip_guard.py"),
+            ("python-hooks", PYTHON_HOOKS_PLUGIN, py_cmds, "ruff_on_edit.py"),
+            ("verification", VERIFICATION_PLUGIN, ver_cmds, "verify_on_stop.py"),
+            ("verification", VERIFICATION_PLUGIN, ver_cmds, "verify_session.py"),
+        ]
+        for pname, _proot, cmd_map, script in fail_open_specs:
+            self.assertIn(script, cmd_map, f"Missing {script} in {pname}")
+            for _ev, _matcher, h in cmd_map[script]:
+                self.assertIn("[ ! -f ", h["command"], script)
+                self.assertIn("python3 -I ", h["command"], script)
 
         # Present hooks run cleanly under python3 -I even with poisoned PYTHONPATH
         non_git_dir = self.tmp_root / "nongit"
         non_git_dir.mkdir()
-        checks: list[tuple[str, str, int]] = [
-            (cmds_by_label["pip_guard.py"][0][1]["command"], '{"tool_input":{"command":"ls"}}', 0),
+        checks: list[tuple[Path, str, str, int]] = [
+            (PYTHON_HOOKS_PLUGIN, py_cmds["pip_guard.py"][0][2]["command"], '{"tool_input":{"command":"ls"}}', 0),
             (
-                cmds_by_label["ruff_on_edit.py"][0][1]["command"],
+                PYTHON_HOOKS_PLUGIN,
+                py_cmds["ruff_on_edit.py"][0][2]["command"],
                 json.dumps({"tool_input": {"file_path": str(non_git_dir / "x.py")}}),
                 0,
             ),
-            (cmds_by_label["guard_bash.py"][0][1]["command"], '{"tool_input":{"command":"git status"}}', 0),
-            (cmds_by_label["guard_bash.py"][0][1]["command"], '{"tool_input":{"command":"git commit --no-verify"}}', 2),
-            (cmds_by_label["guard_files.py"][0][1]["command"], '{"tool_input":{"file_path":"src/app.py"}}', 0),
-            (cmds_by_label["guard_files.py"][0][1]["command"], '{"tool_input":{"file_path":".env"}}', 2),
-            (cmds_by_label["verify_on_stop.py"][0][1]["command"], '{"stop_hook_active":false}', 0),
+            (VERIFICATION_PLUGIN, ver_cmds["guard_bash.py"][0][2]["command"], '{"tool_input":{"command":"git status"}}', 0),
             (
-                cmds_by_label["verify_session.py"][0][1]["command"],
+                VERIFICATION_PLUGIN,
+                ver_cmds["guard_bash.py"][0][2]["command"],
+                '{"tool_input":{"command":"git commit --no-verify"}}',
+                2,
+            ),
+            (
+                VERIFICATION_PLUGIN,
+                ver_cmds["guard_files.py"][0][2]["command"],
+                '{"tool_input":{"file_path":"src/app.py"}}',
+                0,
+            ),
+            (
+                VERIFICATION_PLUGIN,
+                ver_cmds["guard_files.py"][0][2]["command"],
+                '{"tool_input":{"file_path":".env"}}',
+                2,
+            ),
+            (
+                VERIFICATION_PLUGIN,
+                ver_cmds["guard_blind_reviewer.py"][0][2]["command"],
+                '{"agent_type":"verification:blind-reviewer","tool_name":"Read","tool_input":{"file_path":"README.md"}}',
+                0,
+            ),
+            (
+                VERIFICATION_PLUGIN,
+                ver_cmds["guard_blind_reviewer.py"][0][2]["command"],
+                '{"agent_type":"verification:blind-reviewer","tool_name":"Read","tool_input":{"file_path":"~/.claude/plan-state/x"}}',
+                2,
+            ),
+            (
+                VERIFICATION_PLUGIN,
+                ver_cmds["guard_blind_reviewer.py"][0][2]["command"],
+                '{"agent_type":"verification:blind-reviewer","tool_name":"Read","tool_input":{"file_path":"CLAUDE.md"}}',
+                2,
+            ),
+            (
+                PLAN_ENGINE_PLUGIN,
+                pe_cmds["pre-tool-scope-and-integrity.sh"][0][2]["command"],
+                '{"tool_name":"Bash","tool_input":{"command":"git status"}}',
+                0,
+            ),
+            (
+                PLAN_ENGINE_PLUGIN,
+                pe_cmds["verifier-readonly-bash.sh"][0][2]["command"],
+                '{"agent_type":"plan-engine:phase-verifier","tool_name":"Bash","tool_input":{"command":"git status"}}',
+                0,
+            ),
+            (
+                PLAN_ENGINE_PLUGIN,
+                pe_cmds["verifier-readonly-bash.sh"][0][2]["command"],
+                '{"agent_type":"plan-engine:phase-verifier","tool_name":"Bash","tool_input":{"command":"rm -rf src"}}',
+                2,
+            ),
+            (
+                PLAN_ENGINE_PLUGIN,
+                pe_cmds["verifier-readonly-bash.sh"][0][2]["command"],
+                '{"tool_name":"Bash","tool_input":{"command":"echo phase-verifier"}}',
+                0,
+            ),
+            (VERIFICATION_PLUGIN, ver_cmds["verify_on_stop.py"][0][2]["command"], '{"stop_hook_active":false}', 0),
+            (
+                VERIFICATION_PLUGIN,
+                ver_cmds["verify_session.py"][0][2]["command"],
                 '{"hook_event_name":"SessionStart","session_id":"s1","source":"startup"}',
                 0,
             ),
         ]
-        for cmd, payload, want_rc in checks:
+        for proot, cmd, payload, want_rc in checks:
             res = self._run_shell_cmd(
-                cmd, payload, cwd=non_git_dir, extra_env={"CLAUDE_PROJECT_DIR": str(non_git_dir)}
+                cmd,
+                payload,
+                plugin_root=proot,
+                cwd=non_git_dir,
+                extra_env={"CLAUDE_PROJECT_DIR": str(non_git_dir)},
             )
-            self.assertEqual(res.returncode, want_rc, f"cmd={cmd!r} stderr={res.stderr!r}")
+            self.assertEqual(res.returncode, want_rc, f"cmd={cmd!r} payload={payload!r} stderr={res.stderr!r}")
 
-        # Also test guard_blind_reviewer.py via blind-reviewer.md frontmatter command
-        br_cmd = _parse_frontmatter_pretool_hooks(BLIND_REVIEWER_MD)[0]["command"]
-        br_ok = self._run_shell_cmd(
-            br_cmd, '{"tool_name":"Read","tool_input":{"file_path":"README.md"}}', cwd=non_git_dir
-        )
-        self.assertEqual(br_ok.returncode, 0, br_ok.stderr)
-        br_blk = self._run_shell_cmd(
-            br_cmd,
-            '{"tool_name":"Read","tool_input":{"file_path":"~/.claude/plan-state/x"}}',
-            cwd=non_git_dir,
-        )
-        self.assertEqual(br_blk.returncode, 2, br_blk.stderr)
+        # Stage isolated copies of all 3 plugins to test RM-1 fail-closed (exit 2) vs fail-open (exit 0)
+        staged_root = self.tmp_root / "staged-plugins"
+        staged_ver = staged_root / "verification"
+        staged_pe = staged_root / "plan-engine"
+        staged_py = staged_root / "python-hooks"
+        shutil.copytree(VERIFICATION_PLUGIN, staged_ver)
+        shutil.copytree(PLAN_ENGINE_PLUGIN, staged_pe)
+        shutil.copytree(PYTHON_HOOKS_PLUGIN, staged_py)
 
-        # Delete fail-open .py files and run exact settings.json commands -> exit 0
-        for script in fail_open_scripts:
-            (self.claude_dir / "hooks" / script).unlink()
-            for _ev, h in cmds_by_label[script]:
-                res = self._run_shell_cmd(h["command"], "{}")
-                self.assertEqual(res.returncode, 0, f"missing {script} failed: {res.stderr}")
+        # 1) All 4 fail-open Python hooks MUST exit 0 silently when their .py file is deleted
+        for proot, cmd_map, script in (
+            (staged_py, py_cmds, "pip_guard.py"),
+            (staged_py, py_cmds, "ruff_on_edit.py"),
+            (staged_ver, ver_cmds, "verify_on_stop.py"),
+            (staged_ver, ver_cmds, "verify_session.py"),
+        ):
+            (proot / "hooks" / script).unlink()
+            for _ev, _matcher, h in cmd_map[script]:
+                res = self._run_shell_cmd(h["command"], "{}", plugin_root=proot)
+                self.assertEqual(res.returncode, 0, f"missing fail-open {script} failed: {res.stderr}")
 
-        # Verify custom relocated CLAUDE_DIR expands BOTH $HOME/.claude occurrences
-        custom_dir = self.tmp_root / "custom-claude"
-        custom_settings = self._apply(custom_dir)
-        real_custom = os.path.realpath(custom_dir)
-        for _ev, groups in custom_settings["hooks"].items():
-            for g in groups:
-                for h in g.get("hooks", []):
-                    cmd = h["command"]
-                    self.assertNotIn("$HOME/.claude", cmd)
-                    if any(s in cmd for s in fail_open_scripts):
-                        self.assertEqual(cmd.count(real_custom), 2, cmd)
-                        script_name = next(s for s in fail_open_scripts if s in cmd)
-                        (custom_dir / "hooks" / script_name).unlink(missing_ok=True)
-                        res = self._run_shell_cmd(cmd, "{}")
-                        self.assertEqual(res.returncode, 0, f"custom missing {script_name}: {res.stderr}")
+        # 2) All 5 fail-closed security PreToolUse hooks MUST exit 2 (NEVER 0 or 1) when broken/crashed/missing
+        # 2a) Corrupt/missing Python scripts for verification PreToolUse hooks
+        (staged_ver / "hooks" / "guard_bash.py").write_text("import sys; sys.exit(1)\n", encoding="utf-8")
+        (staged_ver / "hooks" / "guard_files.py").unlink()
+        (staged_ver / "hooks" / "guard_blind_reviewer.py").write_text("raise RuntimeError('boom')\n", encoding="utf-8")
+        for script, payload in (
+            ("guard_bash.py", '{"tool_input":{"command":"git status"}}'),
+            ("guard_files.py", '{"tool_input":{"file_path":"src/app.py"}}'),
+            (
+                "guard_blind_reviewer.py",
+                '{"agent_type":"verification:blind-reviewer","tool_name":"Read","tool_input":{"file_path":"README.md"}}',
+            ),
+        ):
+            res = self._run_shell_cmd(ver_cmds[script][0][2]["command"], payload, plugin_root=staged_ver)
+            self.assertEqual(res.returncode, 2, f"{script} must fail closed with exit 2: {res.stderr}")
+            if (staged_ver / "hooks" / script).exists():
+                self.assertIn("BLOCKED", res.stderr, script)
+            else:
+                self.assertIn("No such file", res.stderr, script)
+
+        # 2b) Broken/missing ledger-cli.py for plan-engine fail-closed hooks (active plan for pre-tool)
+        plan_state_dir = self.tmp_root / "pe-state"
+        (plan_state_dir / "active").mkdir(parents=True, exist_ok=True)
+        (plan_state_dir / "active" / "proj1.root").write_text(str(non_git_dir) + "\n", encoding="utf-8")
+        (staged_pe / "hooks" / "ledger-cli.py").write_text("import sys; sys.exit(1)\n", encoding="utf-8")
+        for script, payload in (
+            ("pre-tool-scope-and-integrity.sh", '{"tool_name":"Bash","tool_input":{"command":"git status"}}'),
+            (
+                "verifier-readonly-bash.sh",
+                '{"agent_type":"plan-engine:phase-verifier","tool_name":"Bash","tool_input":{"command":"git status"}}',
+            ),
+        ):
+            res = self._run_shell_cmd(
+                pe_cmds[script][0][2]["command"],
+                payload,
+                plugin_root=staged_pe,
+                cwd=non_git_dir,
+                extra_env={"CLAUDE_PLAN_STATE_HOME": str(plan_state_dir)},
+            )
+            self.assertEqual(res.returncode, 2, f"{script} exit-1 crash must fail closed with exit 2: {res.stderr}")
+            self.assertIn("BLOCKED", res.stderr, script)
+
+        # Also test missing ledger-cli.py -> exit 2 for both plan-engine security hooks
+        (staged_pe / "hooks" / "ledger-cli.py").unlink()
+        for script, payload in (
+            ("pre-tool-scope-and-integrity.sh", '{"tool_name":"Bash","tool_input":{"command":"git status"}}'),
+            (
+                "verifier-readonly-bash.sh",
+                '{"agent_type":"plan-engine:phase-verifier","tool_name":"Bash","tool_input":{"command":"git status"}}',
+            ),
+        ):
+            res = self._run_shell_cmd(
+                pe_cmds[script][0][2]["command"],
+                payload,
+                plugin_root=staged_pe,
+                cwd=non_git_dir,
+                extra_env={"CLAUDE_PLAN_STATE_HOME": str(plan_state_dir)},
+            )
+            self.assertEqual(res.returncode, 2, f"{script} missing ledger-cli.py must fail closed with exit 2: {res.stderr}")
+            self.assertIn("BLOCKED", res.stderr, script)
 
     def test_inline_bash_fastpaths_and_verify_on_stop_porcelain_v2_cache(self) -> None:
-        settings = self._apply(self.claude_dir)
-        cmds: dict[str, str] = {}
-        for _ev, groups in settings["hooks"].items():
-            for g in groups:
-                for h in g.get("hooks", []):
-                    c = h["command"]
-                    m = re.search(r"/\.claude/hooks/([^\"'\s]+)", c)
-                    if m:
-                        cmds[m.group(1)] = c
+        py_cmds = self._collect_plugin_commands(PYTHON_HOOKS_PLUGIN)
 
         # Put a failing python3 stub first on PATH to prove skipped payloads start ZERO Python interpreters
         stub_dir = self.tmp_root / "fail-py-bin"
@@ -553,17 +631,22 @@ class TestMissingHookFileAndPythonIsolatedMode(unittest.TestCase):
         fast_env = {
             "PATH": f"{stub_dir}:/usr/bin:/bin",
             "HOME": str(self.home_dir),
+            "CLAUDE_DIR": str(self.claude_dir),
+            "CLAUDE_PLUGIN_ROOT": str(PYTHON_HOOKS_PLUGIN),
             "TMPDIR": str(self.tmp_root),
             "LC_ALL": "C",
             "LANG": "C",
         }
+
+        ruff_cmd = py_cmds["ruff_on_edit.py"][0][2]["command"]
+        pip_cmd = py_cmds["pip_guard.py"][0][2]["command"]
 
         for non_py in (
             '{"tool_input":{"file_path":"README.md"}}',
             '{"tool_input":{"file_path":"src/app.py.bak"}}',
         ):
             r_ruff_skip = subprocess.run(
-                ["bash", "-c", cmds["ruff_on_edit.py"]],
+                ["/bin/sh", "-c", ruff_cmd],
                 cwd=str(self.tmp_root),
                 env=fast_env,
                 input=non_py,
@@ -579,7 +662,7 @@ class TestMissingHookFileAndPythonIsolatedMode(unittest.TestCase):
             '{"tool_input":{"command":"just check-fast"}}',
         ):
             r_pip_skip = subprocess.run(
-                ["bash", "-c", cmds["pip_guard.py"]],
+                ["/bin/sh", "-c", pip_cmd],
                 cwd=str(self.tmp_root),
                 env=fast_env,
                 input=benign_bash,
@@ -597,7 +680,7 @@ class TestMissingHookFileAndPythonIsolatedMode(unittest.TestCase):
             json.dumps({"tool_input": {"command": "uv pip install --system x"}}),
             '{"tool_input":{"command":"\\u0070ip install x"}}',
         ):
-            res = self._run_shell_cmd(cmds["pip_guard.py"], payload)
+            res = self._run_shell_cmd(pip_cmd, payload, plugin_root=PYTHON_HOOKS_PLUGIN)
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(
                 json.loads(res.stdout)["hookSpecificOutput"]["permissionDecision"],
@@ -606,14 +689,41 @@ class TestMissingHookFileAndPythonIsolatedMode(unittest.TestCase):
             )
 
     def test_verify_on_stop_porcelain_v2_parser_and_shared_check_cache(self) -> None:
-        ver_hooks = REPO_ROOT / "modules" / "verification" / "hooks"
-        runtime_hooks = REPO_ROOT / "core" / "runtime" / "hooks"
-        for p in (str(ver_hooks), str(runtime_hooks)):
+        ver_hooks = VERIFICATION_PLUGIN / "hooks"
+        for p in (str(ver_hooks), str(CORE_RUNTIME_DIR)):
             if p not in sys.path:
                 sys.path.insert(0, p)
         import _harness_state
         import _verify_state
         import verify_on_stop
+
+        # Harden temp home so record_check_pass / lookup_check_pass uses trusted HMAC key
+        (self.claude_dir / "settings.json").write_text(
+            json.dumps(
+                {
+                    "permissions": {
+                        "deny": [
+                            "Read(~/.claude/verify-state)",
+                            "Read(~/.claude/verify-state/**)",
+                            "Edit(~/.claude/plugins/cache/**)",
+                        ]
+                    },
+                    "sandbox": {
+                        "enabled": True,
+                        "allowUnsandboxedCommands": False,
+                        "filesystem": {
+                            "denyRead": ["~/.claude/verify-state"],
+                            "denyWrite": [
+                                "~/.claude/verify-state",
+                                "~/.claude/plugins/cache",
+                            ],
+                        },
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        _harness_state.mint_hmac_key(str(self.home_dir))
 
         self.assertTrue(hasattr(_verify_state, "git_status_and_meta"))
         repo = self.tmp_root / "v2-repo"
@@ -664,6 +774,7 @@ class TestMissingHookFileAndPythonIsolatedMode(unittest.TestCase):
                 env={
                     "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                     "HOME": str(self.home_dir),
+                    "CLAUDE_DIR": str(self.claude_dir),
                     "TMPDIR": str(self.tmp_root),
                     "CLAUDE_PROJECT_DIR": str(repo),
                     "LC_ALL": "C",
@@ -680,9 +791,9 @@ class TestMissingHookFileAndPythonIsolatedMode(unittest.TestCase):
             os.chdir(orig_cwd)
             _ = verify_on_stop
 
-    def test_merge_registers_post_tool_use_failure_only_when_plan_engine_enabled(self) -> None:
-        settings_with = self._apply(self.claude_dir)
-        ptuf_groups = settings_with["hooks"].get("PostToolUseFailure")
+    def test_plan_engine_hooks_json_registers_post_tool_use_failure(self) -> None:
+        pe_hooks = _load_plugin_hooks(PLAN_ENGINE_PLUGIN)
+        ptuf_groups = pe_hooks.get("PostToolUseFailure")
         self.assertIsInstance(ptuf_groups, list)
         self.assertEqual(len(ptuf_groups), 1)
         self.assertEqual(ptuf_groups[0].get("matcher"), "Bash")
@@ -692,40 +803,16 @@ class TestMissingHookFileAndPythonIsolatedMode(unittest.TestCase):
             [
                 {
                     "type": "command",
-                    "command": 'bash "$HOME/.claude/hooks/post-bash-scope-audit.sh"',
+                    "command": 'bash "${CLAUDE_PLUGIN_ROOT}/hooks/post-bash-scope-audit.sh"',
                     "timeout": 15,
                 }
             ],
         )
 
-        # When plan-engine is NOT enabled, PostToolUseFailure must be omitted.
-        no_pe_dir = self.tmp_root / "no-pe-home" / ".claude"
-        env = {
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            "HOME": str(no_pe_dir.parent),
-            "LC_ALL": "C",
-            "LANG": "C",
-            "PYTHONDONTWRITEBYTECODE": "1",
-        }
-        res = subprocess.run(
-            [
-                sys.executable,
-                str(MERGE_PY),
-                "apply",
-                "--claude-dir",
-                str(no_pe_dir),
-                "--modules",
-                "verification,verification-kit,python-hooks",
-            ],
-            cwd=str(REPO_ROOT),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        self.assertEqual(res.returncode, 0, res.stderr)
-        settings_without = json.loads((no_pe_dir / "settings.json").read_text(encoding="utf-8"))
-        self.assertNotIn("PostToolUseFailure", settings_without["hooks"])
+        # Verification and python-hooks plugins and hardening-profile.json do NOT register PostToolUseFailure
+        self.assertNotIn("PostToolUseFailure", _load_plugin_hooks(VERIFICATION_PLUGIN))
+        self.assertNotIn("PostToolUseFailure", _load_plugin_hooks(PYTHON_HOOKS_PLUGIN))
+        self.assertNotIn("hooks", json.loads(HARDENING_PROFILE.read_text(encoding="utf-8")))
 
 
 if __name__ == "__main__":
