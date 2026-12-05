@@ -5870,6 +5870,79 @@ class TestPluginV030AndMitigations(unittest.TestCase):
                 }), 0)
 
 
+class TestDetectBaseline(unittest.TestCase):
+    def _run_detect(self, root: str):
+        import contextlib
+        import io
+        from plan_engine import cli
+        so = io.StringIO()
+        with contextlib.redirect_stdout(so):
+            rc = cli.main(["detect-baseline", "--cwd", root])
+        self.assertEqual(rc, 0)
+        return json.loads(so.getvalue())
+
+    def test_detect_baseline_pytest_probe_failure_falls_back_to_unittest(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "tests"))
+            w(os.path.join(d, "pyproject.toml"), "[project]\nname = 'demo'\n")
+            with mock.patch.object(
+                subprocess, "run", return_value=subprocess.CompletedProcess(["python3"], 1)
+            ) as mrun:
+                data = self._run_detect(d)
+            mrun.assert_called_once()
+            self.assertEqual(mrun.call_args[0][0], ["python3", "-m", "pytest", "--version"])
+            self.assertNotIn("python -m pytest -q", data["candidates"])
+            self.assertNotIn("python3 -m pytest -q", data["candidates"])
+            self.assertIn("python3 -m unittest discover -s tests -q", data["candidates"])
+
+    def test_detect_baseline_pytest_probe_via_path_failure(self):
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as bindir:
+            os.makedirs(os.path.join(d, "tests"))
+            w(os.path.join(d, "requirements.txt"), "pytest\n")
+            fake_py = os.path.join(bindir, "python3")
+            w(fake_py, "#!/bin/sh\necho 'No module named pytest' >&2\nexit 1\n")
+            os.chmod(fake_py, 0o755)
+            with mock.patch.dict(os.environ, {"PATH": f"{bindir}:{os.environ.get('PATH', '')}"}):
+                data = self._run_detect(d)
+            self.assertNotIn("python -m pytest -q", data["candidates"])
+            self.assertNotIn("python3 -m pytest -q", data["candidates"])
+            self.assertIn("python3 -m unittest discover -s tests -q", data["candidates"])
+
+    def test_detect_baseline_pytest_probe_success(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "tests"))
+            w(os.path.join(d, "pyproject.toml"), "[tool.pytest.ini_options]\n")
+            with mock.patch.object(
+                subprocess, "run", return_value=subprocess.CompletedProcess(["python3"], 0)
+            ) as mrun:
+                data = self._run_detect(d)
+            mrun.assert_called_once()
+            self.assertEqual(mrun.call_args[0][0], ["python3", "-m", "pytest", "--version"])
+            self.assertIn("python3 -m pytest -q", data["candidates"])
+            self.assertNotIn("python -m pytest -q", data["candidates"])
+            self.assertNotIn("python3 -m unittest discover -s tests -q", data["candidates"])
+
+    def test_detect_baseline_pytest_probe_missing_python3_falls_back_to_sys_executable(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "tests"))
+            w(os.path.join(d, "pytest.ini"), "[pytest]\n")
+            calls = []
+
+            def fake_run(cmd, **_kwargs):
+                calls.append(cmd)
+                if cmd[0] == "python3":
+                    raise FileNotFoundError("python3 not found")
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with mock.patch.object(subprocess, "run", side_effect=fake_run):
+                data = self._run_detect(d)
+            self.assertEqual(
+                calls,
+                [["python3", "-m", "pytest", "--version"], [sys.executable, "-m", "pytest", "--version"]],
+            )
+            self.assertIn("python3 -m pytest -q", data["candidates"])
+
+
 def mock_stdin(text):
     import io
     from unittest import mock

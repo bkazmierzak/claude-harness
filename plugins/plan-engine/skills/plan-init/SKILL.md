@@ -15,8 +15,9 @@ Schema with examples: `${CLAUDE_PLUGIN_ROOT}/schema/plan-ledger.schema.json`.
 
 1. **Resolve the project.** Run `ledger-cli resolve-dir`. If `plan_present` is true, stop. Tell the
    user a plan already exists, and point to `ledger-cli status` or `ledger-cli deactivate`.
-2. **Baseline.** Run `ledger-cli detect-baseline`. Run each candidate once and keep only commands
-   that are green, deterministic and reasonably fast. If none are green, ask the user which command
+2. **Baseline.** Run `ledger-cli detect-baseline`. Run each candidate once using the exact
+   command/interpreter you plan to put in `verify_cmd`, and keep only commands that are green,
+   deterministic and reasonably fast. If none are green, ask the user which command
    proves "nothing regressed". Never start a plan on a red baseline.
 3. **Draft the spec JSON** in the session scratchpad (or `$TMPDIR`):
    - `plan_id`: `<repo-slug>-<plan-slug>`, using only `[A-Za-z0-9_-]`.

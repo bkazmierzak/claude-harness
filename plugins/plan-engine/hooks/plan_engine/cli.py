@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
@@ -148,9 +149,36 @@ def cmd_detect_baseline(args: argparse.Namespace) -> int:
     if has("pyproject.toml"):
         with open(os.path.join(root, "pyproject.toml"), errors="ignore") as fh:
             pyproject_has_pytest = "pytest" in fh.read()
-    if has("pytest.ini", "conftest.py", "tox.ini") or pyproject_has_pytest or has("tests"):
-        if has("pyproject.toml", "setup.py", "setup.cfg", "pytest.ini", "requirements.txt"):
-            found.append("python -m pytest -q")
+    has_pytest_layout = (
+        (has("pytest.ini", "conftest.py", "tox.ini") or pyproject_has_pytest or has("tests"))
+        and has("pyproject.toml", "setup.py", "setup.cfg", "pytest.ini", "requirements.txt")
+    )
+    if has_pytest_layout:
+        has_pytest = False
+        py_bins = ["python3"] if sys.executable == "python3" else ["python3", sys.executable]
+        for py_bin in py_bins:
+            try:
+                probe = subprocess.run(
+                    [py_bin, "-m", "pytest", "--version"],
+                    cwd=root,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                    check=False,
+                )
+                has_pytest = probe.returncode == 0
+                break
+            except FileNotFoundError:
+                continue
+            except (OSError, subprocess.SubprocessError):
+                has_pytest = False
+                break
+        if has_pytest:
+            found.append("python3 -m pytest -q")
+        elif has("tests"):
+            found.append("python3 -m unittest discover -s tests -q")
+    elif has("tests"):
+        found.append("python3 -m unittest discover -s tests -q")
     if has("Cargo.toml"):
         found.append("cargo test")
     if has("go.mod"):
