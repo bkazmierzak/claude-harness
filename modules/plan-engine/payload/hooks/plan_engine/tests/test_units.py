@@ -3688,7 +3688,12 @@ class TestPhase3Features(unittest.TestCase):
             d, h = os.path.realpath(d), os.path.realpath(h)
             with mock.patch.dict(
                 os.environ,
-                {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h, "PLAN_ENGINE_CLI": core.CLI_PATH},
+                {
+                    "HOME": h,
+                    "CLAUDE_PLAN_STATE_HOME": h,
+                    "PLAN_ENGINE_CLI": core.CLI_PATH,
+                    "TMPDIR": tempfile.gettempdir(),
+                },
                 clear=False,
             ):
                 os.environ.pop("CLAUDE_CODE_TASK_LIST_ID", None)
@@ -3738,7 +3743,12 @@ class TestPhase3Features(unittest.TestCase):
             d, h = os.path.realpath(d), os.path.realpath(h)
             with mock.patch.dict(
                 os.environ,
-                {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h, "PLAN_ENGINE_CLI": core.CLI_PATH},
+                {
+                    "HOME": h,
+                    "CLAUDE_PLAN_STATE_HOME": h,
+                    "PLAN_ENGINE_CLI": core.CLI_PATH,
+                    "TMPDIR": tempfile.gettempdir(),
+                },
                 clear=False,
             ):
                 p, _ = self._init_git_repo(
@@ -3876,7 +3886,12 @@ class TestPhase3Features(unittest.TestCase):
             d, h = os.path.realpath(d), os.path.realpath(h)
             with mock.patch.dict(
                 os.environ,
-                {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h, "PLAN_ENGINE_CLI": core.CLI_PATH},
+                {
+                    "HOME": h,
+                    "CLAUDE_PLAN_STATE_HOME": h,
+                    "PLAN_ENGINE_CLI": core.CLI_PATH,
+                    "TMPDIR": tempfile.gettempdir(),
+                },
                 clear=False,
             ):
                 p, _ = self._init_git_repo(d, h)
@@ -4022,7 +4037,12 @@ class TestPhase3Features(unittest.TestCase):
             d, h = os.path.realpath(d), os.path.realpath(h)
             with mock.patch.dict(
                 os.environ,
-                {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h, "PLAN_ENGINE_CLI": core.CLI_PATH},
+                {
+                    "HOME": h,
+                    "CLAUDE_PLAN_STATE_HOME": h,
+                    "PLAN_ENGINE_CLI": core.CLI_PATH,
+                    "TMPDIR": tempfile.gettempdir(),
+                },
                 clear=False,
             ):
                 p, _ = self._init_git_repo(d, h)
@@ -4107,7 +4127,12 @@ class TestPhase3Features(unittest.TestCase):
             try:
                 with mock.patch.dict(
                     os.environ,
-                    {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h, "PLAN_ENGINE_CLI": core.CLI_PATH},
+                    {
+                        "HOME": h,
+                        "CLAUDE_PLAN_STATE_HOME": h,
+                        "PLAN_ENGINE_CLI": core.CLI_PATH,
+                        "TMPDIR": tempfile.gettempdir(),
+                    },
                     clear=False,
                 ):
                     p, _ = self._init_git_repo(d, h)
@@ -4176,7 +4201,12 @@ class TestPhase3Features(unittest.TestCase):
             try:
                 with mock.patch.dict(
                     os.environ,
-                    {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h, "PLAN_ENGINE_CLI": core.CLI_PATH},
+                    {
+                        "HOME": h,
+                        "CLAUDE_PLAN_STATE_HOME": h,
+                        "PLAN_ENGINE_CLI": core.CLI_PATH,
+                        "TMPDIR": tempfile.gettempdir(),
+                    },
                     clear=False,
                 ):
                     p, _ = self._init_git_repo(d, h)
@@ -4234,7 +4264,12 @@ class TestPhase3Features(unittest.TestCase):
             try:
                 with mock.patch.dict(
                     os.environ,
-                    {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h, "PLAN_ENGINE_CLI": core.CLI_PATH},
+                    {
+                        "HOME": h,
+                        "CLAUDE_PLAN_STATE_HOME": h,
+                        "PLAN_ENGINE_CLI": core.CLI_PATH,
+                        "TMPDIR": tempfile.gettempdir(),
+                    },
                     clear=False,
                 ):
                     p, _ = self._init_git_repo(d, h)
@@ -4325,7 +4360,12 @@ class TestChainedTicketsAndMutatingCliGuard(unittest.TestCase):
             try:
                 with mock.patch.dict(
                     os.environ,
-                    {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h, "PLAN_ENGINE_CLI": core.CLI_PATH},
+                    {
+                        "HOME": h,
+                        "CLAUDE_PLAN_STATE_HOME": h,
+                        "PLAN_ENGINE_CLI": core.CLI_PATH,
+                        "TMPDIR": tempfile.gettempdir(),
+                    },
                     clear=False,
                 ):
                     p = self._init_3phase_repo(d, h)
@@ -4423,7 +4463,12 @@ class TestChainedTicketsAndMutatingCliGuard(unittest.TestCase):
             try:
                 with mock.patch.dict(
                     os.environ,
-                    {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h, "PLAN_ENGINE_CLI": core.CLI_PATH},
+                    {
+                        "HOME": h,
+                        "CLAUDE_PLAN_STATE_HOME": h,
+                        "PLAN_ENGINE_CLI": core.CLI_PATH,
+                        "TMPDIR": tempfile.gettempdir(),
+                    },
                     clear=False,
                 ):
                     p = self._init_3phase_repo(d, h)
@@ -4481,7 +4526,12 @@ class TestChainedTicketsAndMutatingCliGuard(unittest.TestCase):
             try:
                 with mock.patch.dict(
                     os.environ,
-                    {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h, "PLAN_ENGINE_CLI": core.CLI_PATH},
+                    {
+                        "HOME": h,
+                        "CLAUDE_PLAN_STATE_HOME": h,
+                        "PLAN_ENGINE_CLI": core.CLI_PATH,
+                        "TMPDIR": tempfile.gettempdir(),
+                    },
                     clear=False,
                 ):
                     p = self._init_3phase_repo(d, h)
@@ -4775,7 +4825,12 @@ class TestChainedTicketsAndMutatingCliGuard(unittest.TestCase):
             d, h = os.path.realpath(d), os.path.realpath(h)
             with mock.patch.dict(
                 os.environ,
-                {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h, "PLAN_ENGINE_CLI": core.CLI_PATH},
+                {
+                    "HOME": h,
+                    "CLAUDE_PLAN_STATE_HOME": h,
+                    "PLAN_ENGINE_CLI": core.CLI_PATH,
+                    "TMPDIR": tempfile.gettempdir(),
+                },
                 clear=False,
             ):
                 p = self._init_3phase_repo(d, h)
@@ -4814,7 +4869,12 @@ class TestChainedTicketsAndMutatingCliGuard(unittest.TestCase):
             try:
                 with mock.patch.dict(
                     os.environ,
-                    {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h, "PLAN_ENGINE_CLI": core.CLI_PATH},
+                    {
+                        "HOME": h,
+                        "CLAUDE_PLAN_STATE_HOME": h,
+                        "PLAN_ENGINE_CLI": core.CLI_PATH,
+                        "TMPDIR": tempfile.gettempdir(),
+                    },
                     clear=False,
                 ):
                     p = self._init_3phase_repo(d, h)
@@ -4918,7 +4978,12 @@ class TestChainedTicketsAndMutatingCliGuard(unittest.TestCase):
             try:
                 with mock.patch.dict(
                     os.environ,
-                    {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h, "PLAN_ENGINE_CLI": core.CLI_PATH},
+                    {
+                        "HOME": h,
+                        "CLAUDE_PLAN_STATE_HOME": h,
+                        "PLAN_ENGINE_CLI": core.CLI_PATH,
+                        "TMPDIR": tempfile.gettempdir(),
+                    },
                     clear=False,
                 ):
                     p = self._init_3phase_repo(d, h)
@@ -5066,7 +5131,12 @@ class TestChainedTicketsAndMutatingCliGuard(unittest.TestCase):
             try:
                 with mock.patch.dict(
                     os.environ,
-                    {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h, "PLAN_ENGINE_CLI": core.CLI_PATH},
+                    {
+                        "HOME": h,
+                        "CLAUDE_PLAN_STATE_HOME": h,
+                        "PLAN_ENGINE_CLI": core.CLI_PATH,
+                        "TMPDIR": tempfile.gettempdir(),
+                    },
                     clear=False,
                 ):
                     p = self._init_3phase_repo(d, h)
@@ -5222,7 +5292,12 @@ class TestChainedTicketsAndMutatingCliGuard(unittest.TestCase):
             try:
                 with mock.patch.dict(
                     os.environ,
-                    {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h, "PLAN_ENGINE_CLI": core.CLI_PATH},
+                    {
+                        "HOME": h,
+                        "CLAUDE_PLAN_STATE_HOME": h,
+                        "PLAN_ENGINE_CLI": core.CLI_PATH,
+                        "TMPDIR": tempfile.gettempdir(),
+                    },
                     clear=False,
                 ):
                     p = self._init_3phase_repo(d, h)
@@ -5346,7 +5421,12 @@ class TestChainedTicketsAndMutatingCliGuard(unittest.TestCase):
             d, h = os.path.realpath(d), os.path.realpath(h)
             with mock.patch.dict(
                 os.environ,
-                {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h, "PLAN_ENGINE_CLI": core.CLI_PATH},
+                {
+                    "HOME": h,
+                    "CLAUDE_PLAN_STATE_HOME": h,
+                    "PLAN_ENGINE_CLI": core.CLI_PATH,
+                    "TMPDIR": tempfile.gettempdir(),
+                },
                 clear=False,
             ):
                 p = self._init_3phase_repo(d, h)
