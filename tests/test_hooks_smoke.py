@@ -680,6 +680,53 @@ class TestMissingHookFileAndPythonIsolatedMode(unittest.TestCase):
             os.chdir(orig_cwd)
             _ = verify_on_stop
 
+    def test_merge_registers_post_tool_use_failure_only_when_plan_engine_enabled(self) -> None:
+        settings_with = self._apply(self.claude_dir)
+        ptuf_groups = settings_with["hooks"].get("PostToolUseFailure")
+        self.assertIsInstance(ptuf_groups, list)
+        self.assertEqual(len(ptuf_groups), 1)
+        self.assertEqual(ptuf_groups[0].get("matcher"), "Bash")
+        ptuf_hooks = ptuf_groups[0].get("hooks", [])
+        self.assertEqual(
+            ptuf_hooks,
+            [
+                {
+                    "type": "command",
+                    "command": 'bash "$HOME/.claude/hooks/post-bash-scope-audit.sh"',
+                    "timeout": 15,
+                }
+            ],
+        )
+
+        # When plan-engine is NOT enabled, PostToolUseFailure must be omitted.
+        no_pe_dir = self.tmp_root / "no-pe-home" / ".claude"
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(no_pe_dir.parent),
+            "LC_ALL": "C",
+            "LANG": "C",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        res = subprocess.run(
+            [
+                sys.executable,
+                str(MERGE_PY),
+                "apply",
+                "--claude-dir",
+                str(no_pe_dir),
+                "--modules",
+                "verification,verification-kit,python-hooks",
+            ],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        settings_without = json.loads((no_pe_dir / "settings.json").read_text(encoding="utf-8"))
+        self.assertNotIn("PostToolUseFailure", settings_without["hooks"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -38,7 +38,7 @@ By default, all runtime plan state is stored outside the repository under `~/.cl
 
 ## 2. Fast Path & Hook Architecture
 
-`modules/plan-engine/module.json` registers **9 settings hooks across 8 Claude Code lifecycle events**, plus **1 agent-frontmatter hook** (`verifier-readonly-bash.sh`) on `@agent-phase-verifier` and the helper script `ack-reanchor.sh`.
+`modules/plan-engine/module.json` registers **10 settings hooks across 9 Claude Code lifecycle events**, plus **1 agent-frontmatter hook** (`verifier-readonly-bash.sh`) on `@agent-phase-verifier` and the helper script `ack-reanchor.sh`.
 
 ### Fast Path (`hooks/lib/fastpath.sh`)
 
@@ -55,7 +55,7 @@ Every settings-registered wrapper script invokes `plan_fastpath <event>` before 
 |---|---|---|---|
 | `pre-tool-scope-and-integrity.sh` | `PreToolUse` (`Edit\|Write\|MultiEdit\|NotebookEdit\|Bash`) | `20s`, `onFailure: "block"` (**fail-closed**) | Blocks edits and non-exempt `Bash` commands while `.needs-reanchor` or ledger HMAC/tamper corruption is unresolved, blocks edits outside active phase `allowed_paths`, blocks direct tampering with `plan-state`, `verify-state`, hooks, or settings, issues single-use host CLI tickets (`_harness_state`) for sanctioned `ledger-cli.py` calls, and checks known Bash write commands/redirections/archive & download writers/git mutating subcommands and shell expansions (`sh -c`, `eval`). |
 | `capture-user-answers.sh` | `PostToolUse` (`AskUserQuestion`) | `10s` (fail-open) | Captures verified non-empty user answers into `prompts.jsonl` for `/plan-triage` authorization. |
-| `post-bash-scope-audit.sh` | `PostToolUse` (`Bash`) | `15s` (fail-open on hook crash; blocks exit `2` on violation) | Re-seals authorized `ledger-cli.py` mutations (and `@agent-phase-verifier` `record-verdict` records) with host HMACs in `~/.claude/verify-state/`, detects out-of-band `plan-state` tampering, and in git repos inspects `git status` and `git diff <base_commit>` (with `SAFE_GIT_ARGS`), exiting `2` if any file outside `allowed_paths` was modified (`DETECTED-LATER`). |
+| `post-bash-scope-audit.sh` | `PostToolUse \| PostToolUseFailure` (`Bash`) | `15s` (fail-open on hook crash; blocks exit `2` on violation) | Re-seals authorized `ledger-cli.py` mutations (and `@agent-phase-verifier` `record-verdict` records on successful `PostToolUse`) with host HMACs in `~/.claude/verify-state/`, detects out-of-band `plan-state` tampering, and in git repos inspects `git status` and `git diff <base_commit>` (with `SAFE_GIT_ARGS`), exiting `2` if any file outside `allowed_paths` was modified (`DETECTED-LATER`). |
 | `pre-compact-snapshot.sh` | `PreCompact` | `30s` | Refreshes `reconcile-checkpoint.md` (5500-byte budget, including the last 5 `rejected_hypothesis` records), defers `auto` compaction **once** (`exit 2` via `.allow-dirty-compact`) if a phase is `in_progress` with a dirty tree, else prints the `PLAN-ENGINE PRESERVATION` block (including active `allowed_paths` and unpassed AC IDs). |
 | `post-compact-audit.sh` | `PostCompact` | `30s` | Clears `.allow-dirty-compact`, audits `compact_summary` for `[plan_id, active_phase_id, allowed_paths, unpassed AC IDs, last 2 ADR IDs]`, writes a 16-byte nonce to `.needs-reanchor` (no plaintext token), logs `post_compact_audit`, and refreshes the checkpoint. |
 | `session-reinject.sh` | `SessionStart` (`startup\|resume\|clear\|compact`) | `20s` | Clears `Stop` strikes for `session_id`, prints `reconcile-checkpoint.md`, and prints an 8-hex `REANCHOR-TOKEN` derived from `sha256(nonce + ":" + canonical_checkpoint)[:8]`. |
@@ -101,4 +101,4 @@ When requirements or constraints change mid-execution:
 
 ## 4. Threat Model Boundary (ADR-008)
 
-Inside `plan-engine`, write-capable `PreToolUse(Bash)` (`guards.py check_bash`) and `PostToolUse(Bash)` (`post-bash-scope-audit.sh`) act as **accident and drift guardrails** for the orchestrator and `@agent-phase-implementer`. The adversarial security boundary is the combination of `@agent-phase-verifier` (`verifier-readonly-bash.sh`), the `TaskCompleted` hard barrier (`gate.py`), and `git diff` auditing against the baseline commit. See [`SECURITY.md`](../SECURITY.md) for documented limits (`F-009`, `F-004`, `F-001`).
+Inside `plan-engine`, write-capable `PreToolUse(Bash)` (`guards.py check_bash`) and `PostToolUse(Bash)` / `PostToolUseFailure(Bash)` (`post-bash-scope-audit.sh`) act as **accident and drift guardrails** for the orchestrator and `@agent-phase-implementer`. The adversarial security boundary is the combination of `@agent-phase-verifier` (`verifier-readonly-bash.sh`), the `TaskCompleted` hard barrier (`gate.py`), and `git diff` auditing against the baseline commit. See [`SECURITY.md`](../SECURITY.md) for documented limits (`F-009`, `F-004`, `F-001`).

@@ -146,8 +146,8 @@ class TestModuleCountsAndProtectedPaths(BaseMergeTest):
             ("none", 0),
             ("python-hooks", 2),
             ("verification,verification-kit,python-hooks", 7),
-            ("plan-engine,python-hooks", 11),
-            ("verification,verification-kit,plan-engine,python-hooks", 16),
+            ("plan-engine,python-hooks", 12),
+            ("verification,verification-kit,plan-engine,python-hooks", 17),
         ]
         for mod_spec, expected_count in matrix:
             with self.subTest(mod_spec=mod_spec):
@@ -169,7 +169,7 @@ class TestModuleCountsAndProtectedPaths(BaseMergeTest):
         self.assertEqual(res.returncode, 0, res.stderr)
         settings = self.read_settings()
         pairs = _hook_pairs(settings)
-        self.assertEqual(len(pairs), 14)
+        self.assertEqual(len(pairs), 15)
 
         session_cmds = [c for ev, c in pairs if ev == "SessionStart"]
         prompt_cmds = [c for ev, c in pairs if ev == "UserPromptSubmit"]

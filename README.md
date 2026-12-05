@@ -21,7 +21,7 @@ A modular, non-destructive verification and plan-integrity harness for [Claude C
 |---|---|---|---|---|
 | `verification` | Enabled | Global `PreToolUse`, `Stop`, `SessionStart`, `UserPromptSubmit` hooks, `sandbox.filesystem.denyWrite`, `blind-reviewer` agent, `/run-verify-gate` & `/verify-bootstrap` skills | 5 | 1 (`blind-reviewer`) |
 | `verification-kit` | Enabled | Project Tier-1 templates (`justfile`, `lefthook.yml`, `sgconfig.yml`, `anti-hack.yml`, `ruff.toml`, `pyrightconfig.json`, `pytest.ini`, `blind-diff-review.sh`) installed via `init-repo` | 0 | 0 |
-| `plan-engine` | Enabled | Multi-phase ledger CLI, 9 hooks across 8 events, `@agent-phase-implementer`, `@agent-phase-verifier`, `/plan-init`, `/plan-triage`, `CLAUDE.md` marker block | 9 | 1 (`phase-verifier`) |
+| `plan-engine` | Enabled | Multi-phase ledger CLI, 10 hooks across 9 events, `@agent-phase-implementer`, `@agent-phase-verifier`, `/plan-init`, `/plan-triage`, `CLAUDE.md` marker block | 10 | 1 (`phase-verifier`) |
 | `python-hooks` | Opt-in (`--with-python-hooks`) | `pip_guard.py` (`PreToolUse(Bash)`) and `ruff_on_edit.py` (`PostToolUse(Edit\|Write\|MultiEdit)`) | 2 | 0 |
 
 The benchmark suite evaluates five ablation configurations (`C0`–`C4`):
@@ -29,8 +29,8 @@ The benchmark suite evaluates five ablation configurations (`C0`–`C4`):
 - **`C0` (`--only none`)**: Baseline (`0` harness hooks).
 - **`C1` (`--only none --with-python-hooks`)**: `python-hooks` only (`2` settings hooks).
 - **`C2` (`--only verification --with-python-hooks`)**: `python-hooks` + `verification` + `verification-kit` (`7` settings hooks + `1` agent hook).
-- **`C3` (`--only plan-engine --with-python-hooks`)**: `python-hooks` + `plan-engine` (`11` settings hooks + `1` agent hook).
-- **`C4` (`--with-python-hooks`)**: Full stack (`16` settings hooks + `2` agent hooks).
+- **`C3` (`--only plan-engine --with-python-hooks`)**: `python-hooks` + `plan-engine` (`12` settings hooks + `1` agent hook).
+- **`C4` (`--with-python-hooks`)**: Full stack (`17` settings hooks + `2` agent hooks).
 
 See [`benchmarks/METHODOLOGY.md`](benchmarks/METHODOLOGY.md) and [`benchmarks/REPORT.md`](benchmarks/REPORT.md) for the evaluation methodology and sanitized benchmark results.
 
@@ -154,7 +154,7 @@ export PATH="$HOME/.local/bin:$PATH"
 
 - [Architecture & Merge Engine](docs/architecture.md) — Monorepo layout, schema-2 `core/protected-paths.json`, declarative `module.json`, `core/merge.py` precedence & drop-refusal, manifest schema, atomic staging, TOCTOU, and rollback.
 - [Verification & Verification Kit](docs/verification.md) — Global verification hooks, macOS `sandbox-exec` containment, `check-fast` baseline pinning, `blind-reviewer`, `blind-diff-review.sh --bare`, and `init-repo` project templates.
-- [Plan Engine](docs/plan-engine.md) — `~/.claude/plan-state` layout, pure-Bash fastpath, 9 hooks across 8 events, `/plan-init` & `/plan-triage` workflows, compaction re-anchoring, and `TaskCompleted`/`Stop` gates.
+- [Plan Engine](docs/plan-engine.md) — `~/.claude/plan-state` layout, pure-Bash fastpath, 10 hooks across 9 events, `/plan-init` & `/plan-triage` workflows, compaction re-anchoring, and `TaskCompleted`/`Stop` gates.
 - [Customization & Private Overlays](docs/customization.md) — Module selection, `--base <settings.base.json>` thin private overlay pattern, `only_if_unchanged` vs `--force`, project-level `init-repo` tuning, and `python-hooks`.
 - [Troubleshooting](docs/troubleshooting.md) — Windows Git Bash `WindowsApps` `python3` stub, Claude Code version gates, `CLAUDE_CONFIG_DIR` & `.git` guards, TOCTOU recovery, Linux Stop containment, and `init-repo` prerequisites.
 - [Security Model & Known Limits](SECURITY.md) — Threat model, OS sandbox boundaries vs drift guardrails, vulnerability reporting, and explicitly documented architectural limits (`F-009`, `F-004`, `F-001`, `F-048`, `F-091`, `F-092`).

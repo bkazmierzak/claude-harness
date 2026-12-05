@@ -4450,6 +4450,326 @@ class TestChainedTicketsAndMutatingCliGuard(unittest.TestCase):
             finally:
                 os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
 
+    def test_post_tool_use_failure_mark_criterion_unticketed_and_fail_reject_subcmds(self):
+        import contextlib
+        import io
+        from plan_engine import cli
+        # 1) _tool_response_failed must recognize PostToolUseFailure payloads (no tool_response dict)
+        self.assertTrue(hooks._tool_response_failed({
+            "hook_event_name": "PostToolUseFailure",
+            "tool_name": "Bash",
+            "error": "Exit code 1\nFAIL: P1-AC2 failed",
+            "is_interrupt": False,
+        }))
+        self.assertTrue(hooks._tool_response_failed({
+            "hook_event_name": "PostToolUseFailure",
+            "tool_name": "Bash",
+        }))
+        self.assertTrue(hooks._tool_response_failed({"is_interrupt": True}))
+        self.assertTrue(hooks._tool_response_failed({"error": "Command timed out"}))
+        self.assertFalse(hooks._tool_response_failed({"error": "   "}))
+        self.assertFalse(hooks._tool_response_failed({
+            "hook_event_name": "PostToolUse",
+            "tool_response": {"exitCode": 0},
+            "is_interrupt": False,
+            "error": "",
+        }))
+
+        # 2a) Chained mark-criterion P1-AC1 && P1-AC2 where P1-AC1 passes and P1-AC2 fails (PostToolUseFailure)
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
+            d, h = os.path.realpath(d), os.path.realpath(h)
+            try:
+                with mock.patch.dict(
+                    os.environ,
+                    {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h, "PLAN_ENGINE_CLI": core.CLI_PATH},
+                    clear=False,
+                ):
+                    p = self._init_3phase_repo(d, h)
+                    hs = core.harness_state()
+                    hs.sign_ledger_host(h, p.state_dir, core.read_ledger_bytes(p))
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(cli.main(["transition-phase", "P1", "--status", "in_progress", "--cwd", d]), 0)
+                    hs.sign_ledger_host(h, p.state_dir, core.read_ledger_bytes(p))
+
+                    mc_chain = (
+                        'python3 "$PLAN_ENGINE_CLI" mark-criterion P1-AC1 && '
+                        'python3 "$PLAN_ENGINE_CLI" mark-criterion P1-AC2'
+                    )
+                    self.assertEqual(hooks.on_pre_tool({
+                        "cwd": d, "session_id": "s-ptuf", "tool_name": "Bash",
+                        "tool_use_id": "tu-ptuf-mc", "agent_type": "phase-implementer",
+                        "tool_input": {"command": mc_chain},
+                    }), 0)
+                    self.assertIsNotNone(hs.get_ticket(h, p.state_dir, "tuid:tu-ptuf-mc"))
+
+                    # Simulate P1-AC1 passing (mutating plan-ledger.json) and P1-AC2 failing (exit 1)
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(cli.main(["mark-criterion", "P1-AC1", "--cwd", d]), 0)
+
+                    err_mc = io.StringIO()
+                    with mock.patch.object(sys, "stderr", err_mc):
+                        rc_mc = hooks.on_post_bash({
+                            "session_id": "s-ptuf",
+                            "cwd": d,
+                            "hook_event_name": "PostToolUseFailure",
+                            "tool_name": "Bash",
+                            "tool_use_id": "tu-ptuf-mc",
+                            "tool_input": {"command": mc_chain},
+                            "error": "Exit code 1\nCriterion P1-AC2 check failed",
+                            "is_interrupt": False,
+                            "agent_type": "phase-implementer",
+                        })
+                    self.assertEqual(rc_mc, 0, err_mc.getvalue())
+                    self.assertIsNone(hs.get_ticket(h, p.state_dir, "tuid:tu-ptuf-mc"))
+                    self.assertTrue(hs.verify_ledger_hmac(h, p.state_dir, core.read_ledger_bytes(p)))
+                    led_now, dig_tampered = core.load_ledger(p)
+                    self.assertFalse(dig_tampered)
+                    self.assertTrue(led_now["phases"][0]["acceptance_criteria"][0]["passes"])
+                    self.assertFalse(led_now["phases"][0]["acceptance_criteria"][1]["passes"])
+
+                    # Subsequent Edit and Bash succeed cleanly without HMAC tamper lock
+                    self.assertEqual(hooks.on_pre_tool({
+                        "cwd": d, "session_id": "s-ptuf", "tool_name": "Edit",
+                        "agent_type": "phase-implementer",
+                        "tool_input": {"file_path": os.path.join(d, "src", "feature", "a.py")},
+                    }), 0)
+                    self.assertEqual(hooks.on_pre_tool({
+                        "cwd": d, "session_id": "s-ptuf", "tool_name": "Bash",
+                        "tool_use_id": "tu-ptuf-next", "agent_type": "phase-implementer",
+                        "tool_input": {"command": "pytest -q"},
+                    }), 0)
+
+                    # 2b) Unticketed failing Bash (forge.py && false) under PostToolUseFailure detects tamper & blocks
+                    forge_cmd = "python3 src/forge.py && false"
+                    self.assertEqual(hooks.on_pre_tool({
+                        "cwd": d, "session_id": "s-ptuf", "tool_name": "Bash",
+                        "tool_use_id": "tu-ptuf-forge", "agent_type": "phase-implementer",
+                        "tool_input": {"command": forge_cmd},
+                    }), 0)
+                    forged, _ = core.load_ledger(p)
+                    forged["phases"][0]["acceptance_criteria"][1]["passes"] = True
+                    with core.Lock(p.state_dir):
+                        core.save_ledger(p, forged)
+                    err_forge = io.StringIO()
+                    with mock.patch.object(sys, "stderr", err_forge):
+                        rc_forge = hooks.on_post_bash({
+                            "session_id": "s-ptuf",
+                            "cwd": d,
+                            "hook_event_name": "PostToolUseFailure",
+                            "tool_name": "Bash",
+                            "tool_use_id": "tu-ptuf-forge",
+                            "tool_input": {"command": forge_cmd},
+                            "error": "Exit code 1",
+                            "is_interrupt": False,
+                            "agent_type": "phase-implementer",
+                        })
+                    self.assertEqual(rc_forge, 2)
+                    self.assertIn("hmac", err_forge.getvalue().lower())
+
+                    # Restore clean state, then test unticketed failing Bash leaving out-of-scope file
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(cli.main(["restore-ledger", "--cwd", d]), 0)
+                    hs.sign_ledger_host(h, p.state_dir, core.read_ledger_bytes(p))
+                    w(os.path.join(d, "src", "forbidden_ptuf.py"), "PWNED = 1\n")
+                    err_scope = io.StringIO()
+                    with mock.patch.object(sys, "stderr", err_scope):
+                        rc_scope = hooks.on_post_bash({
+                            "session_id": "s-ptuf",
+                            "cwd": d,
+                            "hook_event_name": "PostToolUseFailure",
+                            "tool_name": "Bash",
+                            "tool_use_id": "tu-ptuf-scope",
+                            "tool_input": {"command": "python3 src/script.py && false"},
+                            "error": "Exit code 1",
+                            "is_interrupt": False,
+                            "agent_type": "phase-implementer",
+                        })
+                    self.assertEqual(rc_scope, 2)
+                    self.assertIn("src/forbidden_ptuf.py", err_scope.getvalue())
+                    os.remove(os.path.join(d, "src", "forbidden_ptuf.py"))
+
+                    # 2c) PostToolUseFailure on fail-reject / verdict subcommands still rejects mutation & attestation
+                    # 2c-i) record-verdict under PostToolUseFailure must NOT attest the verifier_verdict
+                    verdict_payload = json.dumps({
+                        "phase_id": "P1", "verdict": "PASS", "discrepancy_type": "NONE", "counterexamples": [],
+                    })
+                    rv_cmd = f'printf \'%s\' \'{verdict_payload}\' | python3 "$PLAN_ENGINE_CLI" record-verdict'
+                    self.assertEqual(hooks.on_pre_tool({
+                        "cwd": d, "session_id": "s-ptuf", "tool_name": "Bash",
+                        "tool_use_id": "tu-ptuf-rv", "agent_type": "phase-verifier",
+                        "tool_input": {"command": rv_cmd},
+                    }), 0)
+                    with contextlib.redirect_stdout(io.StringIO()), mock_stdin(verdict_payload):
+                        self.assertEqual(cli.main(["record-verdict", "--cwd", d]), 0)
+                    new_verdict = [r for r in core.progress(p) if r.get("type") == "verifier_verdict"][-1]
+                    self.assertEqual(hooks.on_post_bash({
+                        "session_id": "s-ptuf",
+                        "cwd": d,
+                        "hook_event_name": "PostToolUseFailure",
+                        "tool_name": "Bash",
+                        "tool_use_id": "tu-ptuf-rv",
+                        "tool_input": {"command": rv_cmd},
+                        "error": "Exit code 1",
+                        "is_interrupt": False,
+                        "agent_type": "phase-verifier",
+                    }), 0)
+                    self.assertFalse(hs.verify_verdict_hmac(h, p.state_dir, new_verdict))
+                    with mock.patch.object(sys, "stderr", io.StringIO()):
+                        self.assertEqual(hooks.on_pre_tool({
+                            "cwd": d, "session_id": "s-ptuf", "tool_name": "Bash",
+                            "tool_use_id": "tu-ptuf-comp-unatt",
+                            "tool_input": {"command": 'python3 "$PLAN_ENGINE_CLI" transition-phase P1 --status completed'},
+                        }), 2)
+
+                    # 2c-ii) restore-ledger / init / deactivate / transition-phase --status completed
+                    # all reject ledger mutation on PostToolUseFailure.
+                    # First attest a PASS verdict so PreToolUse issues a real ticket for transition-phase --status completed.
+                    self.assertEqual(hooks.on_pre_tool({
+                        "cwd": d, "session_id": "s-ptuf", "tool_name": "Bash",
+                        "tool_use_id": "tu-ptuf-rv-ok", "agent_type": "phase-verifier",
+                        "tool_input": {"command": rv_cmd},
+                    }), 0)
+                    with contextlib.redirect_stdout(io.StringIO()), mock_stdin(verdict_payload):
+                        self.assertEqual(cli.main(["record-verdict", "--cwd", d]), 0)
+                    self.assertEqual(hooks.on_post_bash({
+                        "session_id": "s-ptuf",
+                        "cwd": d,
+                        "hook_event_name": "PostToolUse",
+                        "tool_name": "Bash",
+                        "tool_use_id": "tu-ptuf-rv-ok",
+                        "tool_input": {"command": rv_cmd},
+                        "tool_response": {"exitCode": 0},
+                        "agent_type": "phase-verifier",
+                    }), 0)
+                    for sub, cmd_str in (
+                        ("restore-ledger", 'python3 "$PLAN_ENGINE_CLI" restore-ledger'),
+                        ("init", 'python3 "$PLAN_ENGINE_CLI" init --spec "$TMPDIR/spec.json"'),
+                        ("deactivate", 'python3 "$PLAN_ENGINE_CLI" deactivate'),
+                        ("transition-phase", 'python3 "$PLAN_ENGINE_CLI" transition-phase P1 --status completed'),
+                    ):
+                        saved_led, _ = core.load_ledger(p)
+                        self.assertEqual(hooks.on_pre_tool({
+                            "cwd": d, "session_id": "s-ptuf", "tool_name": "Bash",
+                            "tool_use_id": f"tu-ptuf-fail-{sub}",
+                            "tool_input": {"command": cmd_str},
+                        }), 0, sub)
+                        self.assertIsNotNone(hs.get_ticket(h, p.state_dir, f"tuid:tu-ptuf-fail-{sub}"), sub)
+                        mut_led = copy.deepcopy(saved_led)
+                        mut_led["title"] = f"mutated-during-{sub}"
+                        with core.Lock(p.state_dir):
+                            core.save_ledger(p, mut_led)
+                        err_sub = io.StringIO()
+                        with mock.patch.object(sys, "stderr", err_sub):
+                            rc_sub = hooks.on_post_bash({
+                                "session_id": "s-ptuf",
+                                "cwd": d,
+                                "hook_event_name": "PostToolUseFailure",
+                                "tool_name": "Bash",
+                                "tool_use_id": f"tu-ptuf-fail-{sub}",
+                                "tool_input": {"command": cmd_str},
+                                "error": "Exit code 1",
+                                "is_interrupt": False,
+                            })
+                        self.assertEqual(rc_sub, 2, sub)
+                        self.assertIn(f"failed {sub}", err_sub.getvalue().lower())
+                        self.assertFalse(hs.verify_ledger_hmac(h, p.state_dir, core.read_ledger_bytes(p)))
+                        # Restore original ledger + HMAC before next case
+                        with core.Lock(p.state_dir):
+                            core.save_ledger(p, saved_led)
+                        hs.sign_ledger_host(h, p.state_dir, core.read_ledger_bytes(p))
+
+                    # 2c-iii) link-task / non-completed transition-phase partial failure consumes & seals
+                    lt_chain = (
+                        'python3 "$PLAN_ENGINE_CLI" link-task P1 1 && '
+                        'python3 "$PLAN_ENGINE_CLI" transition-phase P1 --status awaiting_verification'
+                    )
+                    self.assertEqual(hooks.on_pre_tool({
+                        "cwd": d, "session_id": "s-ptuf", "tool_name": "Bash",
+                        "tool_use_id": "tu-ptuf-lt",
+                        "tool_input": {"command": lt_chain},
+                    }), 0)
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(cli.main(["link-task", "P1", "1", "--cwd", d]), 0)
+                    self.assertEqual(hooks.on_post_bash({
+                        "session_id": "s-ptuf",
+                        "cwd": d,
+                        "hook_event_name": "PostToolUseFailure",
+                        "tool_name": "Bash",
+                        "tool_use_id": "tu-ptuf-lt",
+                        "tool_input": {"command": lt_chain},
+                        "error": "Exit code 1",
+                        "is_interrupt": False,
+                    }), 0)
+                    self.assertTrue(hs.verify_ledger_hmac(h, p.state_dir, core.read_ledger_bytes(p)))
+
+                    # 2c-iv) deactivate removing plan-ledger.json under PostToolUseFailure is rejected
+                    self.assertEqual(hooks.on_pre_tool({
+                        "cwd": d, "session_id": "s-ptuf", "tool_name": "Bash",
+                        "tool_use_id": "tu-ptuf-deact-rm",
+                        "tool_input": {"command": 'python3 "$PLAN_ENGINE_CLI" deactivate'},
+                    }), 0)
+                    os.remove(p.path(core.LEDGER))
+                    err_drm = io.StringIO()
+                    with mock.patch.object(sys, "stderr", err_drm):
+                        rc_drm = hooks.on_post_bash({
+                            "session_id": "s-ptuf",
+                            "cwd": d,
+                            "hook_event_name": "PostToolUseFailure",
+                            "tool_name": "Bash",
+                            "tool_use_id": "tu-ptuf-deact-rm",
+                            "tool_input": {"command": 'python3 "$PLAN_ENGINE_CLI" deactivate'},
+                            "error": "Exit code 1",
+                            "is_interrupt": False,
+                        })
+                    self.assertEqual(rc_drm, 2)
+                    self.assertIn("removed", err_drm.getvalue().lower())
+
+                    # 2c-v) Real shell wrapper post-bash-scope-audit.sh handles PostToolUseFailure via fastpath
+                    with core.Lock(p.state_dir):
+                        core.save_ledger(p, saved_led)
+                    hs.sign_ledger_host(h, p.state_dir, core.read_ledger_bytes(p))
+                    post_sh = os.path.join(core.HOOKS_DIR, "post-bash-scope-audit.sh")
+                    pre_sh = os.path.join(core.HOOKS_DIR, "pre-tool-scope-and-integrity.sh")
+                    sh_env = {
+                        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                        "HOME": h,
+                        "CLAUDE_PLAN_STATE_HOME": h,
+                        "PLAN_ENGINE_CLI": core.CLI_PATH,
+                        "LC_ALL": "C",
+                        "LANG": "C",
+                        "PYTHONDONTWRITEBYTECODE": "1",
+                    }
+                    r_pre = subprocess.run(
+                        ["bash", pre_sh],
+                        input=json.dumps({
+                            "cwd": d, "session_id": "s-sh", "tool_name": "Bash",
+                            "tool_use_id": "tu-sh-ptuf", "agent_type": "phase-implementer",
+                            "tool_input": {"command": mc_chain},
+                        }),
+                        env=sh_env, capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(r_pre.returncode, 0, r_pre.stderr)
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(cli.main(["mark-criterion", "P1-AC1", "--cwd", d]), 0)
+                    r_post = subprocess.run(
+                        ["bash", post_sh],
+                        input=json.dumps({
+                            "cwd": d, "session_id": "s-sh",
+                            "hook_event_name": "PostToolUseFailure",
+                            "tool_name": "Bash",
+                            "tool_use_id": "tu-sh-ptuf",
+                            "tool_input": {"command": mc_chain},
+                            "error": "Exit code 1\nP1-AC2 failed",
+                            "is_interrupt": False,
+                            "agent_type": "phase-implementer",
+                        }),
+                        env=sh_env, capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(r_post.returncode, 0, r_post.stderr)
+                    self.assertTrue(hs.verify_ledger_hmac(h, p.state_dir, core.read_ledger_bytes(p)))
+            finally:
+                os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
+
     def test_safe_cli_arg_vars_and_unsafe_var_rejection(self):
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
             d, h = os.path.realpath(d), os.path.realpath(h)

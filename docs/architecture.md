@@ -21,7 +21,7 @@ claude-harness/
 ├── modules/
 │   ├── verification/               # Global PreToolUse, Stop, SessionStart, UserPromptSubmit hooks & blind-reviewer
 │   ├── verification-kit/           # Project Tier-1 templates installed by `init-repo`
-│   ├── plan-engine/                # Disk-backed multi-phase plan ledger, 9 hooks, agents & skills
+│   ├── plan-engine/                # Disk-backed multi-phase plan ledger, 10 hooks, agents & skills
 │   └── python-hooks/               # Opt-in pip_guard.py and ruff_on_edit.py
 ├── docs/                           # User & operator documentation
 ├── benchmarks/                     # Methodology, sanitized benchmark report, JSON summary, Pages site

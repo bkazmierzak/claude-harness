@@ -256,6 +256,11 @@ def _bash_ticket_id(data: Dict[str, Any], cmd: str) -> str:
 
 
 def _tool_response_failed(data: Dict[str, Any]) -> bool:
+    if data.get("hook_event_name") == "PostToolUseFailure" or data.get("is_interrupt") is True:
+        return True
+    err = data.get("error")
+    if isinstance(err, str) and err.strip():
+        return True
     resp = data.get("tool_response")
     if not isinstance(resp, dict):
         return False

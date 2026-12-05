@@ -289,8 +289,8 @@ class TestModuleMatrixAndBase(BaseInstallerTest):
             ("C0", ["--only", "none"], 0),
             ("C1", ["--only", "none", "--with-python-hooks"], 2),
             ("C2", ["--only", "verification", "--with-python-hooks"], 7),
-            ("C3", ["--only", "plan-engine", "--with-python-hooks"], 11),
-            ("C4", ["--with-python-hooks"], 16),
+            ("C3", ["--only", "plan-engine", "--with-python-hooks"], 12),
+            ("C4", ["--with-python-hooks"], 17),
         ]
         for label, flags, want in cases:
             with self.subTest(cfg=label):
