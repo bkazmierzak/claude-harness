@@ -1179,25 +1179,52 @@ def _expand_safe_vars_with_kinds(w: str, k: str, cwd: str) -> Tuple[str, str]:
     return "".join(out_w), "".join(out_k)
 
 
+def _has_disallowed_tilde(w: str, k: str) -> bool:
+    """True if an unquoted leading `~` is anything other than `~` or `~/...` (`~+`, `~-`, `~user`)."""
+    kinds = k or "u" * len(w)
+    if not w.startswith("~") or kinds[:1] != "u":
+        return False
+    return w != "~" and not w.startswith("~/")
+
+
+def _cli_token_has_disallowed_tilde(w: str, k: str) -> bool:
+    if _has_disallowed_tilde(w, k):
+        return True
+    if "=" in w:
+        eq = w.index("=")
+        return _has_disallowed_tilde(w[eq + 1:], k[eq + 1:] if len(k) == len(w) else "")
+    return False
+
+
 def _glob_or_brace_candidates(w: str, k: str, cwd: str) -> Optional[List[str]]:
     ew, ek = _expand_safe_vars_with_kinds(w, k, cwd)
     if not unquoted_chars(ew, ek, GLOB_META + EXTGLOB_META + "{}"):
         return [ew]
-    prefixes: List[Tuple[str, str]] = []
-    for idx, ch in enumerate(ew):
-        if ch == "/" and idx > 0 and unquoted_chars(ew[:idx], ek[:idx], GLOB_META + EXTGLOB_META + "{}"):
-            prefixes.append((ew[:idx], ek[:idx]))
-    prefixes.append((ew, ek))
+    try:
+        alts = brace_expand(ew, ek or "u" * len(ew))
+    except BraceLimit:
+        return None
     out: List[str] = []
-    for pw, pk in prefixes:
-        expanded = shell_words(pw, pk, cwd)
-        if expanded is None:
+    for aw, ak in alts:
+        if _has_disallowed_tilde(aw, ak):
             return None
-        out.extend(expanded)
+        prefixes: List[Tuple[str, str]] = []
+        if unquoted_chars(aw, ak, GLOB_META + EXTGLOB_META):
+            for idx, ch in enumerate(aw):
+                if ch == "/" and idx > 0 and unquoted_chars(aw[:idx], ak[:idx], GLOB_META + EXTGLOB_META):
+                    prefixes.append((aw[:idx], ak[:idx]))
+        prefixes.append((aw, ak))
+        for pw, pk in prefixes:
+            expanded = shell_words(pw, pk, cwd)
+            if expanded is None:
+                return None
+            out.extend(expanded)
     return out
 
 
 def _plumbing_arg_hits_protected(w: str, k: str, cwds: Sequence[str], state_dir: Optional[str]) -> bool:
+    if _has_disallowed_tilde(w, k):
+        return True
     if _token_mentions_verify_state(w, cwds, state_dir):
         return True
     if any(_mentions_protected(w, c, state_dir) for c in cwds):
@@ -1208,8 +1235,10 @@ def _plumbing_arg_hits_protected(w: str, k: str, cwds: Sequence[str], state_dir:
             if cands is None:
                 return True
             for cand in cands:
-                if _token_mentions_verify_state(cand, cwds, state_dir) or _mentions_protected(
-                    cand, c, state_dir
+                if (
+                    _has_disallowed_tilde(cand, "u" * len(cand))
+                    or _token_mentions_verify_state(cand, cwds, state_dir)
+                    or _mentions_protected(cand, c, state_dir)
                 ):
                     return True
     return False
@@ -1228,7 +1257,9 @@ def _cli_glob_hits_verify_state(w: str, k: str, cwds: Sequence[str], state_dir: 
             if cands is None:
                 return True
             for cand in cands:
-                if _token_mentions_verify_state(cand, cwds, state_dir):
+                if _has_disallowed_tilde(cand, "u" * len(cand)) or _token_mentions_verify_state(
+                    cand, cwds, state_dir
+                ):
                     return True
     return False
 
@@ -1400,6 +1431,8 @@ def ledger_cli_ticket_info(
                 for i, (w, k) in enumerate(zip(seg.argv, seg.argv_kinds)):
                     if i != script and _has_unsafe_cli_var(w, k):
                         return None, None, None
+                    if i != script and _cli_token_has_disallowed_tilde(w, k):
+                        return None, None, None
                     if _token_mentions_verify_state(w, cur_cwds, state_dir):
                         return None, None, None
                     if i != script and _cli_glob_hits_verify_state(w, k, cur_cwds, state_dir):
@@ -1425,11 +1458,13 @@ def ledger_cli_ticket_info(
                 if len(seg.argv) > 2:
                     return None, None, None
                 if len(seg.argv) == 1:
-                    cur_cwds = [home()]
+                    h_dir = os.path.realpath(home())
+                    if h_dir not in cur_cwds:
+                        cur_cwds.append(h_dir)
                 elif len(seg.argv) == 2:
                     arg = seg.argv[1]
                     arg_k = seg.argv_kinds[1] if len(seg.argv_kinds) > 1 else "u" * len(arg)
-                    if "[" in arg or _has_unsafe_cli_var(arg, arg_k):
+                    if arg == "-" or "[" in arg or _has_unsafe_cli_var(arg, arg_k):
                         return None, None, None
                     if _plumbing_arg_hits_protected(arg, arg_k, cur_cwds, state_dir):
                         return None, None, None
@@ -1651,129 +1686,23 @@ def _candidate_argvs(
     return combos
 
 
-def _shell_reads_stdin(argv: Sequence[str], unk: Sequence[bool]) -> bool:
-    if not argv or unk[0] or os.path.basename(argv[0]) not in SHELLS:
+def _text_has_cli_marker(text: str) -> bool:
+    return any(m in text for m in _CLI_MARKERS)
+
+
+def _is_direct_readonly_sanctioned_cli(argv: Sequence[str], unk: Sequence[bool]) -> bool:
+    if len(argv) >= 1 and unk[0]:
         return False
-    j, has_s = 1, False
-    while j < len(argv):
-        if unk[j]:
-            return False
-        x = argv[j]
-        if x == "-":
-            return True
-        if x in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file"):
-            j += 2
-            continue
-        if x == "--":
-            j += 1
-            break
-        if x.startswith("--"):
-            j += 1
-            continue
-        if len(x) > 1 and x[0] in "-+":
-            if x[0] == "-" and "c" in x[1:]:
-                return False
-            if x[0] == "-" and "s" in x[1:]:
-                has_s = True
-            j += 1
-            continue
-        break
-    return j >= len(argv) or has_s
-
-
-def _interpreter_reads_stdin(argv: Sequence[str], unk: Sequence[bool]) -> bool:
-    if not argv or unk[0]:
+    if len(argv) >= 2 and unk[1]:
         return False
-    name = os.path.basename(argv[0])
-    is_py = _PYTHON_RE.fullmatch(name) is not None
-    if name in SHELLS or not (is_py or name.rstrip("0123456789.") in INTERPRETERS):
+    kind = sanctioned(list(argv))
+    if kind is None:
         return False
-    flag = "c" if is_py else "e"
-    j = 1
-    while j < len(argv):
-        if unk[j]:
-            return False
-        x = argv[j]
-        if x == "-":
-            return True
-        if x == "--":
-            j += 1
-            break
-        if not x.startswith("-"):
-            return False
-        if x.startswith("--"):
-            j += 2 if is_py and x in _PY_VALUE_OPTS else 1
-            continue
-        if is_py:
-            handled_val = False
-            for li, ch in enumerate(x[1:]):
-                if ch in ("W", "X"):
-                    j += 1 if li + 1 < len(x[1:]) else 2
-                    handled_val = True
-                    break
-                if ch in ("c", "m"):
-                    return False
-            if not handled_val:
-                j += 1
-            continue
-        if flag in x[1:]:
-            return False
-        j += 1
-    return j >= len(argv)
-
-
-def _xargs_placeholders(argv: Sequence[str], unk: Sequence[bool], limit: int) -> Set[str]:
-    placeholders: Set[str] = {"{}"}
-    j = 0
-    while j < limit:
-        if unk[j]:
-            j += 1
-            continue
-        x = argv[j]
-        if x in ("-I", "-J"):
-            if j + 1 < limit and not unk[j + 1] and argv[j + 1]:
-                placeholders.add(argv[j + 1])
-            j += 2
-            continue
-        if x.startswith(("-I", "-J")) and len(x) > 2:
-            placeholders.add(x[2:])
-        elif x.startswith("-i") and len(x) > 2:
-            placeholders.add(x[2:])
-        elif x.startswith("--replace="):
-            val = x[len("--replace="):]
-            if val:
-                placeholders.add(val)
-        j += 1
-    return placeholders
-
-
-def _python_script_pos(argv: Sequence[str], unk: Sequence[bool], py_idx: int) -> Tuple[Optional[int], bool]:
-    j = py_idx + 1
-    while j < len(argv):
-        if unk[j]:
-            return j, False
-        x = argv[j]
-        if x == "--":
-            j += 1
-            return (j if j < len(argv) else None), False
-        if not x.startswith("-") or x == "-":
-            return j, False
-        if x.startswith("--"):
-            j += 2 if x in _PY_VALUE_OPTS else 1
-            continue
-        handled_val = False
-        for li, ch in enumerate(x[1:]):
-            if ch in ("W", "X"):
-                j += 1 if li + 1 < len(x[1:]) else 2
-                handled_val = True
-                break
-            if ch == "c":
-                return None, True
-            if ch == "m":
-                return (j + 1 if li + 1 == len(x[1:]) and j + 1 < len(argv) else j), False
-        if not handled_val:
-            j += 1
-    return None, False
+    if kind[0] == "ack":
+        return True
+    base0 = os.path.basename(argv[0])
+    script = 1 if (_PYTHON_RE.fullmatch(base0) or base0 in SHELLS) else 0
+    return not _cli_args_may_mutate(argv[script + 1:], unk[script + 1:], from_input=False)
 
 
 def _argv_invokes_mutating_cli(
@@ -1787,21 +1716,40 @@ def _argv_invokes_mutating_cli(
     argv, unk = _strip_cli_wrappers(argv, unk)
     if not argv:
         return False
+    if _is_direct_readonly_sanctioned_cli(argv, unk):
+        return False
     base = os.path.basename(argv[0]) if not unk[0] else ""
+    pos = _program_positions(argv)
+    if base not in DATA_ONLY_CMDS and has_cli_marker and any(
+        not unk[idx] and os.path.basename(argv[idx]) in _ARGS_FROM_INPUT for idx in pos
+    ):
+        return True
     if base not in DATA_ONLY_CMDS:
         for i in range(len(argv)):
             if unk[i]:
                 continue
             name = os.path.basename(argv[i])
-            code: Optional[str] = None
             if name == "eval":
                 if all(not u for u in unk[i + 1:]):
                     code = " ".join(argv[i + 1:])
-            elif name in SHELLS:
-                j, has_c = i + 1, False
+                    if depth < CHECK_BASH_MAX_DEPTH and _mentions_mutating_cli_text(
+                        code, cwds, state_dir, depth + 1, has_cli_marker
+                    ):
+                        return True
+                elif has_cli_marker:
+                    return True
+                continue
+            if name in SHELLS:
+                j = i + 1
+                saw_unk = False
+                has_c = False
+                c_code: Optional[str] = None
+                c_unk = False
                 while j < len(argv):
                     if unk[j]:
-                        break
+                        saw_unk = True
+                        j += 1
+                        continue
                     x = argv[j]
                     if x in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file"):
                         j += 2
@@ -1812,96 +1760,161 @@ def _argv_invokes_mutating_cli(
                     if x.startswith("--"):
                         j += 1
                         continue
+                    if len(x) > 1 and x[0] == "-" and "c" in x[1:]:
+                        has_c = True
+                        idx_c = x[1:].index("c") + 1
+                        inline = x[idx_c + 1:]
+                        if inline:
+                            c_code = inline
+                        elif j + 1 < len(argv):
+                            c_code = argv[j + 1]
+                            c_unk = unk[j + 1]
+                        break
                     if len(x) > 1 and x[0] in "-+":
-                        has_c = has_c or (x[0] == "-" and "c" in x[1:])
                         j += 1
                         continue
                     break
-                if has_c and j < len(argv) and not unk[j]:
-                    code = argv[j]
-            if code is not None and depth < CHECK_BASH_MAX_DEPTH:
-                if _mentions_mutating_cli_text(code, cwds, state_dir, depth + 1, has_cli_marker):
+                if has_c:
+                    if c_unk or c_code is None:
+                        if has_cli_marker:
+                            return True
+                    elif depth < CHECK_BASH_MAX_DEPTH and _mentions_mutating_cli_text(
+                        c_code, cwds, state_dir, depth + 1, has_cli_marker
+                    ):
+                        return True
+                if saw_unk and has_cli_marker:
                     return True
+                continue
+            is_py = _PYTHON_RE.fullmatch(name) is not None
             base_no_ver = name.rstrip("0123456789.")
-            if name not in SHELLS and (base_no_ver in INTERPRETERS or _PYTHON_RE.fullmatch(name)):
-                is_py = _PYTHON_RE.fullmatch(name) is not None
-                flag = "c" if is_py else "e"
+            if is_py:
                 j = i + 1
+                saw_unk = False
+                first_unk: Optional[int] = None
+                saw_c_or_m = False
                 while j < len(argv):
                     if unk[j]:
+                        saw_unk = True
+                        if first_unk is None:
+                            first_unk = j
                         j += 1
                         continue
                     x = argv[j]
-                    if x == "--" or not x.startswith("-"):
+                    if x == "--":
+                        j += 1
+                        break
+                    if not x.startswith("-"):
                         break
                     if x.startswith("--"):
-                        j += 2 if is_py and x in _PY_VALUE_OPTS else 1
+                        j += 2 if x in _PY_VALUE_OPTS else 1
                         continue
-                    if is_py:
-                        found_c = False
-                        step = 1
-                        for li, ch in enumerate(x[1:]):
-                            if ch in ("W", "X"):
-                                step = 1 if li + 1 < len(x[1:]) else 2
-                                break
-                            if ch == "m":
-                                step = 1
-                                break
-                            if ch == "c":
-                                inline = x[2 + li:]
-                                code_str = (
-                                    inline
-                                    if inline
-                                    else (argv[j + 1] if j + 1 < len(argv) and not unk[j + 1] else None)
-                                )
-                                if code_str is None and j + 1 < len(argv) and unk[j + 1] and has_cli_marker:
-                                    return True
-                                if code_str is not None and any(m in code_str for m in _CLI_MARKERS):
-                                    return True
-                                found_c = True
-                                break
-                        if found_c:
+                    found_cm = False
+                    step = 1
+                    for li, ch in enumerate(x[1:]):
+                        if ch in ("W", "X"):
+                            step = 1 if li + 1 < len(x[1:]) else 2
                             break
-                        j += step
-                        continue
-                    if flag in x[1:]:
-                        idx_flag = x[1:].index(flag) + 1
-                        inline = x[idx_flag + 1:]
-                        code_str = (
-                            inline
-                            if inline
-                            else (argv[j + 1] if j + 1 < len(argv) and not unk[j + 1] else None)
-                        )
-                        if code_str is None and j + 1 < len(argv) and unk[j + 1] and has_cli_marker:
-                            return True
-                        if code_str is not None and any(m in code_str for m in _CLI_MARKERS):
-                            return True
+                        if ch == "m":
+                            saw_c_or_m = True
+                            after_m = x[2 + li:]
+                            if after_m:
+                                if after_m in ("plan_engine", "plan_engine.cli") and _cli_args_may_mutate(
+                                    argv[j + 1:], unk[j + 1:], from_input=False
+                                ):
+                                    return True
+                            elif j + 1 < len(argv):
+                                if unk[j + 1] and has_cli_marker:
+                                    return True
+                                if argv[j + 1] in ("plan_engine", "plan_engine.cli") and _cli_args_may_mutate(
+                                    argv[j + 2:], unk[j + 2:], from_input=False
+                                ):
+                                    return True
+                            found_cm = True
+                            break
+                        if ch == "c":
+                            saw_c_or_m = True
+                            inline = x[2 + li:]
+                            code_str = (
+                                inline
+                                if inline
+                                else (argv[j + 1] if j + 1 < len(argv) and not unk[j + 1] else None)
+                            )
+                            if code_str is None and j + 1 < len(argv) and unk[j + 1] and has_cli_marker:
+                                return True
+                            if code_str is not None and _text_has_cli_marker(code_str):
+                                return True
+                            if any(
+                                (unk[m] and has_cli_marker)
+                                or (not unk[m] and _text_has_cli_marker(argv[m]))
+                                for m in range(j + 1, len(argv))
+                            ):
+                                return True
+                            found_cm = True
+                            break
+                    if found_cm:
                         break
-                    j += 1
+                    j += step
+                if saw_unk and not saw_c_or_m and has_cli_marker and first_unk is not None:
+                    rest_a = argv[first_unk + 1:]
+                    rest_u = unk[first_unk + 1:]
+                    if not rest_a:
+                        return True
+                    for k in range(first_unk + 1, len(argv)):
+                        if unk[k]:
+                            if k == first_unk + 1 and _cli_args_may_mutate(argv[k + 1:], unk[k + 1:]):
+                                return True
+                            continue
+                        if _is_cli_target_word(argv[k], cwds):
+                            if _cli_args_may_mutate(argv[k + 1:], unk[k + 1:]):
+                                return True
+                        elif _text_has_cli_marker(argv[k]):
+                            return True
+                    if _cli_args_may_mutate(rest_a, rest_u, from_input=False):
+                        return True
+                continue
+            if base_no_ver in INTERPRETERS:
+                has_inline_flag = False
+                saw_unk = False
+                k = i + 1
+                while k < len(argv):
+                    if unk[k]:
+                        saw_unk = True
+                        k += 1
+                        continue
+                    xk = argv[k]
+                    if (
+                        xk in ("--eval", "--print")
+                        or xk.startswith(("--eval=", "--print="))
+                        or (
+                            xk.startswith("-")
+                            and not xk.startswith("--")
+                            and any(f in xk[1:] for f in ("e", "E", "p"))
+                        )
+                    ):
+                        has_inline_flag = True
+                        break
+                    if xk == "--" or not xk.startswith("-"):
+                        if not saw_unk and k == i + 1:
+                            break
+                        k += 1
+                        continue
+                    k += 1
+                if saw_unk and has_cli_marker:
+                    return True
+                if has_inline_flag and any(
+                    (unk[m] and has_cli_marker) or (not unk[m] and _text_has_cli_marker(argv[m]))
+                    for m in range(i + 1, len(argv))
+                ):
+                    return True
 
-    pos = _program_positions(argv)
-    from_input = any(not unk[idx] and os.path.basename(argv[idx]) in _ARGS_FROM_INPUT for idx in pos)
-    if from_input and has_cli_marker:
-        for p in pos:
-            if not unk[p] and _PYTHON_RE.fullmatch(os.path.basename(argv[p])) is not None:
-                placeholders = _xargs_placeholders(argv, unk, p)
-                s_idx, is_inline = _python_script_pos(argv, unk, p)
-                if not is_inline:
-                    if s_idx is None:
-                        return True
-                    if unk[s_idx] or any(ph in argv[s_idx] for ph in placeholders):
-                        return True
     for idx in pos:
+        if unk[idx]:
+            continue
         w = argv[idx]
         has_py = any(
             not unk[j] and _PYTHON_RE.fullmatch(os.path.basename(argv[j])) is not None
             for j in range(idx)
         )
-        if unk[idx]:
-            if has_cli_marker and (has_py or from_input):
-                if _cli_args_may_mutate(argv[idx + 1:], unk[idx + 1:], from_input=from_input):
-                    return True
-            continue
         m_mod: Optional[str] = None
         if has_py and w.startswith("-") and not w.startswith("--") and "m" in w[1:]:
             _before, _sep, after_m = w[1:].partition("m")
@@ -1917,7 +1930,7 @@ def _argv_invokes_mutating_cli(
             and w in ("plan_engine", "plan_engine.cli")
         ) or (m_mod is not None)
         if is_mod or _is_cli_target_word(w, cwds):
-            if _cli_args_may_mutate(argv[idx + 1:], unk[idx + 1:], from_input=from_input):
+            if _cli_args_may_mutate(argv[idx + 1:], unk[idx + 1:], from_input=False):
                 return True
     return False
 
@@ -1931,7 +1944,7 @@ def _mentions_mutating_cli_text(
 ) -> bool:
     if not isinstance(cmd, str) or not cmd.strip() or "\0" in cmd:
         return False
-    has_cli_marker = parent_has_marker or any(m in cmd for m in _CLI_MARKERS)
+    has_cli_marker = parent_has_marker or _text_has_cli_marker(cmd)
     text = cmd
     if any(m in cmd for m in ("$(", "`", "<(", ">(")):
         try:
@@ -1968,17 +1981,51 @@ def _mentions_mutating_cli_text(
                 ):
                     return True
                 stripped, stripped_unk = _strip_cli_wrappers(argv, unk)
-                if lexed.heredocs and depth < CHECK_BASH_MAX_DEPTH:
-                    if _shell_reads_stdin(stripped, stripped_unk):
+                if not stripped or stripped_unk[0] or _is_direct_readonly_sanctioned_cli(stripped, stripped_unk):
+                    continue
+                s_base = os.path.basename(stripped[0])
+                is_sh = s_base in SHELLS
+                is_interp = not is_sh and (
+                    _PYTHON_RE.fullmatch(s_base) is not None or s_base.rstrip("0123456789.") in INTERPRETERS
+                )
+                if not (is_sh or is_interp):
+                    continue
+                if lexed.heredocs:
+                    if depth >= CHECK_BASH_MAX_DEPTH:
+                        if has_cli_marker:
+                            return True
+                    else:
                         for _d, _q, body in lexed.heredocs:
-                            if _mentions_mutating_cli_text(
-                                body, seg_cwds, state_dir, depth + 1, has_cli_marker
+                            if is_sh:
+                                if _mentions_mutating_cli_text(
+                                    body, seg_cwds, state_dir, depth + 1, has_cli_marker
+                                ):
+                                    return True
+                            elif _text_has_cli_marker(body):
+                                return True
+                for (op, target), rk in zip(seg.redirects, seg.redirect_kinds):
+                    if op != "<<<":
+                        continue
+                    if SUBST_WORD in target:
+                        if has_cli_marker:
+                            return True
+                        continue
+                    exp = _param_expand(target, rk or "u" * len(target), env, seg_cwds)
+                    if exp is None:
+                        if has_cli_marker:
+                            return True
+                        continue
+                    for tv, _tk in exp:
+                        if is_sh:
+                            if depth >= CHECK_BASH_MAX_DEPTH:
+                                if has_cli_marker:
+                                    return True
+                            elif _mentions_mutating_cli_text(
+                                tv, seg_cwds, state_dir, depth + 1, has_cli_marker
                             ):
                                 return True
-                    elif _interpreter_reads_stdin(stripped, stripped_unk):
-                        for _d, _q, body in lexed.heredocs:
-                            if any(m in body for m in _CLI_MARKERS):
-                                return True
+                        elif _text_has_cli_marker(tv):
+                            return True
     return False
 
 
