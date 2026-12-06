@@ -159,6 +159,11 @@ BIN_DIR="${BIN_DIR//\\//}"
 BIN_DIR="${BIN_DIR%/}"
 TMP_PARENT="${CLAUDE_HARNESS_TMP:-${BOOTSTRAP_TMP:-${TMPDIR:-${TEMP:-${TMP:-/tmp}}}}}"
 TMP_PARENT="${TMP_PARENT//\\//}"
+if command -v cygpath >/dev/null 2>&1; then
+  case "$TMP_PARENT" in
+    [A-Za-z]:/*) TMP_PARENT=$(cygpath -u "$TMP_PARENT" 2>/dev/null || printf '%s' "$TMP_PARENT") ;;
+  esac
+fi
 TMP_PARENT="${TMP_PARENT%/}"
 CLAUDE_DIR="${CLAUDE_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}}"
 CLAUDE_DIR="${CLAUDE_DIR//\\//}"
@@ -218,7 +223,7 @@ else
         || refuse "failed to download release tarball from $TARBALL_URL"
     fi
     mkdir -p "$WORK/extract"
-    tar -xzf "$TGZ" -C "$WORK/extract" || refuse "failed to extract tarball"
+    tar -xz -C "$WORK/extract" <"$TGZ" || refuse "failed to extract tarball"
     if [ -f "$WORK/extract/core/harden.py" ]; then
       SRC_ROOT="$WORK/extract"
     else

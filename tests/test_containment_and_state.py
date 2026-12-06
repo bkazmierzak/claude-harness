@@ -293,9 +293,9 @@ class TestHarnessContain(unittest.TestCase):
             k, v = wt_cmd[j + 1].split("=", 1)
             wt_params[k] = v
             j += 2
-        wt_dw = {v for k, v in wt_params.items() if k.startswith("DW")}
-        self.assertIn(os.path.realpath(str(common_dir / "config")), wt_dw)
-        self.assertIn(os.path.realpath(str(common_dir / "hooks")), wt_dw)
+        wt_dw = {_norm_sbpl_val(v) for k, v in wt_params.items() if k.startswith("DW")}
+        self.assertIn(_norm_sbpl_val(os.path.realpath(str(common_dir / "config"))), wt_dw)
+        self.assertIn(_norm_sbpl_val(os.path.realpath(str(common_dir / "hooks"))), wt_dw)
 
     def test_linux_bwrap_argv_and_inherit_and_unavailable(self) -> None:
         (self.home / ".netrc").write_text("machine example\n", encoding="utf-8")

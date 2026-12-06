@@ -417,7 +417,18 @@ class TestInstallScriptV03(BaseInstallerTest):
     def test_local_checkout_install_is_non_mutating_to_claude_dir_and_path_hint(self) -> None:
         res_hint = self.run_cmd(["bash", str(INSTALL_SH)], env=self.base_env(include_bin_dir=False))
         self.assertEqual(res_hint.returncode, 0, res_hint.stdout + res_hint.stderr)
-        self.assertIn(f'export PATH="{self.bin_dir.as_posix()}:$PATH"', res_hint.stdout)
+        if sys.platform == "win32":
+            import re
+
+            m_hint = re.search(r'export PATH="([^"]+):\$PATH"', res_hint.stdout)
+            self.assertIsNotNone(m_hint, res_hint.stdout)
+            assert m_hint is not None
+            self.assertEqual(
+                _harness_platform.path_key_str(m_hint.group(1)),
+                _harness_platform.path_key_str(str(self.bin_dir)),
+            )
+        else:
+            self.assertIn(f'export PATH="{self.bin_dir.as_posix()}:$PATH"', res_hint.stdout)
         self.assertTrue((self.bin_dir / "claude-harness").is_file())
         self.assertTrue(os.access(self.bin_dir / "claude-harness", os.X_OK))
         self.assertTrue((self.share_dir / "core" / "harden.py").is_file())
