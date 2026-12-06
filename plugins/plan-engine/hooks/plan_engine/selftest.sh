@@ -126,7 +126,7 @@ PC_REPOS=()  # T8 throwaway repos and their project keys
 PC_KEYS=()
 
 key_of() { run_cli resolve-dir --cwd "$1" | run_py -c 'import json,sys;d=json.load(sys.stdin);print(d["project_key"]+"\t"+d["state_dir"]+"\t"+d["plan_home"])'; }
-canon_py_path() { run_py -c 'import os,sys; print(os.path.realpath(sys.argv[1]).replace("\\","/"))' "$1"; }
+canon_py_path() { run_py -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$1"; }
 fhash() { run_py -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$1"; }
 
 cleanup() {
@@ -238,7 +238,9 @@ for a in sys.argv[1:]:
         d[k] = v
 print(json.dumps(d))' "$@"
 }
-edit_json()  { mk cwd="$1" tool_name=Edit "tool_input:={\"file_path\": \"$2\"}" ${3:+agent_type=$3}; }
+edit_json()  { run_py -c 'import json,sys; d={"cwd":sys.argv[1],"tool_name":"Edit","tool_input":{"file_path":sys.argv[2]}}
+if len(sys.argv)>3: d["agent_type"]=sys.argv[3]
+print(json.dumps(d))' "$@"; }
 bash_json()  { run_py -c 'import json,sys; d={"cwd":sys.argv[1],"tool_name":"Bash","tool_input":{"command":sys.argv[2]}}
 if len(sys.argv)>3: d["agent_type"]=sys.argv[3]
 print(json.dumps(d))' "$@"; }
@@ -247,7 +249,7 @@ import json, sys
 recs = [json.loads(l) for l in open(sys.argv[1], encoding="utf-8") if l.strip()]
 m = [r for r in recs if r.get("type") == sys.argv[2]]
 print(json.dumps(m[-1] if m else {}))' "$STATE_A/progress-log.jsonl" "$1"; }
-jget() { run_py -c 'import json,sys; v=json.load(sys.stdin if sys.argv[1] in ("-", "/dev/stdin") else open(sys.argv[1], encoding="utf-8"))
+jget() { run_py -c 'import json,sys; v=json.load(sys.stdin if sys.argv[1] in ("-", "/dev/stdin", "/proc/self/fd/0") else open(sys.argv[1], encoding="utf-8"))
 for k in sys.argv[2:]: v=v[int(k)] if isinstance(v,list) else v[k]
 print(v if not isinstance(v,(list,dict)) else json.dumps(v))' "$@"; }
 
@@ -851,7 +853,7 @@ cat >"$EV_SPEC" <<EOF
 EOF
 EV_SRC=$(cd "$EV_SCRATCH" && CLAUDE_PLAN_STATE_HOME="$EV_HOME" run_cli init --spec "$EV_SPEC" >/dev/null \
   && CLAUDE_PLAN_STATE_HOME="$EV_HOME" run_cli transition-phase P1 --status in_progress >/dev/null \
-  && CLAUDE_PLAN_STATE_HOME="$EV_HOME" run_cli resolve-dir | jget /dev/stdin state_dir)
+  && CLAUDE_PLAN_STATE_HOME="$EV_HOME" run_cli resolve-dir | jget - state_dir)
 rm -f "$EV_SPEC"
 mkdir -p "$EV/.claude/plan-state"
 for f in plan-ledger.json .ledger-digest .ledger.last-good.json; do cp "$EV_SRC/$f" "$EV/.claude/plan-state/$f" || break; done
@@ -862,7 +864,7 @@ git -C "$EV" add -A && git -C "$EV" commit -qm "ship plan state"
   && [ "$(jget "$EV/.claude/plan-state/plan-ledger.json" phases 0 status)" = in_progress ]
 check 9.1 "repo commits a valid .claude/plan-state made by init + transition-phase under another state home" $?
 EV_PY=$(canon_py_path "$EV")
-EV_SHIPPED="$EV_PY/.claude/plan-state"
+EV_SHIPPED=$(canon_py_path "$EV/.claude/plan-state")
 PLAN_HOME_PY=$(canon_py_path "$PLAN_HOME")
 PC_KEYS+=("$(key_of "$EV" 2>/dev/null | cut -f1)")
 (cd "$EV" && run_cli run-checks >/dev/null 2>"$ERRF"); RC=$?; ERR=$(cat "$ERRF")
@@ -873,18 +875,18 @@ check 9.2 "run-checks in that repo exits non-zero and runs none of the shipped c
   && [[ $ERR == *"no plan ledger for $EV_PY"* ]]
 check 9.3 "status exits non-zero; stderr first names the ignored dir, then today's no-ledger message" $?
 EV_RD=$(cd "$EV" && run_cli resolve-dir 2>"$ERRF"); RC=$?; ERR=$(cat "$ERRF")
-[ "$RC" = 0 ] && [ "$(printf '%s' "$EV_RD" | jget /dev/stdin plan_present)" = False ] \
-  && [ "$(printf '%s' "$EV_RD" | jget /dev/stdin ignored_repo_state)" = "$EV_SHIPPED" ] \
-  && [ "$(printf '%s' "$EV_RD" | jget /dev/stdin state_dir)" != "$EV_SHIPPED" ] \
+[ "$RC" = 0 ] && [ "$(printf '%s' "$EV_RD" | jget - plan_present)" = False ] \
+  && [ "$(printf '%s' "$EV_RD" | jget - ignored_repo_state)" = "$EV_SHIPPED" ] \
+  && [ "$(printf '%s' "$EV_RD" | jget - state_dir)" != "$EV_SHIPPED" ] \
   && [[ $ERR == "plan-engine: ignored $EV_SHIPPED:"* ]]
 check 9.4 "resolve-dir: plan_present false, ignored_repo_state names the shipped dir, warning on stderr" $?
 EV_WRITE=$(mk cwd="$EV" tool_name=Write "tool_input:={\"file_path\": \"$EV/src/new.py\", \"content\": \"y = 2\\n\"}")
 expect 9.5 0 pre-tool-scope-and-integrity.sh "$EV_WRITE" "Write in the repo with shipped state (no active plan)"
-[ "$(jget /dev/stdin tool_name <<<"$EV_WRITE")" = Write ] && [ -z "$OUT" ]
+[ "$(jget - tool_name <<<"$EV_WRITE")" = Write ] && [ -z "$OUT" ]
 check 9.5b "the Write payload is well-formed and the hook stays silent (no plan active)" $?
 [ ! -e "$EV_CANARY" ] && [ ! -e "$PLAN_HOME/projects/${PC_KEYS[${#PC_KEYS[@]}-1]}/plan-ledger.json" ]
 check 9.6 "nothing ran and no ledger appeared under the selftest's state home" $?
-(cd "$A" && run_cli resolve-dir 2>"$ERRF" | jget /dev/stdin ignored_repo_state) | grep -qx None && [ ! -s "$ERRF" ]
+(cd "$A" && run_cli resolve-dir 2>"$ERRF" | jget - ignored_repo_state) | grep -qx None && [ ! -s "$ERRF" ]
 check 9.7 "repo without shipped state: ignored_repo_state null and no warning" $?
 
 echo "== T10 group3 check cache, CV deferral & claim classifier (F-094, X-006, F-025)"
@@ -1064,7 +1066,7 @@ EOF
 (cd "$G5" && run_cli init --spec "$G5_SPEC" >/dev/null && run_cli transition-phase P1 --status in_progress >/dev/null \
   && run_cli mark-criterion P1-AC1 >/dev/null && run_cli transition-phase P1 --status awaiting_verification >/dev/null)
 rm -f "$G5_SPEC"
-G5_STATE=$(cd "$G5" && run_cli resolve-dir | jget /dev/stdin state_dir)
+G5_STATE=$(cd "$G5" && run_cli resolve-dir | jget - state_dir)
 G5_KEY=$(key_of "$G5" 2>/dev/null | cut -f1)
 PC_KEYS+=("$G5_KEY")
 printf '{"phase_id":"P1","verdict":"PASS","discrepancy_type":"NONE","reconstruction":"g5"}' | (cd "$G5" && run_cli record-verdict >/dev/null)
@@ -1086,7 +1088,7 @@ cat >"$G6_SPEC" <<'EOF'
 EOF
 (cd "$G6" && run_cli init --spec "$G6_SPEC" >/dev/null && run_cli transition-phase P1 --status in_progress >/dev/null)
 rm -f "$G6_SPEC"
-G6_STATE=$(cd "$G6" && run_cli resolve-dir | jget /dev/stdin state_dir)
+G6_STATE=$(cd "$G6" && run_cli resolve-dir | jget - state_dir)
 PC_KEYS+=("$(key_of "$G6" 2>/dev/null | cut -f1)")
 F029_PAYLOAD="{\"tool_input\":{\"cwd\":\"$T\",\"file_path\":\"$G6/README.md\"},\"tool_name\":\"Edit\",\"cwd\":\"$G6\"}"
 expect 12.2 2 pre-tool-scope-and-integrity.sh "$F029_PAYLOAD" "F-029 nested tool_input.cwd does not bypass scope lock"
