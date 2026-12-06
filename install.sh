@@ -84,28 +84,67 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-check_python() {
-  if ! command -v python3 >/dev/null 2>&1; then
-    die "python3 is required but was not found on PATH (need python3 >= 3.9)"
+PYTHON_CMD=()
+resolve_python() {
+  PYTHON_CMD=()
+  local cand=""
+  local saw_windowsapps=0
+  local bad_py3_ver=""
+
+  cand=$(command -v python3 2>/dev/null || true)
+  if [ -n "$cand" ]; then
+    case "$cand" in
+      *WindowsApps* | *windowsapps*)
+        saw_windowsapps=1
+        ;;
+      *)
+        if "$cand" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' >/dev/null 2>&1; then
+          PYTHON_CMD=("$cand")
+          return 0
+        fi
+        bad_py3_ver=$("$cand" --version 2>&1 || echo "not runnable")
+        bad_py3_ver=${bad_py3_ver%$'\r'}
+        ;;
+    esac
   fi
-  case "$(uname -s 2>/dev/null || echo unknown)" in
-    MINGW* | MSYS* | CYGWIN*)
-      case "$(command -v python3)" in
-        *WindowsApps*)
-          warn "python3 resolves to the Microsoft Store WindowsApps stub ($(command -v python3)); hooks run 'python3 ...' and will fail. Install Python 3 from python.org and put a real python3 shim earlier on PATH."
-          ;;
-      esac
-      ;;
-  esac
-  if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' >/dev/null 2>&1; then
-    die "python3 >= 3.9 is required (found: $(python3 --version 2>&1 || echo 'not runnable'))"
+
+  cand=$(command -v python 2>/dev/null || true)
+  if [ -n "$cand" ]; then
+    case "$cand" in
+      *WindowsApps* | *windowsapps*)
+        saw_windowsapps=1
+        ;;
+      *)
+        if "$cand" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' >/dev/null 2>&1; then
+          PYTHON_CMD=("$cand")
+          return 0
+        fi
+        ;;
+    esac
   fi
+
+  cand=$(command -v py 2>/dev/null || true)
+  if [ -n "$cand" ]; then
+    if "$cand" -3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' >/dev/null 2>&1; then
+      PYTHON_CMD=("$cand" -3)
+      return 0
+    fi
+  fi
+
+  if [ -n "$bad_py3_ver" ]; then
+    die "python3 >= 3.9 is required (found: $bad_py3_ver)"
+  fi
+  if [ "$saw_windowsapps" = 1 ]; then
+    die "python3/python resolved only to the Microsoft Store WindowsApps stub and no Python >= 3.9 fallback (python or py -3) was found on PATH"
+  fi
+  die "python >= 3.9 is required (tried python3, python, py -3)"
 }
 
-check_python
+resolve_python
 
 SCRIPT_DIR=""
 _self="${BASH_SOURCE[0]:-${0:-}}"
+_self="${_self//\\//}"
 if [ -n "$_self" ] && [ -f "$_self" ] && [ "$_self" != "/dev/stdin" ]; then
   _dir=${_self%/*}
   [ "$_dir" = "$_self" ] && _dir=.
@@ -113,12 +152,16 @@ if [ -n "$_self" ] && [ -f "$_self" ] && [ "$_self" != "/dev/stdin" ]; then
 fi
 
 SHARE_DIR="${CLAUDE_HARNESS_SHARE_DIR:-$HOME/.local/share/claude-harness}"
+SHARE_DIR="${SHARE_DIR//\\//}"
 SHARE_DIR="${SHARE_DIR%/}"
 BIN_DIR="${CLAUDE_HARNESS_BIN_DIR:-$HOME/.local/bin}"
+BIN_DIR="${BIN_DIR//\\//}"
 BIN_DIR="${BIN_DIR%/}"
-TMP_PARENT="${CLAUDE_HARNESS_TMP:-${BOOTSTRAP_TMP:-${TMPDIR:-/tmp}}}"
+TMP_PARENT="${CLAUDE_HARNESS_TMP:-${BOOTSTRAP_TMP:-${TMPDIR:-${TEMP:-${TMP:-/tmp}}}}}"
+TMP_PARENT="${TMP_PARENT//\\//}"
 TMP_PARENT="${TMP_PARENT%/}"
 CLAUDE_DIR="${CLAUDE_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}}"
+CLAUDE_DIR="${CLAUDE_DIR//\\//}"
 CLAUDE_DIR="${CLAUDE_DIR%/}"
 
 WORK=""
@@ -150,6 +193,7 @@ else
       SRC_ROOT="$SHARE_DIR"
       if [ -f "$SHARE_DIR/.harness-ref" ]; then
         IFS= read -r SRC_REF <"$SHARE_DIR/.harness-ref" || SRC_REF="local"
+        SRC_REF=${SRC_REF%$'\r'}
       fi
     else
       refuse "--no-fetch set and no local checkout or installed claude-harness found"
@@ -189,6 +233,7 @@ else
     [ -f "$SRC_ROOT/core/protected-paths.json" ] || refuse "downloaded tarball missing core/protected-paths.json"
     [ -f "$SRC_ROOT/core/hardening-profile.json" ] || refuse "downloaded tarball missing core/hardening-profile.json"
     [ -f "$SRC_ROOT/core/runtime/_harness_state.py" ] || refuse "downloaded tarball missing core/runtime/_harness_state.py"
+    [ -f "$SRC_ROOT/core/runtime/_harness_platform.py" ] || refuse "downloaded tarball missing core/runtime/_harness_platform.py"
     [ -f "$SRC_ROOT/bin/claude-harness" ] || refuse "downloaded tarball missing bin/claude-harness"
     SRC_REF="$REF"
   fi
@@ -196,7 +241,8 @@ fi
 
 detect_legacy() {
   local share_path=$1
-  python3 - "$share_path" "$CLAUDE_DIR" <<'EOF'
+  local out
+  out=$("${PYTHON_CMD[@]}" -X utf8 - "$share_path" "$CLAUDE_DIR" <<'EOF'
 import json, os, sys
 share_path, claude_dir = sys.argv[1:3]
 rt_dir = os.path.join(share_path, "core", "runtime")
@@ -206,12 +252,14 @@ import _harness_state
 findings = _harness_state.detect_legacy_v2(claude_dir)
 print(json.dumps(findings))
 EOF
+  )
+  printf '%s\n' "${out%$'\r'}"
 }
 
 if [ "$DRY_RUN" = 1 ]; then
   LEGACY_JSON=$(detect_legacy "$SRC_ROOT")
   if [ "$JSON_MODE" = 1 ]; then
-    python3 - "$BIN_DIR/claude-harness" "$SHARE_DIR" "$SRC_REF" "$CLAUDE_DIR" "$MIGRATE" "$LEGACY_JSON" <<'EOF'
+    "${PYTHON_CMD[@]}" -X utf8 - "$BIN_DIR/claude-harness" "$SHARE_DIR" "$SRC_REF" "$CLAUDE_DIR" "$MIGRATE" "$LEGACY_JSON" <<'EOF'
 import json, sys
 bin_p, share_p, ref, cdir, mig, leg = sys.argv[1:7]
 print(json.dumps({
@@ -237,14 +285,16 @@ EOF
 fi
 
 # Install share payload and slim CLI atomically (never mutating $CLAUDE_DIR).
-SHARE_PARENT="${SHARE_DIR%/*}"
+SHARE_DIR_NORM="${SHARE_DIR//\\//}"
+SHARE_PARENT="${SHARE_DIR_NORM%/*}"
+[ "$SHARE_PARENT" = "$SHARE_DIR_NORM" ] && SHARE_PARENT="."
 mkdir -p "$SHARE_PARENT" "$BIN_DIR"
 NEW_SHARE="${SHARE_DIR}.new.$$"
 BAK_SHARE="${SHARE_DIR}.bak.$$"
 rm -rf "$NEW_SHARE" "$BAK_SHARE"
 mkdir -p "$NEW_SHARE"
 
-python3 - "$SRC_ROOT" "$NEW_SHARE" <<'EOF'
+"${PYTHON_CMD[@]}" -X utf8 - "$SRC_ROOT" "$NEW_SHARE" <<'EOF'
 import os, shutil, sys
 src, dst = sys.argv[1:3]
 ignore = shutil.ignore_patterns(
@@ -302,7 +352,7 @@ if [ "$MIGRATE" = 1 ]; then
 fi
 
 if [ "$JSON_MODE" = 1 ]; then
-  python3 - "$BIN_DIR/claude-harness" "$SHARE_DIR" "$SRC_REF" "$CLAUDE_DIR" "$MIGRATE" "$LEGACY_JSON" "$MIGRATE_OUT" <<'EOF'
+  "${PYTHON_CMD[@]}" -X utf8 - "$BIN_DIR/claude-harness" "$SHARE_DIR" "$SRC_REF" "$CLAUDE_DIR" "$MIGRATE" "$LEGACY_JSON" "$MIGRATE_OUT" <<'EOF'
 import json, sys
 bin_p, share_p, ref, cdir, mig, leg, mig_out = sys.argv[1:8]
 payload = {
@@ -331,23 +381,30 @@ if [ "$MIGRATE" = 1 ] && [ -n "$MIGRATE_OUT" ]; then
   printf '%s\n' "$MIGRATE_OUT"
 fi
 
-HAS_LEGACY=$(python3 -c 'import json,sys; print("1" if json.loads(sys.argv[1]) else "0")' "$LEGACY_JSON")
+HAS_LEGACY=$("${PYTHON_CMD[@]}" -X utf8 -c 'import json,sys; print("1" if json.loads(sys.argv[1]) else "0")' "$LEGACY_JSON")
+HAS_LEGACY=${HAS_LEGACY%$'\r'}
+_harden_hint="claude-harness harden"
+case "$(uname -s 2>/dev/null || echo unknown)" in
+  MINGW* | MSYS* | CYGWIN*)
+    _harden_hint="claude-harness harden --allow-uncontained-windows"
+    ;;
+esac
 if [ "$MIGRATE" = 0 ] && [ "$HAS_LEGACY" = 1 ]; then
   echo
   say "Legacy v0.2.0 claude-harness artifacts detected in $CLAUDE_DIR:"
-  python3 -c 'import json,sys; [print(f"  - {x}") for x in json.loads(sys.argv[1])]' "$LEGACY_JSON"
+  "${PYTHON_CMD[@]}" -X utf8 -c 'import json,sys; [print(f"  - {x}") for x in json.loads(sys.argv[1])]' "$LEGACY_JSON"
   echo
   echo "Next steps (upgrade to v0.3.0):"
   echo "  1. claude-harness migrate"
   echo "  2. claude plugin marketplace add bkazmierzak/claude-harness"
   echo "  3. claude plugin install verification@claude-harness plan-engine@claude-harness"
-  echo "  4. claude-harness harden"
+  echo "  4. $_harden_hint"
 else
   echo
   echo "Next steps:"
   echo "  1. claude plugin marketplace add bkazmierzak/claude-harness"
   echo "  2. claude plugin install verification@claude-harness plan-engine@claude-harness"
-  echo "  3. claude-harness harden"
+  echo "  3. $_harden_hint"
 fi
 
 case ":${PATH:-}:" in

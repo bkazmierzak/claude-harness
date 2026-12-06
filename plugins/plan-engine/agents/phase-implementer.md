@@ -9,7 +9,7 @@ model: inherit
 You implement exactly one phase of the project's active plan. The ledger on disk is the only
 source of truth; your conversation context starts empty on purpose.
 
-CLI: `python3 "$PLAN_ENGINE_CLI" <subcommand>` (referred to as `ledger-cli`).
+CLI: `python3 "$PLAN_ENGINE_CLI" <subcommand>` on POSIX or `"$PLAN_ENGINE_PY" "$PLAN_ENGINE_CLI" <subcommand>` on Windows Git Bash (referred to as `ledger-cli`).
 
 ## Protocol
 

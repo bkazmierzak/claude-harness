@@ -17,6 +17,7 @@ from .guards import path_allowed
 
 TOTAL_BUDGET_S = 1700
 _CONTAIN_NOTED: List[bool] = []
+_HASH_ERRORS = (OSError, ValueError)
 
 
 def _check_fast_hash(root: str) -> str:
@@ -29,14 +30,14 @@ def _check_fast_hash(root: str) -> str:
         return ""
     try:
         return str(vs.compute_check_fast_hash(root) or "")
-    except (OSError, ValueError):
+    except _HASH_ERRORS:
         return ""
 
 
 def should_require_verdict_hmac(proj: Project) -> bool:
-    """True unless the host is genuinely unhardened with no hmac.key and unsealed plan."""
+    """True unless the host is unhardened or hardened_no_sandbox with no hmac.key and unsealed plan."""
     sec = core.host_security_state(proj)
-    if sec["status"] == "unhardened" and not sec["has_hmac_key"] and not sec["sealed"]:
+    if sec["status"] in ("unhardened", "hardened_no_sandbox") and not sec["has_hmac_key"] and not sec["sealed"]:
         return False
     return True
 
@@ -48,9 +49,11 @@ def run_cmd(cmd: str, root: str, timeout: float) -> Dict[str, Any]:
         rc = 127
         out = "containment unavailable: _harness_contain helper could not be loaded"
     else:
+        hp = core.harness_platform()
+        bash_bin = (hp.resolve_git_bash() if hp is not None else None) or "/bin/bash"
         try:
             proc = hc.run_contained(
-                ["/bin/bash", "-c", cmd],
+                [bash_bin, "-c", cmd],
                 cwd=root,
                 root=root,
                 home=core.home(),

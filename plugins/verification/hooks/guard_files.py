@@ -17,6 +17,7 @@ from __future__ import annotations
 import fnmatch
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import NoReturn
@@ -29,7 +30,12 @@ if _HOOK_DIR not in sys.path:
     sys.path.insert(0, _HOOK_DIR)
 
 import _harness_contain  # noqa: E402
+import _harness_platform  # noqa: E402
 import _verify_state  # noqa: E402
+
+_harness_platform.configure_stdio()
+
+_WIN_ABS_RE = re.compile(r"^[A-Za-z]:/")
 
 OWNED = "is verification infrastructure and is human-owned; ask the user to change it."
 OPTIN_FILES = {
@@ -75,11 +81,16 @@ OPTIN_FILES_CF = frozenset(p.casefold() for p in OPTIN_FILES)
 OPTIN_DIRS_CF = tuple(p.casefold() for p in OPTIN_DIRS)
 
 
+def _is_abs_norm(path: str) -> bool:
+    return path.startswith("/") or bool(_WIN_ABS_RE.match(path))
+
+
 def _expand_home_tilde(path: str, home: str) -> str:
+    norm_home = home.replace("\\", "/").rstrip("/") or "/"
     if path == "~":
-        return home.rstrip("/") or "/"
+        return norm_home
     if path.startswith("~/"):
-        return (home.rstrip("/") or "") + "/" + path[2:]
+        return ("" if norm_home == "/" else norm_home) + "/" + path[2:]
     return path
 
 
@@ -122,7 +133,7 @@ def _protected_plugin_roots(home: str) -> list[str]:
     out: list[str] = []
     seen: set[str] = set()
     for r in roots:
-        norm = r.replace("\\", "/").rstrip("/")
+        norm = _harness_platform.msys_to_win_path(r).replace("\\", "/").rstrip("/")
         if norm and norm.casefold() not in seen:
             seen.add(norm.casefold())
             out.append(norm)
@@ -130,11 +141,16 @@ def _protected_plugin_roots(home: str) -> list[str]:
 
 
 def check(path: str, root: str, home: str, opted: bool) -> None:
-    p = _expand_home_tilde(path.replace("\\", "/"), home)
+    norm_home = _harness_platform.msys_to_win_path(home).replace("\\", "/").rstrip("/")
+    norm_root = _harness_platform.msys_to_win_path(root).replace("\\", "/").rstrip("/")
+    p = _expand_home_tilde(
+        _harness_platform.msys_to_win_path(path).replace("\\", "/"),
+        norm_home,
+    )
     if "/../" in f"/{p}/":
         deny(f"'{path}' contains '..'. Use a normalized path.")
-    rel = relative_to(p, root)
-    if rel is None and not p.startswith("/"):
+    rel = relative_to(p, norm_root)
+    if rel is None and not _is_abs_norm(p):
         rel = p
     if rel is not None:
         while rel.startswith("./"):
@@ -154,30 +170,39 @@ def check(path: str, root: str, home: str, opted: bool) -> None:
         deny(f"{shown} is inside .git/. Use git commands instead of editing git internals.")
     if anywhere_cf.endswith(("/.claude/settings.json", "/.claude/settings.local.json")):
         deny(f"{shown} is a Claude Code settings file and is human-owned.")
-    home_clean = home.rstrip("/")
+    home_clean = norm_home
     home_rel = relative_to(p, home_clean)
     if home_rel is not None:
         for prot in HOME_PROTECTED:
             if relative_to(home_rel, prot) is not None:
                 deny(f"{shown} {OWNED}")
 
-    cdir = _harness_contain._resolve_claude_dir(home)
-    cdir_clean = str(cdir).replace("\\", "/").rstrip("/")
+    cdir = _harness_contain._resolve_claude_dir(home_clean)
+    cdir_clean = _harness_platform.msys_to_win_path(str(cdir)).replace("\\", "/").rstrip("/")
     cdir_rel = relative_to(p, cdir_clean)
     if cdir_rel is not None:
         for prot in CLAUDE_DIR_PROTECTED_REL:
             if relative_to(cdir_rel, prot) is not None:
                 deny(f"{shown} {OWNED}")
 
-    for plugin_root in _protected_plugin_roots(home):
-        if relative_to(p, plugin_root) is not None:
+    for plugin_root in _protected_plugin_roots(home_clean):
+        if _harness_platform.is_under(p, plugin_root) or relative_to(p, plugin_root) is not None:
             deny(f"{shown} {OWNED}")
 
     plan_state_env = os.environ.get("CLAUDE_PLAN_STATE_HOME", "")
     if plan_state_env:
-        psh_exp = _expand_home_tilde(plan_state_env.replace("\\", "/"), home_clean)
-        for psh_base in (os.path.abspath(psh_exp), os.path.realpath(psh_exp)):
-            if relative_to(p, psh_base) is not None:
+        psh_exp = _expand_home_tilde(
+            _harness_platform.msys_to_win_path(plan_state_env).replace("\\", "/"),
+            home_clean,
+        )
+        psh_abs = psh_exp if _is_abs_norm(psh_exp) else os.path.abspath(psh_exp).replace("\\", "/")
+        psh_canon = (
+            psh_exp
+            if (_WIN_ABS_RE.match(psh_exp) and not _harness_platform.IS_WINDOWS)
+            else _harness_platform.canonical_path(psh_exp)
+        )
+        for psh_base in (psh_abs, psh_canon):
+            if _harness_platform.is_under(p, psh_base) or relative_to(p, psh_base) is not None:
                 deny(f"{shown} is plan-engine state and may only be modified via ledger-cli.py.")
 
     if rel_cf is None:
@@ -185,7 +210,7 @@ def check(path: str, root: str, home: str, opted: bool) -> None:
     if opted and (rel_cf in OPTIN_FILES_CF or rel_cf.startswith(OPTIN_DIRS_CF)):
         deny(f"{rel} {OWNED}")
     for pattern in filter(None, os.environ.get("PROTECTED_TEST_GLOBS", "").split(":")):
-        if fnmatch.fnmatchcase(rel_cf, pattern.casefold()):
+        if fnmatch.fnmatchcase(rel_cf, pattern.replace("\\", "/").casefold()):
             deny(
                 f"{rel} is locked (PROTECTED_TEST_GLOBS={os.environ['PROTECTED_TEST_GLOBS']}). "
                 "Fix the code under test, not the test."
@@ -196,21 +221,27 @@ def main() -> int:
     path, session_id = read_input()
     if not path:
         return 0
-    root = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
-    home = os.path.expanduser("~")
+    root = _harness_platform.msys_to_win_path(os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
+    home = _harness_platform.resolve_home()
     opted = (Path(root) / ".claude" / "verification.lock").is_file()
     check(path, root, home, opted)
 
     # Re-check the symlink-resolved target (or its resolved parent for a new file).
-    expanded = os.path.expanduser(path)
-    absolute = expanded if os.path.isabs(expanded) else os.path.join(root, expanded)
-    real_root = os.path.realpath(root)
-    real_home = os.path.realpath(home)
+    path_win = _harness_platform.msys_to_win_path(path).replace("\\", "/")
+    expanded = _expand_home_tilde(path_win, home)
+    absolute = expanded if _is_abs_norm(expanded) else os.path.join(root, expanded)
+    real_root = _harness_platform.canonical_path(root)
+    real_home = _harness_platform.canonical_path(home)
     if os.path.lexists(absolute):
-        check(os.path.realpath(absolute), real_root, real_home, opted)
+        check(_harness_platform.canonical_path(absolute), real_root, real_home, opted)
     elif os.path.isdir(os.path.dirname(absolute)):
-        parent = os.path.realpath(os.path.dirname(absolute))
-        check(os.path.join(parent, os.path.basename(absolute)), real_root, real_home, opted)
+        parent = _harness_platform.canonical_path(os.path.dirname(absolute))
+        check(
+            os.path.join(parent, os.path.basename(absolute.rstrip("/\\"))),
+            real_root,
+            real_home,
+            opted,
+        )
     if session_id:
         _verify_state.ensure_baseline_fast(root, home, session_id)
     return 0

@@ -73,8 +73,20 @@ esac
 
 # 4. Bounded execution.
 secs=${REVIEW_TIMEOUT:-180}
-if command -v timeout >/dev/null 2>&1; then
-  to=(timeout "$secs")
+_timeout_bin=""
+while IFS= read -r _cand; do
+  case "$_cand" in
+    "" | *[Ss][Yy][Ss][Tt][Ee][Mm]32*) continue ;;
+  esac
+  if "$_cand" --version 2>/dev/null | grep -qi 'GNU'; then
+    _timeout_bin="$_cand"
+    break
+  fi
+done <<EOF
+$(type -ap timeout 2>/dev/null || true)
+EOF
+if [ -n "$_timeout_bin" ]; then
+  to=("$_timeout_bin" "$secs")
 elif command -v gtimeout >/dev/null 2>&1; then
   to=(gtimeout "$secs")
 else
@@ -120,15 +132,16 @@ if [ "$reviewer" = claude ]; then
     if [ "$should_retry" -eq 1 ] && grep -qiE 'api.key|not logged in|authentication|oauth|bare.*auth|login' "$run_dir/stderr.log" "$run_dir/result.json" 2>/dev/null; then
       clean_home="$work_cwd/home"
       mkdir -p "$clean_home/.claude"
-      if [ -e "$HOME/.claude/.credentials.json" ]; then
-        ln -s "$HOME/.claude/.credentials.json" "$clean_home/.claude/.credentials.json" 2>/dev/null \
-          || cp "$HOME/.claude/.credentials.json" "$clean_home/.claude/.credentials.json" 2>/dev/null || true
+      _orig_home="${HOME:-${USERPROFILE:-}}"
+      if [ -n "$_orig_home" ] && [ -e "$_orig_home/.claude/.credentials.json" ]; then
+        ln -s "$_orig_home/.claude/.credentials.json" "$clean_home/.claude/.credentials.json" 2>/dev/null \
+          || cp "$_orig_home/.claude/.credentials.json" "$clean_home/.claude/.credentials.json" 2>/dev/null || true
       fi
-      if [ -d "$HOME/Library/Keychains" ]; then
+      if [ -n "$_orig_home" ] && [ -d "$_orig_home/Library/Keychains" ]; then
         mkdir -p "$clean_home/Library"
-        ln -s "$HOME/Library/Keychains" "$clean_home/Library/Keychains" 2>/dev/null || true
+        ln -s "$_orig_home/Library/Keychains" "$clean_home/Library/Keychains" 2>/dev/null || true
       fi
-      (cd "$work_cwd" && HOME="$clean_home" "${to[@]}" "$claude_bin" -p "$prompt" --model sonnet --tools "" \
+      (cd "$work_cwd" && HOME="$clean_home" USERPROFILE="$clean_home" "${to[@]}" "$claude_bin" -p "$prompt" --model sonnet --tools "" \
         --output-format json --no-session-persistence --strict-mcp-config --setting-sources "" \
         <"$run_dir/input.diff" >"$run_dir/result.json" 2>"$run_dir/stderr.log")
       rc=$?

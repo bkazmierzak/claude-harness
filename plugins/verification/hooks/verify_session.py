@@ -29,8 +29,11 @@ if _HOOK_DIR not in sys.path:
     sys.path.insert(0, _HOOK_DIR)
 
 import _harness_contain  # noqa: E402
+import _harness_platform  # noqa: E402
 import _harness_state  # noqa: E402
 import _verify_state  # noqa: E402
+
+_harness_platform.configure_stdio()
 
 INPUT_ERRORS = (OSError, ValueError)
 GIT_ERRORS = (OSError, subprocess.SubprocessError)
@@ -44,7 +47,7 @@ def resolve_git_root(start_dir: str) -> str | None:
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            errors="replace",
+            **_harness_platform.UTF8_SUBPROCESS_KWARGS,
             timeout=3.0,
             check=False,
         )
@@ -65,6 +68,11 @@ def _collect_host_warnings(claude_dir: Path) -> list[str]:
             f"WARNING [claude-harness]: Host is NOT hardened (missing: {missing_txt}). "
             "Verification hmac.key is disabled and state caches are unprotected. "
             "Run 'claude-harness harden' in your terminal."
+        )
+    elif status == "hardened_no_sandbox":
+        warnings.append(
+            "NOTICE [claude-harness]: Native Windows is running WITHOUT OS sandbox containment "
+            "(hmac.key disabled, Stop checks run fresh). Use WSL2 + bwrap for adversarial OS containment."
         )
     elif status == "degraded_drift":
         missing_txt = ", ".join(missing) if missing else "host hardening controls"
@@ -93,7 +101,7 @@ def main() -> int:
         return 0
 
     event = data.get("hook_event_name")
-    home = os.path.expanduser("~")
+    home = _harness_platform.resolve_home()
     if event == "SessionStart":
         claude_dir = _harness_state.resolve_claude_dir(home)
         warnings = _collect_host_warnings(claude_dir)
@@ -116,7 +124,7 @@ def main() -> int:
         return 0
 
     cwd = data.get("cwd")
-    start_dir = (
+    start_dir = _harness_platform.msys_to_win_path(
         os.environ.get("CLAUDE_PROJECT_DIR")
         or (cwd if isinstance(cwd, str) and cwd else "")
         or os.getcwd()

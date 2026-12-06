@@ -6,7 +6,7 @@ user-invocable: true
 
 # /plan-triage
 
-CLI: `python3 "$PLAN_ENGINE_CLI"` (written as `ledger-cli` below). Do not edit
+CLI: `python3 "$PLAN_ENGINE_CLI"` on POSIX or `"$PLAN_ENGINE_PY" "$PLAN_ENGINE_CLI"` on Windows Git Bash (written as `ledger-cli` below; `SessionStart` also exports `PLAN_ENGINE_PY` and a `TMPDIR` fallback on Windows). Do not edit
 code until step 5.
 
 ## 1. Capture verbatim

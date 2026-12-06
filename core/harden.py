@@ -27,6 +27,7 @@ _RUNTIME_DIR = _CORE_DIR / "runtime"
 if str(_RUNTIME_DIR) not in sys.path:
     sys.path.insert(0, str(_RUNTIME_DIR))
 
+import _harness_platform  # noqa: E402
 import _harness_state  # noqa: E402
 
 HARDENING_SCHEMA = 3
@@ -35,6 +36,8 @@ LEGACY_MANIFEST_FILENAME = ".claude-harness-manifest.json"
 VOLATILE_HARDENING_KEYS = frozenset({"applied_at"})
 PURGE_DIRS = ("verify-state", "plan-state")
 LEGACY_CLEANUP_PARENTS = frozenset({"hooks", "agents", "skills", "verification-kit"})
+_JSON_LOAD_ERRORS = (OSError, ValueError)
+_RUNTIME_ERRORS = (OSError, PermissionError)
 
 LEGACY_AGENT_PATHS = (
     "agents/blind-reviewer.md",
@@ -115,19 +118,14 @@ def canonical_json_hash(obj: Any) -> str:
 
 
 def atomic_write_text(path: str, content: str, mode: int = 0o644) -> None:
-    parent = os.path.dirname(path) or "."
-    os.makedirs(parent, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(prefix=".harden-", dir=parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(content)
-        os.chmod(tmp_path, mode)
-        os.replace(tmp_path, path)
-    except BaseException:
-        if os.path.lexists(tmp_path):
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_path)
-        raise
+    _harness_platform.atomic_write_text(path, content, mode=mode)
+
+
+def _resolve_claude_dir_arg(raw: str) -> str:
+    expanded = os.path.expanduser(raw)
+    if _harness_platform.is_windows():
+        expanded = _harness_platform.msys_to_win_path(expanded, force_win32=True)
+    return os.path.abspath(expanded)
 
 
 def _unique_backup_path(base: str, ts: str) -> str:
@@ -175,7 +173,7 @@ def load_json_dict(path: str, label: str, *, usage_on_error: bool = True) -> dic
     try:
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
-    except (OSError, ValueError) as exc:
+    except _JSON_LOAD_ERRORS as exc:
         msg = f"invalid JSON in {label} ({path}): {exc}"
         raise UsageError(msg) if usage_on_error else RefusalError(msg) from exc
     if not isinstance(data, dict):
@@ -184,28 +182,53 @@ def load_json_dict(path: str, label: str, *, usage_on_error: bool = True) -> dic
     return data
 
 
-def load_protected_paths(harness_dir: str) -> dict[str, list[str]]:
+def load_protected_paths(
+    harness_dir: str,
+    *,
+    platform_name: str | None = None,
+) -> dict[str, list[str]]:
     prot_path = os.path.join(harness_dir, "core", "protected-paths.json")
     data = load_json_dict(prot_path, "core/protected-paths.json", usage_on_error=True)
     if data.get("schema") != 3:
         raise UsageError(f"core/protected-paths.json must have schema == 3 (got {data.get('schema')!r})")
-    out: dict[str, list[str]] = {}
-    for key in (
+    keys = (
         "read_deny",
         "edit_write_deny",
         "sandbox_deny_read",
         "sandbox_deny_write",
         "sandbox_allow_write",
-    ):
+    )
+    out: dict[str, list[str]] = {}
+    for key in keys:
         val = data.get(key, [])
         if not isinstance(val, list) or not all(isinstance(item, str) for item in val):
             raise UsageError(f"core/protected-paths.json '{key}' must be a list of strings")
         out[key] = list(val)
+    if _harness_platform.is_windows(platform_name):
+        overlay = data.get("win32_overlay")
+        if overlay is not None:
+            if not isinstance(overlay, dict):
+                raise UsageError("core/protected-paths.json 'win32_overlay' must be a JSON object")
+            for key in keys:
+                if key not in overlay:
+                    continue
+                extra = overlay[key]
+                if not isinstance(extra, list) or not all(isinstance(item, str) for item in extra):
+                    raise UsageError(
+                        f"core/protected-paths.json 'win32_overlay.{key}' must be a list of strings"
+                    )
+                for item in extra:
+                    if item not in out[key]:
+                        out[key].append(item)
     return out
 
 
-def build_hardening_profile(harness_dir: str) -> dict[str, Any]:
-    prot = load_protected_paths(harness_dir)
+def build_hardening_profile(
+    harness_dir: str,
+    *,
+    platform_name: str | None = None,
+) -> dict[str, Any]:
+    prot = load_protected_paths(harness_dir, platform_name=platform_name)
     profile_path = os.path.join(harness_dir, "core", "hardening-profile.json")
     raw = load_json_dict(profile_path, "core/hardening-profile.json", usage_on_error=True)
     if "hooks" in raw:
@@ -583,7 +606,7 @@ def _read_json_if_dict(path: str) -> dict[str, Any] | None:
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
         return data if isinstance(data, dict) else None
-    except (OSError, ValueError):
+    except _JSON_LOAD_ERRORS:
         return None
 
 
@@ -596,9 +619,10 @@ def _build_hardening_record(
     owned_settings: dict[str, Any],
     owned_base: dict[str, Any],
     applied_at: str | None = None,
+    allow_uncontained_windows: bool = False,
 ) -> dict[str, Any]:
     ts = applied_at or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    return {
+    record: dict[str, Any] = {
         "schema": HARDENING_SCHEMA,
         "version": version,
         "harness_ref": harness_ref,
@@ -608,6 +632,9 @@ def _build_hardening_record(
         "owned_settings": owned_settings,
         "owned_base": owned_base,
     }
+    if allow_uncontained_windows:
+        record["allow_uncontained_windows"] = True
+    return record
 
 
 def _collect_unresealed_plans(claude_dir: str) -> list[dict[str, str]]:
@@ -661,18 +688,32 @@ def _collect_installed_plugins(claude_dir: str) -> list[dict[str, str]]:
     return out
 
 
-def _hmac_key_info(claude_dir: str) -> dict[str, Any]:
+def _hmac_key_info(claude_dir: str, *, platform_name: str | None = None) -> dict[str, Any]:
+    win32 = _harness_platform.is_windows(platform_name)
     kpath = Path(claude_dir) / "verify-state" / "hmac.key"
     if not os.path.lexists(str(kpath)):
-        return {"present": False, "path": str(kpath), "mode": None, "valid_length": False}
+        return {
+            "expected": not win32,
+            "present": False,
+            "path": str(kpath),
+            "mode": None,
+            "valid_length": False,
+        }
     try:
         st = os.lstat(str(kpath))
-        mode_str = f"{stat.S_IMODE(st.st_mode):04o}"
+        mode_str = "ntfs-default" if win32 else f"{stat.S_IMODE(st.st_mode):04o}"
         is_reg = stat.S_ISREG(st.st_mode)
         valid_len = is_reg and len(kpath.read_bytes()) == 32
     except OSError:
-        return {"present": True, "path": str(kpath), "mode": None, "valid_length": False}
+        return {
+            "expected": not win32,
+            "present": True,
+            "path": str(kpath),
+            "mode": None,
+            "valid_length": False,
+        }
     return {
+        "expected": not win32,
         "present": True,
         "path": str(kpath),
         "mode": mode_str,
@@ -685,7 +726,8 @@ def cmd_harden(
     *,
     _pre_swap_hook: Callable[[], None] | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    claude_dir = os.path.abspath(os.path.expanduser(args.claude_dir))
+    win32 = _harness_platform.is_windows()
+    claude_dir = _resolve_claude_dir_arg(args.claude_dir)
     harness_dir = os.path.abspath(os.path.expanduser(args.harness_dir))
     home = str(Path(claude_dir).parent)
 
@@ -706,9 +748,20 @@ def cmd_harden(
             "purge untrusted caches, and rotate hmac.key."
         )
 
-    profile_settings = build_hardening_profile(harness_dir)
     hardening_path = os.path.join(claude_dir, HARDENING_FILENAME)
     old_hardening = _read_json_if_dict(hardening_path)
+    prior_win32_opt_in = (
+        isinstance(old_hardening, dict) and old_hardening.get("allow_uncontained_windows") is True
+    )
+    allow_win32 = bool(getattr(args, "allow_uncontained_windows", False)) or prior_win32_opt_in
+    if win32 and not allow_win32:
+        raise RefusalError(
+            "Native Windows has no OS sandbox containment (no sandbox-exec or bwrap). "
+            "Pass --allow-uncontained-windows to opt in to hardened_no_sandbox mode, "
+            "or run inside WSL2 + bwrap."
+        )
+
+    profile_settings = build_hardening_profile(harness_dir)
     base_path, base_hash, base_dict = _resolve_base(args.base)
 
     settings_path = os.path.join(claude_dir, "settings.json")
@@ -728,7 +781,7 @@ def cmd_harden(
         old_hardening,
         base_dict,
         profile_settings,
-        repair_owned=bool(args.rotate_key),
+        repair_owned=bool(args.rotate_key) or (win32 and prior_win32_opt_in),
     )
     if refusals and not args.force:
         raise RefusalError("\n".join(refusals))
@@ -768,6 +821,7 @@ def cmd_harden(
         base_hash=eff_base_hash,
         owned_settings=new_owned_settings,
         owned_base=new_owned_base,
+        allow_uncontained_windows=(win32 and allow_win32),
     )
 
     kpath = _harness_state.verify_state_dir(home, claude_dir=claude_dir) / "hmac.key"
@@ -799,7 +853,8 @@ def cmd_harden(
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(settings_text)
-        os.chmod(tmp_settings, 0o600)
+        if not win32:
+            os.chmod(tmp_settings, 0o600)
         if _pre_swap_hook is not None:
             _pre_swap_hook()
         settings_hash_now = _file_sha256_or_absent(settings_path)
@@ -807,7 +862,7 @@ def cmd_harden(
             raise RefusalError(
                 f"refusing to overwrite {settings_path}: settings.json changed while harden was running"
             )
-        os.replace(tmp_settings, settings_path)
+        _harness_platform.atomic_replace(tmp_settings, settings_path)
     except BaseException:
         if os.path.lexists(tmp_settings):
             with contextlib.suppress(OSError):
@@ -821,7 +876,11 @@ def cmd_harden(
     )
 
     # Mint / rotate / reseal hmac.key ONLY after settings.json succeeded
-    hardened_now, missing_now = _harness_state.is_host_hardened(claude_dir)
+    hardened_now, missing_now = (
+        _harness_state.is_host_hardened_win32(claude_dir)
+        if win32
+        else _harness_state.is_host_hardened(claude_dir)
+    )
     if not hardened_now:
         raise RefusalError(
             f"settings.json written, but host is still not hardened ({', '.join(missing_now)})"
@@ -839,11 +898,13 @@ def cmd_harden(
             resealed_plans = _harness_state.reseal_plans(home, claude_dir=claude_dir)
             unresealed_plans = _collect_unresealed_plans(claude_dir)
     elif args.reseal_plans:
-        _harness_state.mint_hmac_key(home, rotate=False, claude_dir=claude_dir)
+        if not win32:
+            _harness_state.mint_hmac_key(home, rotate=False, claude_dir=claude_dir)
         resealed_plans = _harness_state.reseal_plans(home, claude_dir=claude_dir)
         unresealed_plans = _collect_unresealed_plans(claude_dir)
     else:
-        _harness_state.mint_hmac_key(home, rotate=False, claude_dir=claude_dir)
+        if not win32:
+            _harness_state.mint_hmac_key(home, rotate=False, claude_dir=claude_dir)
         unresealed_plans = _collect_unresealed_plans(claude_dir)
 
     final_status, _ = _harness_state.host_hardening_status(claude_dir)
@@ -865,7 +926,7 @@ def cmd_harden(
 
 
 def cmd_unharden(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
-    claude_dir = os.path.abspath(os.path.expanduser(args.claude_dir))
+    claude_dir = _resolve_claude_dir_arg(args.claude_dir)
     hardening_path = os.path.join(claude_dir, HARDENING_FILENAME)
     record = _read_json_if_dict(hardening_path)
     settings_path = os.path.join(claude_dir, "settings.json")
@@ -931,20 +992,23 @@ def cmd_unharden(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
 
 def _legacy_hook_prefixes(claude_dir: str) -> tuple[str, ...]:
-    cdir = claude_dir.rstrip("/")
+    cdir = claude_dir.replace("\\", "/").rstrip("/")
+    abs_cdir = os.path.abspath(claude_dir).replace("\\", "/").rstrip("/")
+    real_cdir = _harness_platform.canonical_path(claude_dir).replace("\\", "/").rstrip("/")
     return (
         "~/.claude/hooks/",
         "$HOME/.claude/hooks/",
         "${HOME}/.claude/hooks/",
         f"{cdir}/hooks/",
-        f"{os.path.abspath(cdir).rstrip('/')}/hooks/",
-        f"{os.path.realpath(cdir).rstrip('/')}/hooks/",
+        f"{abs_cdir}/hooks/",
+        f"{real_cdir}/hooks/",
     )
 
 
 def _is_legacy_hook_command(cmd: str, prefixes: tuple[str, ...]) -> bool:
+    cmd_norm = cmd.replace("\\", "/")
     for script in _harness_state.LEGACY_V2_HOOK_SCRIPTS:
-        if any(f"{prefix}{script}" in cmd for prefix in prefixes):
+        if any(f"{prefix}{script}" in cmd_norm for prefix in prefixes):
             return True
     return False
 
@@ -996,8 +1060,9 @@ def _strip_legacy_settings_entries(
     if isinstance(env, dict):
         cli_val = env.get("PLAN_ENGINE_CLI")
         if isinstance(cli_val, str):
+            cli_norm = cli_val.replace("\\", "/")
             cli_targets = tuple(f"{prefix}ledger-cli.py" for prefix in prefixes)
-            if any(target in cli_val for target in cli_targets):
+            if any(target in cli_norm for target in cli_targets):
                 del env["PLAN_ENGINE_CLI"]
                 stripped_env = True
                 if not env:
@@ -1101,12 +1166,12 @@ def _strip_plan_engine_markers(text: str) -> tuple[str, bool]:
 
 
 def _cleanup_legacy_empty_dirs(claude_dir: str, rel_paths: list[str]) -> None:
-    root_real = os.path.realpath(claude_dir)
+    root_real = _harness_platform.canonical_path(claude_dir)
     for rel in rel_paths:
         parent = os.path.dirname(os.path.join(claude_dir, rel))
         while parent:
-            parent_real = os.path.realpath(parent)
-            if parent_real == root_real or not parent_real.startswith(root_real + os.sep):
+            parent_real = _harness_platform.canonical_path(parent)
+            if parent_real == root_real or not _harness_platform.is_under(parent_real, root_real):
                 break
             rel_parent = os.path.relpath(parent_real, root_real).replace(os.sep, "/")
             top = rel_parent.split("/")[0]
@@ -1123,7 +1188,7 @@ def _cleanup_legacy_empty_dirs(claude_dir: str, rel_paths: list[str]) -> None:
 
 
 def cmd_migrate(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
-    claude_dir = os.path.abspath(os.path.expanduser(args.claude_dir))
+    claude_dir = _resolve_claude_dir_arg(args.claude_dir)
     manifest_path = os.path.join(claude_dir, LEGACY_MANIFEST_FILENAME)
     max_backups = getattr(args, "max_backups", 3)
     backup_ts = getattr(args, "backup_ts", None)
@@ -1300,7 +1365,8 @@ def cmd_migrate(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
 
 def cmd_check(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
-    claude_dir = os.path.abspath(os.path.expanduser(args.claude_dir))
+    win32 = _harness_platform.is_windows()
+    claude_dir = _resolve_claude_dir_arg(args.claude_dir)
     harness_dir = os.path.abspath(os.path.expanduser(args.harness_dir))
     hardening_path = os.path.join(claude_dir, HARDENING_FILENAME)
 
@@ -1319,22 +1385,29 @@ def cmd_check(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     drift_items: list[str] = []
     diffs: list[str] = []
 
-    if h_state != "hardened":
+    expected_state = "hardened_no_sandbox" if win32 else "hardened"
+    if h_state != expected_state:
         for ctrl in missing_controls:
             drift_items.append(f"missing control: {ctrl}")
 
     key_info = _hmac_key_info(claude_dir)
-    if not key_info["present"]:
-        drift_items.append("missing: verify-state/hmac.key")
-    elif not key_info["valid_length"]:
-        drift_items.append("invalid: verify-state/hmac.key (must be 32-byte regular file)")
-    elif key_info["mode"] != "0600":
-        drift_items.append(f"mode drift: verify-state/hmac.key ({key_info['mode']} != 0600)")
+    if win32:
+        if key_info["present"]:
+            drift_items.append("unexpected: verify-state/hmac.key present on native Windows")
+    else:
+        if not key_info["present"]:
+            drift_items.append("missing: verify-state/hmac.key")
+        elif not key_info["valid_length"]:
+            drift_items.append("invalid: verify-state/hmac.key (must be 32-byte regular file)")
+        elif key_info["mode"] != "0600":
+            drift_items.append(f"mode drift: verify-state/hmac.key ({key_info['mode']} != 0600)")
 
     if old_hardening is None:
         drift_items.append(f"missing: {HARDENING_FILENAME}")
     elif old_hardening.get("schema") != HARDENING_SCHEMA:
         drift_items.append(f"schema mismatch: {HARDENING_FILENAME} (expected {HARDENING_SCHEMA})")
+    elif win32 and old_hardening.get("allow_uncontained_windows") is not True:
+        drift_items.append(f"missing opt-in: {HARDENING_FILENAME} (allow_uncontained_windows != true)")
 
     settings_path = os.path.join(claude_dir, "settings.json")
     if not os.path.isfile(settings_path):
@@ -1392,7 +1465,8 @@ def cmd_check(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
 
 def cmd_status(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
-    claude_dir = os.path.abspath(os.path.expanduser(args.claude_dir))
+    win32 = _harness_platform.is_windows()
+    claude_dir = _resolve_claude_dir_arg(args.claude_dir)
     hardening_path = os.path.join(claude_dir, HARDENING_FILENAME)
     record = _read_json_if_dict(hardening_path)
 
@@ -1407,6 +1481,7 @@ def cmd_status(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "action": "status",
         "claude_dir": claude_dir,
         "hardened": h_state == "hardened",
+        "os_sandbox": not win32,
         "hardening_state": h_state,
         "missing_controls": missing_controls,
         "hmac_key": key_info,
@@ -1466,6 +1541,8 @@ def _format_human(payload: dict[str, Any]) -> str:
         return "\n".join(lines)
     if action == "check":
         if not payload.get("drift"):
+            if payload.get("hardening_state") == "hardened_no_sandbox":
+                return f"clean: {payload['claude_dir']} is hardened (hardened_no_sandbox) and matches profile"
             return f"clean: {payload['claude_dir']} is hardened and matches profile"
         lines = [f"drift detected in {payload['claude_dir']} (state={payload.get('hardening_state')}):"]
         lines.extend(f"  - {item}" for item in payload.get("drift_items", []))
@@ -1476,7 +1553,11 @@ def _format_human(payload: dict[str, Any]) -> str:
         lines = [
             f"claude_dir: {payload.get('claude_dir')}",
             f"hardening_state: {payload.get('hardening_state')}",
-            f"hmac_key: present={hmac_info.get('present')} mode={hmac_info.get('mode')}",
+            f"os_sandbox: {payload.get('os_sandbox')}",
+            (
+                f"hmac_key: expected={hmac_info.get('expected')} "
+                f"present={hmac_info.get('present')} mode={hmac_info.get('mode')}"
+            ),
             f"plugins: {len(payload.get('plugins', []))}",
         ]
         for p in payload.get("plugins", []):
@@ -1525,6 +1606,11 @@ def build_parser() -> argparse.ArgumentParser:
                 action="store_true",
                 help="Re-sign inspected active plans with active hmac.key",
             )
+            sp.add_argument(
+                "--allow-uncontained-windows",
+                action="store_true",
+                help="Explicitly allow hardening on native Windows without OS sandbox containment",
+            )
         if name == "unharden":
             sp.add_argument(
                 "--purge-state",
@@ -1537,6 +1623,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _harness_platform.configure_stdio()
     parser = build_parser()
     try:
         args = parser.parse_args(argv)
@@ -1572,7 +1659,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(f"harden.py: refused: {exc}", file=sys.stderr)
         return 1
-    except (OSError, PermissionError) as exc:
+    except _RUNTIME_ERRORS as exc:
         if getattr(args, "json", False):
             print(json.dumps({"status": "error", "error": str(exc)}, indent=2))
         else:

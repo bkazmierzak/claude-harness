@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime
-import fcntl
 import hashlib
 import importlib
 import json
@@ -13,10 +13,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import ENGINE_VERSION
+
+_GIT_ERRORS = (OSError, subprocess.TimeoutExpired)
+_JSON_READ_ERRORS = (OSError, ValueError, RecursionError)
+_JSONL_PARSE_ERRORS = (ValueError, RecursionError)
 
 HOOKS_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 PLUGIN_ROOT = os.path.dirname(HOOKS_DIR)
@@ -53,12 +56,14 @@ def _in_plugin_mode() -> bool:
 def cli_cmd() -> str:
     """How to invoke the CLI from Claude's Bash. Prefer $PLAN_ENGINE_CLI so the literal
     plugin/hooks path never appears in commands (other guards treat it as protected)."""
+    py = '"$PLAN_ENGINE_PY"' if sys.platform == "win32" else "python3"
     if _in_plugin_mode():
-        return 'python3 "$PLAN_ENGINE_CLI"'
+        return f'{py} "$PLAN_ENGINE_CLI"'
     env = os.environ.get("PLAN_ENGINE_CLI")
-    if env and os.path.realpath(env) == os.path.realpath(CLI_PATH):
-        return 'python3 "$PLAN_ENGINE_CLI"'
-    return f'python3 "{CLI_PATH}"'
+    if env and _canon(env) == _canon(CLI_PATH):
+        return f'{py} "$PLAN_ENGINE_CLI"'
+    py_lit = (os.environ.get("PLAN_ENGINE_PY") or "python") if sys.platform == "win32" else "python3"
+    return f'{py_lit} "{CLI_PATH}"'
 
 
 def ack_cmd() -> str:
@@ -66,7 +71,7 @@ def ack_cmd() -> str:
     if _in_plugin_mode():
         return 'bash "$PLAN_ENGINE_ACK"'
     env = os.environ.get("PLAN_ENGINE_ACK")
-    if env and os.path.realpath(env) == os.path.realpath(ACK_PATH):
+    if env and _canon(env) == _canon(ACK_PATH):
         return 'bash "$PLAN_ENGINE_ACK"'
     return f'bash "{ACK_PATH}"'
 
@@ -75,26 +80,44 @@ def now_iso() -> str:
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _canon(path: str) -> str:
+    hp = harness_platform()
+    if hp is not None:
+        return hp.canonical_path(path)
+    return os.path.realpath(path)
+
+
 def home() -> str:
+    hp = harness_platform()
+    if hp is not None:
+        return _canon(hp.resolve_home())
     return os.path.realpath(os.path.expanduser("~"))
 
 
 def claude_dir() -> str:
     hs = harness_state()
     if hs is not None and hasattr(hs, "resolve_claude_dir"):
-        return os.path.realpath(str(hs.resolve_claude_dir(home())))
+        return _canon(str(hs.resolve_claude_dir(home())))
     hc = harness_contain()
     if hc is not None and hasattr(hc, "_resolve_claude_dir"):
-        return os.path.realpath(str(hc._resolve_claude_dir(home())))
+        return _canon(str(hc._resolve_claude_dir(home())))
     env_dir = os.environ.get("CLAUDE_DIR") or os.environ.get("CLAUDE_CONFIG_DIR")
     if env_dir:
-        return os.path.realpath(os.path.expanduser(env_dir))
-    return os.path.realpath(os.path.join(home(), ".claude"))
+        hp = harness_platform()
+        exp = os.path.expanduser(env_dir)
+        if hp is not None:
+            exp = hp.msys_to_win_path(exp)
+        return _canon(exp)
+    return _canon(os.path.join(home(), ".claude"))
 
 
 def plan_home() -> str:
     override = os.environ.get("CLAUDE_PLAN_STATE_HOME")
-    return os.path.realpath(override or os.path.join(claude_dir(), "plan-state"))
+    if override:
+        hp = harness_platform()
+        exp = hp.msys_to_win_path(override) if hp is not None else override
+        return _canon(exp)
+    return _canon(os.path.join(claude_dir(), "plan-state"))
 
 
 def registry_dir() -> str:
@@ -106,8 +129,8 @@ def sha256_text(text: str) -> str:
 
 
 def find_root(cwd: Optional[str]) -> Tuple[str, bool]:
-    """Walk up from realpath(cwd) to the first `.git` entry; no subprocess (hot path)."""
-    start = os.path.realpath(cwd or os.getcwd())
+    """Walk up from canonical(cwd) to the first `.git` entry; no subprocess (hot path)."""
+    start = _canon(cwd or os.getcwd())
     cur = start
     while True:
         if os.path.lexists(os.path.join(cur, ".git")):
@@ -119,28 +142,33 @@ def find_root(cwd: Optional[str]) -> Tuple[str, bool]:
 
 
 def git_toplevel(cwd: str) -> Optional[str]:
+    hp = harness_platform()
+    utf8_kwargs = hp.UTF8_SUBPROCESS_KWARGS if hp is not None else {"encoding": "utf-8", "errors": "replace"}
     try:
         out = subprocess.run(
             ["git", "-C", cwd, "rev-parse", "--show-toplevel"],
-            capture_output=True, text=True, timeout=15, check=False,
+            capture_output=True, text=True, timeout=15, check=False, **utf8_kwargs,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except _GIT_ERRORS:
         return None
     if out.returncode != 0 or not out.stdout.strip():
         return None
-    return os.path.realpath(out.stdout.strip())
+    return _canon(out.stdout.strip())
 
 
 def project_key(root: str) -> str:
-    base = re.sub(r"[^A-Za-z0-9._-]", "-", os.path.basename(root) or "root")[:40]
-    return f"{base}-{sha256_text(root)[:10]}"
+    hp = harness_platform()
+    key_str = hp.path_key_str(root) if hp is not None else root
+    base_src = root.replace("\\", "/").rstrip("/")
+    base = re.sub(r"[^A-Za-z0-9._-]", "-", os.path.basename(base_src) or "root")[:40]
+    return f"{base}-{sha256_text(key_str)[:10]}"
 
 
 class Project:
     """Resolved project root + state directory for a working directory."""
 
     def __init__(self, cwd: Optional[str] = None):
-        self.cwd = os.path.realpath(cwd or os.getcwd())
+        self.cwd = _canon(cwd or os.getcwd())
         self.root, self.is_git = find_root(self.cwd)
         self.key = project_key(self.root)
         # Plan state is read only from <plan_home>. A ledger shipped inside the repo is repo
@@ -148,7 +176,7 @@ class Project:
         self.state_dir = os.path.join(plan_home(), "projects", self.key)
         shipped = os.path.join(self.root, ".claude", "plan-state")
         self.shipped_state: Optional[str] = (
-            os.path.realpath(shipped) if os.path.isfile(os.path.join(shipped, LEDGER)) else None)
+            _canon(shipped) if os.path.isfile(os.path.join(shipped, LEDGER)) else None)
 
     def path(self, name: str) -> str:
         return os.path.join(self.state_dir, name)
@@ -175,18 +203,20 @@ def unregister(proj: Project) -> None:
 # ---------------------------------------------------------------- io
 
 def atomic_write_text(path: str, text: str) -> None:
+    hp = harness_platform()
+    if hp is not None:
+        hp.atomic_write_text(path, text, mode=0o644)
+        return
     directory = os.path.dirname(path)
     os.makedirs(directory, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=directory)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(text.encode("utf-8", "surrogateescape"))
         os.replace(tmp, path)
     except BaseException:
-        try:
+        with contextlib.suppress(OSError):
             os.remove(tmp)
-        except OSError:
-            pass
         raise
 
 
@@ -198,7 +228,7 @@ def read_json(path: str, default: Any = None) -> Any:
     try:
         with open(path, encoding="utf-8") as fh:
             return json.load(fh)
-    except (OSError, ValueError, RecursionError):  # RecursionError: pathologically nested JSON
+    except _JSON_READ_ERRORS:  # RecursionError: pathologically nested JSON
         return default
 
 
@@ -215,7 +245,11 @@ def append_jsonl(path: str, record: Dict[str, Any]) -> None:
         need_nl = False
     line = (b"\n" if need_nl else b"") + (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
         "utf-8", "surrogateescape")
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    hp = harness_platform()
+    if hp is not None:
+        hp.append_bytes(path, line, mode=0o644)
+        return
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0), 0o644)
     try:
         os.write(fd, line)
     finally:
@@ -233,7 +267,7 @@ def count_corrupt_jsonl(path: str) -> int:
                     continue
                 try:
                     rec = json.loads(s)
-                except (ValueError, RecursionError):
+                except _JSONL_PARSE_ERRORS:
                     bad += 1
                     continue
                 if not isinstance(rec, dict):
@@ -253,7 +287,7 @@ def read_jsonl(path: str) -> List[Dict[str, Any]]:
                     continue
                 try:
                     rec = json.loads(line)
-                except (ValueError, RecursionError):
+                except _JSONL_PARSE_ERRORS:
                     continue
                 if isinstance(rec, dict):
                     out.append(rec)
@@ -344,7 +378,7 @@ def next_prompt_seq(content: bytes) -> int:
             continue
         try:
             rec = json.loads(s.decode("utf-8", "replace"))
-        except (ValueError, RecursionError):
+        except _JSONL_PARSE_ERRORS:
             rec = None
         if isinstance(rec, dict):
             val = rec.get("seq")
@@ -373,7 +407,7 @@ def next_adr_id(proj: Project) -> str:
             continue
         try:
             rec = json.loads(s.decode("utf-8", "replace"))
-        except (ValueError, RecursionError):
+        except _JSONL_PARSE_ERRORS:
             rec = None
         if isinstance(rec, dict):
             aid = rec.get("id")
@@ -402,7 +436,11 @@ def append_prompt(path: str, record: Dict[str, Any]) -> Dict[str, Any]:
     lead = b"\n" if content and not content.endswith(b"\n") else b""
     line = lead + (json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
         "utf-8", "surrogateescape")
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    hp = harness_platform()
+    if hp is not None:
+        hp.append_bytes(path, line, mode=0o644)
+        return rec
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0), 0o644)
     try:
         os.write(fd, line)
     finally:
@@ -411,31 +449,29 @@ def append_prompt(path: str, record: Dict[str, Any]) -> Dict[str, Any]:
 
 
 class Lock:
-    """Exclusive flock on <state_dir>/.lock (bounded wait)."""
+    """Exclusive lock on <state_dir>/.lock (bounded wait)."""
 
     def __init__(self, state_dir: str, timeout: float = 15.0):
         self.path = os.path.join(state_dir, LOCK)
         self.timeout = timeout
-        self.fh = None
+        self._cm: Any = None
 
     def __enter__(self) -> "Lock":
-        os.makedirs(os.path.dirname(self.path), exist_ok=True)
-        self.fh = open(self.path, "a+")
-        deadline = time.monotonic() + self.timeout
-        while True:
-            try:
-                fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return self
-            except OSError:
-                if time.monotonic() > deadline:
-                    self.fh.close()
-                    raise EngineError(f"could not lock {self.path} within {self.timeout}s")
-                time.sleep(0.05)
+        hp = harness_platform()
+        if hp is None:
+            raise EngineError("_harness_platform unavailable for Lock")
+        self._cm = hp.exclusive_lock(self.path, timeout=self.timeout)
+        try:
+            self._cm.__enter__()
+        except TimeoutError:
+            self._cm = None
+            raise EngineError(f"could not lock {self.path} within {self.timeout}s")
+        return self
 
     def __exit__(self, *exc: Any) -> None:
-        if self.fh:
-            fcntl.flock(self.fh.fileno(), fcntl.LOCK_UN)
-            self.fh.close()
+        if self._cm is not None:
+            self._cm.__exit__(*exc)
+            self._cm = None
 
 
 # ---------------------------------------------------------------- ledger persistence
@@ -462,6 +498,13 @@ def _load_runtime_module(name: str) -> Any:
     if HOOKS_DIR not in sys.path:
         sys.path.append(HOOKS_DIR)
     return importlib.import_module(name)
+
+
+def harness_platform() -> Any:
+    try:
+        return _load_runtime_module("_harness_platform")
+    except ImportError:
+        return None
 
 
 def harness_contain() -> Any:
@@ -558,32 +601,39 @@ def load_ledger(proj: Project) -> Tuple[Optional[Dict[str, Any]], bool]:
 def _write_ledger_and_digest(ledger_path: str, digest_path: str,
                              ledger_text: str, digest_text: str) -> None:
     """Stage both files, then swap back-to-back to minimize SIGKILL mismatch window (X-005)."""
+    hp = harness_platform()
     directory = os.path.dirname(ledger_path)
     os.makedirs(directory, exist_ok=True)
     fd1, tmp1 = tempfile.mkstemp(prefix=".tmp-led-", dir=directory)
-    fd2 = None
-    tmp2 = None
+    fd2: Optional[int] = None
+    tmp2: Optional[str] = None
     try:
-        with os.fdopen(fd1, "w", encoding="utf-8") as fh1:
-            fh1.write(ledger_text)
+        b1 = ledger_text.encode("utf-8", "surrogateescape")
+        with os.fdopen(fd1, "wb") as fh1:
+            fd1 = -1
+            fh1.write(b1)
         fd2, tmp2 = tempfile.mkstemp(prefix=".tmp-dig-", dir=directory)
-        with os.fdopen(fd2, "w", encoding="utf-8") as fh2:
+        b2 = digest_text.encode("utf-8", "surrogateescape")
+        with os.fdopen(fd2, "wb") as fh2:
             fd2 = None
-            fh2.write(digest_text)
-        os.replace(tmp1, ledger_path)
-        os.replace(tmp2, digest_path)
+            fh2.write(b2)
+        if hp is not None:
+            hp.atomic_replace(tmp1, ledger_path)
+            hp.atomic_replace(tmp2, digest_path)
+        else:
+            os.replace(tmp1, ledger_path)
+            os.replace(tmp2, digest_path)
     except BaseException:
+        if fd1 >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd1)
         if fd2 is not None:
-            try:
+            with contextlib.suppress(OSError):
                 os.close(fd2)
-            except OSError:
-                pass
         for t in (tmp1, tmp2):
             if t:
-                try:
+                with contextlib.suppress(OSError):
                     os.remove(t)
-                except OSError:
-                    pass
         raise
 
 

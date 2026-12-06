@@ -12,17 +12,21 @@ import re
 import stat
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
 SYNC_MAP: dict[str, tuple[str, ...]] = {
-    "verification": ("_harness_contain.py", "_harness_state.py", "_verify_state.py"),
-    "plan-engine": ("_harness_contain.py", "_harness_state.py", "_verify_state.py"),
-    "python-hooks": ("_harness_contain.py",),
+    "verification": ("_harness_platform.py", "_harness_contain.py", "_harness_state.py", "_verify_state.py"),
+    "plan-engine": ("_harness_platform.py", "_harness_contain.py", "_harness_state.py", "_verify_state.py"),
+    "python-hooks": ("_harness_platform.py", "_harness_contain.py"),
 }
 
 EXPECTED_PLUGINS = tuple(SYNC_MAP.keys())
 _PYPROJECT_VERSION_RE = re.compile(r'^version\s*=\s*"([^"]+)"', re.M)
+_JSON_LOAD_ERRORS = (OSError, ValueError)
+_ATOMIC_REPLACE_RETRIES = 20
+_PROTECTED_DENY_KEYS = ("read_deny", "edit_write_deny", "sandbox_deny_read", "sandbox_deny_write")
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -39,8 +43,16 @@ def _atomic_write_copy(src: Path, dst: Path) -> None:
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
-        os.chmod(tmp, mode or 0o644)
-        os.replace(tmp, str(dst))
+        if sys.platform != "win32":
+            os.chmod(tmp, mode or 0o644)
+        for attempt in range(_ATOMIC_REPLACE_RETRIES):
+            try:
+                os.replace(tmp, str(dst))
+                break
+            except PermissionError:
+                if attempt == _ATOMIC_REPLACE_RETRIES - 1:
+                    raise
+                time.sleep(min(0.025, 0.005 * (attempt + 1)))
     except BaseException:
         with contextlib.suppress(OSError):
             os.remove(tmp)
@@ -115,7 +127,7 @@ def _load_json(path: Path, label: str, errors: list[str]) -> dict[str, Any] | No
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+    except _JSON_LOAD_ERRORS as exc:
         errors.append(f"Invalid JSON in {label} ({path}): {exc}")
         return None
     if not isinstance(data, dict):
@@ -190,13 +202,29 @@ def _check_protected_paths(root: Path, errors: list[str]) -> None:
     allow_w = pp.get("sandbox_allow_write") or []
     if "~/.claude/plan-state" not in allow_w:
         errors.append("core/protected-paths.json must include '~/.claude/plan-state' in sandbox_allow_write")
-    for deny_key in ("read_deny", "edit_write_deny", "sandbox_deny_read", "sandbox_deny_write"):
+    for deny_key in _PROTECTED_DENY_KEYS:
         entries = pp.get(deny_key) or []
         if not any("verify-state" in item for item in entries if isinstance(item, str)):
             errors.append(f"core/protected-paths.json '{deny_key}' must protect verify-state")
         for item in entries:
             if isinstance(item, str) and ("plan-state" in item or "plugins/data" in item):
                 errors.append(f"core/protected-paths.json '{deny_key}' must not contain {item!r}")
+
+    if "win32_overlay" in pp:
+        overlay = pp["win32_overlay"]
+        if not isinstance(overlay, dict):
+            errors.append("core/protected-paths.json 'win32_overlay' must be a JSON object")
+        else:
+            for key, val in overlay.items():
+                if not isinstance(val, list) or not all(isinstance(x, str) and x for x in val):
+                    errors.append(f"core/protected-paths.json 'win32_overlay.{key}' must be a list of non-empty strings")
+                    continue
+                if key in _PROTECTED_DENY_KEYS:
+                    for item in val:
+                        if "plan-state" in item or "plugins/data" in item:
+                            errors.append(
+                                f"core/protected-paths.json 'win32_overlay.{key}' must not contain {item!r}"
+                            )
 
 
 def _check_hardening_profile(root: Path, errors: list[str]) -> None:

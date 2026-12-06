@@ -72,6 +72,35 @@ class TestHardeningProfile(unittest.TestCase):
         for pat in prot["edit_write_deny"]:
             self.assertIn(f"Edit({pat})", deny)
 
+    def test_build_hardening_profile_win32_overlay_does_not_affect_posix(self) -> None:
+        harden_mod = _import_harden()
+        canonical_profile = json.loads(HARDENING_PROFILE_PATH.read_text(encoding="utf-8"))
+
+        for posix_plat in ("linux", "darwin"):
+            with self.subTest(platform_name=posix_plat):
+                posix_profile = harden_mod.build_hardening_profile(str(REPO_ROOT), platform_name=posix_plat)
+                self.assertEqual(posix_profile, canonical_profile)
+
+        win_profile = harden_mod.build_hardening_profile(str(REPO_ROOT), platform_name="win32")
+        win_deny = win_profile["permissions"]["deny"]
+        self.assertIn("Read(~/_netrc)", win_deny)
+        self.assertIn("Read(~/_netrc/**)", win_deny)
+        self.assertIn("Read(~/AppData/Roaming/GitHub CLI)", win_deny)
+        self.assertIn("Read(~/AppData/Roaming/GitHub CLI/**)", win_deny)
+        for rule in win_deny:
+            self.assertFalse(rule.startswith("Write("), f"Write(...) rule forbidden: {rule}")
+            self.assertNotIn("plan-state", rule)
+            self.assertNotIn("plugins/data", rule)
+
+        win_fs = win_profile["sandbox"]["filesystem"]
+        self.assertIn("~/_netrc", win_fs["denyRead"])
+        self.assertIn("~/AppData/Roaming/GitHub CLI", win_fs["denyRead"])
+        self.assertIn("~/AppData/Local/uv/cache", win_fs["allowWrite"])
+        self.assertIn("~/AppData/Local/ruff", win_fs["allowWrite"])
+        self.assertIn("~/AppData/Local/npm-cache", win_fs["allowWrite"])
+        self.assertIs(win_profile["sandbox"]["enabled"], True)
+        self.assertIs(win_profile["sandbox"]["allowUnsandboxedCommands"], False)
+
 
 class TestHardenEngine(unittest.TestCase):
     def setUp(self) -> None:
@@ -91,6 +120,7 @@ class TestHardenEngine(unittest.TestCase):
     def _run_cli(self, *args: str, env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         env = dict(os.environ)
         env["HOME"] = str(self.home)
+        env["USERPROFILE"] = str(self.home)
         env["CLAUDE_DIR"] = str(self.claude_dir)
         env.pop("CLAUDE_CONFIG_DIR", None)
         if env_extra:
@@ -115,19 +145,22 @@ class TestHardenEngine(unittest.TestCase):
         }
         (self.claude_dir / "settings.json").write_text(json.dumps(user_settings, indent=2), encoding="utf-8")
 
-        res = self._run_cli("harden", "--json")
+        harden_args = ("harden", "--allow-uncontained-windows", "--json") if sys.platform == "win32" else ("harden", "--json")
+        res = self._run_cli(*harden_args)
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         payload = json.loads(res.stdout)
         self.assertEqual(payload["status"], "ok")
         self.assertEqual(payload["action"], "harden")
-        self.assertEqual(payload["hardening_state"], "hardened")
+        expected_state = "hardened_no_sandbox" if sys.platform == "win32" else "hardened"
+        self.assertEqual(payload["hardening_state"], expected_state)
 
         # Never touches ~/.claude/agents/
         self.assertFalse((self.claude_dir / "agents").exists())
 
         # Preserves user settings and merges hardening profile
         live = json.loads((self.claude_dir / "settings.json").read_text(encoding="utf-8"))
-        self.assertEqual(stat.S_IMODE((self.claude_dir / "settings.json").stat().st_mode), 0o600)
+        if sys.platform != "win32":
+            self.assertEqual(stat.S_IMODE((self.claude_dir / "settings.json").stat().st_mode), 0o600)
         self.assertEqual(live["theme"], "dark")
         self.assertEqual(live["model"], "claude-sonnet")
         self.assertEqual(live["env"]["USER_CUSTOM_VAR"], "keep")
@@ -137,12 +170,15 @@ class TestHardenEngine(unittest.TestCase):
         self.assertIn("example.com", live["sandbox"]["network"]["allowedDomains"])
         self.assertNotIn("hooks", live)
 
-        # Mints 0600 hmac.key ONLY after settings.json succeeds
+        # Mints 0600 hmac.key on POSIX ONLY after settings.json succeeds; never mints on win32
         kpath = self.claude_dir / "verify-state" / "hmac.key"
-        self.assertTrue(kpath.is_file())
-        self.assertEqual(len(kpath.read_bytes()), 32)
-        self.assertEqual(stat.S_IMODE(kpath.stat().st_mode), 0o600)
-        self.assertEqual(stat.S_IMODE((self.claude_dir / "verify-state").stat().st_mode), 0o700)
+        if sys.platform == "win32":
+            self.assertFalse(kpath.exists())
+        else:
+            self.assertTrue(kpath.is_file())
+            self.assertEqual(len(kpath.read_bytes()), 32)
+            self.assertEqual(stat.S_IMODE(kpath.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE((self.claude_dir / "verify-state").stat().st_mode), 0o700)
 
         # Hardening tracking file schema 3
         hfile = self.claude_dir / ".claude-harness-hardening.json"
@@ -206,6 +242,7 @@ class TestHardenEngine(unittest.TestCase):
         self.assertEqual(self._run_cli("harden").returncode, 1)
         self.assertEqual(self._run_cli("check").returncode, 1)
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX hmac.key flow; win32 drift covered in test_cmd_harden_win32_stray_hmac_key_refuses_and_rotate_purges")
     def test_plain_harden_refuses_in_degraded_drift_requiring_rotate_key(self) -> None:
         self.assertEqual(self._run_cli("harden").returncode, 0)
         kpath = self.claude_dir / "verify-state" / "hmac.key"
@@ -221,6 +258,7 @@ class TestHardenEngine(unittest.TestCase):
         self.assertIn("--rotate-key", res.stderr)
         self.assertEqual(kpath.read_bytes(), orig_key)
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX hmac.key flow; win32 rotate/reseal covered in test_cmd_harden_win32_stray_hmac_key_refuses_and_rotate_purges")
     def test_harden_rotate_key_purges_caches_and_stops_reports_unresealed_plans_and_reseal_plans_resigns(self) -> None:
         hs = _import_runtime_state()
         self.assertEqual(self._run_cli("harden").returncode, 0)
@@ -302,12 +340,13 @@ class TestHardenEngine(unittest.TestCase):
             json.dumps({"sandbox": {"enabled": False}}),
             encoding="utf-8",
         )
-        res_refuse = self._run_cli("harden")
+        win_opt = ("--allow-uncontained-windows",) if sys.platform == "win32" else ()
+        res_refuse = self._run_cli("harden", *win_opt)
         self.assertEqual(res_refuse.returncode, 1)
         self.assertFalse((self.claude_dir / "verify-state" / "hmac.key").exists())
 
         # With --base and --force -> succeeds, tracks base, hardening wins
-        res_ok = self._run_cli("harden", "--base", str(base_file), "--force")
+        res_ok = self._run_cli("harden", *win_opt, "--base", str(base_file), "--force")
         self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
         live = json.loads((self.claude_dir / "settings.json").read_text(encoding="utf-8"))
         self.assertIs(live["sandbox"]["enabled"], True)
@@ -357,7 +396,7 @@ class TestHardenEngine(unittest.TestCase):
             ),
             encoding="utf-8",
         )
-        self.assertEqual(self._run_cli("harden", "--base", str(base_file)).returncode, 0)
+        self.assertEqual(self._run_cli("harden", *(("--allow-uncontained-windows",) if sys.platform == "win32" else ()), "--base", str(base_file)).returncode, 0)
 
         # User adds an extra custom permission after hardening
         s = json.loads((self.claude_dir / "settings.json").read_text(encoding="utf-8"))
@@ -385,7 +424,8 @@ class TestHardenEngine(unittest.TestCase):
         self.assertEqual(after["env"]["CLAUDE_CODE_ENABLE_TODO_TOOLS"], "0")
         self.assertIn("Edit(custom/keep.txt)", after["permissions"]["deny"])
         self.assertNotIn("Edit(~/.claude/plugins/cache/**)", after["permissions"]["deny"])
-        self.assertTrue((self.claude_dir / "verify-state" / "hmac.key").is_file())
+        if sys.platform != "win32":
+            self.assertTrue((self.claude_dir / "verify-state" / "hmac.key").is_file())
         self.assertTrue((self.claude_dir / "plan-state" / "projects" / "p1" / "plan-ledger.json").is_file())
 
         # Unharden with --purge-state removes verify-state and plan-state
@@ -419,19 +459,255 @@ class TestHardenEngine(unittest.TestCase):
             encoding="utf-8",
         )
 
-        self.assertEqual(self._run_cli("harden").returncode, 0)
+        self.assertEqual(self._run_cli("harden", *(("--allow-uncontained-windows",) if sys.platform == "win32" else ())).returncode, 0)
         st1 = self._run_cli("status", "--json")
         self.assertEqual(st1.returncode, 0)
         d1 = json.loads(st1.stdout)
-        self.assertEqual(d1["hardening_state"], "hardened")
-        self.assertTrue(d1["hmac_key"]["present"])
-        self.assertEqual(d1["hmac_key"]["mode"], "0600")
+        if sys.platform == "win32":
+            self.assertEqual(d1["hardening_state"], "hardened_no_sandbox")
+            self.assertFalse(d1["hmac_key"]["present"])
+            self.assertEqual(d1["hmac_key"]["mode"], "ntfs-default")
+        else:
+            self.assertEqual(d1["hardening_state"], "hardened")
+            self.assertTrue(d1["hmac_key"]["present"])
+            self.assertEqual(d1["hmac_key"]["mode"], "0600")
         self.assertEqual(d1["legacy_findings"], [])
         self.assertEqual(d1["unresealed_plans"], [])
         self.assertEqual(
             {p["name"]: p["version"] for p in d1["plugins"]},
             {"verification@claude-harness": "0.3.0", "plan-engine@claude-harness": "0.3.0"},
         )
+
+    def test_cmd_harden_win32_requires_opt_in_and_skips_hmac_key(self) -> None:
+        harden_mod = _import_harden()
+        parser = harden_mod.build_parser()
+
+        with mock.patch.object(sys, "platform", "win32"):
+            # Plain harden without --allow-uncontained-windows refuses
+            args_plain = parser.parse_args(
+                ["harden", "--claude-dir", str(self.claude_dir), "--harness-dir", str(REPO_ROOT)]
+            )
+            with self.assertRaises(harden_mod.RefusalError) as ctx:
+                harden_mod.cmd_harden(args_plain)
+            self.assertIn("--allow-uncontained-windows", str(ctx.exception))
+            self.assertFalse((self.claude_dir / "settings.json").exists())
+            self.assertFalse((self.claude_dir / "verify-state" / "hmac.key").exists())
+
+            # --dry-run without opt-in must refuse identically to a live run
+            args_dry_no_opt = parser.parse_args(
+                ["harden", "--dry-run", "--claude-dir", str(self.claude_dir), "--harness-dir", str(REPO_ROOT)]
+            )
+            with self.assertRaises(harden_mod.RefusalError) as ctx_dry:
+                harden_mod.cmd_harden(args_dry_no_opt)
+            self.assertIn("--allow-uncontained-windows", str(ctx_dry.exception))
+
+            # --dry-run with --allow-uncontained-windows succeeds without writing files
+            args_dry_opt = parser.parse_args(
+                [
+                    "harden",
+                    "--allow-uncontained-windows",
+                    "--dry-run",
+                    "--claude-dir",
+                    str(self.claude_dir),
+                    "--harness-dir",
+                    str(REPO_ROOT),
+                ]
+            )
+            rc_dry, dry_payload = harden_mod.cmd_harden(args_dry_opt)
+            self.assertEqual(rc_dry, 0)
+            self.assertTrue(dry_payload["dry_run"])
+            self.assertFalse((self.claude_dir / "settings.json").exists())
+
+            # Live harden with --allow-uncontained-windows enters hardened_no_sandbox without hmac.key
+            args_opt = parser.parse_args(
+                [
+                    "harden",
+                    "--allow-uncontained-windows",
+                    "--claude-dir",
+                    str(self.claude_dir),
+                    "--harness-dir",
+                    str(REPO_ROOT),
+                ]
+            )
+            rc, payload = harden_mod.cmd_harden(args_opt)
+            self.assertEqual(rc, 0)
+            self.assertEqual(payload["hardening_state"], "hardened_no_sandbox")
+            self.assertFalse((self.claude_dir / "verify-state" / "hmac.key").exists())
+
+            hdata = json.loads((self.claude_dir / ".claude-harness-hardening.json").read_text(encoding="utf-8"))
+            self.assertEqual(hdata["schema"], 3)
+            self.assertIs(hdata.get("allow_uncontained_windows"), True)
+
+            live = json.loads((self.claude_dir / "settings.json").read_text(encoding="utf-8"))
+            self.assertIn("Read(~/_netrc)", live["permissions"]["deny"])
+            self.assertIn("~/AppData/Local/uv/cache", live["sandbox"]["filesystem"]["allowWrite"])
+
+            # Drift in an owned setting is repaired cleanly on re-harden without re-specifying the flag
+            live["env"]["CLAUDE_CODE_ENABLE_TODO_TOOLS"] = "0"
+            (self.claude_dir / "settings.json").write_text(json.dumps(live, indent=2), encoding="utf-8")
+            rc2, payload2 = harden_mod.cmd_harden(args_plain)
+            self.assertEqual(rc2, 0)
+            self.assertEqual(payload2["hardening_state"], "hardened_no_sandbox")
+            repaired = json.loads((self.claude_dir / "settings.json").read_text(encoding="utf-8"))
+            self.assertEqual(repaired["env"]["CLAUDE_CODE_ENABLE_TODO_TOOLS"], "1")
+            hdata2 = json.loads((self.claude_dir / ".claude-harness-hardening.json").read_text(encoding="utf-8"))
+            self.assertIs(hdata2.get("allow_uncontained_windows"), True)
+
+    def test_cmd_check_and_status_win32_clean_in_hardened_no_sandbox(self) -> None:
+        harden_mod = _import_harden()
+        parser = harden_mod.build_parser()
+
+        with mock.patch.object(sys, "platform", "win32"):
+            rc_h, _ = harden_mod.cmd_harden(
+                parser.parse_args(
+                    [
+                        "harden",
+                        "--allow-uncontained-windows",
+                        "--claude-dir",
+                        str(self.claude_dir),
+                        "--harness-dir",
+                        str(REPO_ROOT),
+                    ]
+                )
+            )
+            self.assertEqual(rc_h, 0)
+
+            rc_chk, chk_payload = harden_mod.cmd_check(
+                parser.parse_args(["check", "--claude-dir", str(self.claude_dir), "--harness-dir", str(REPO_ROOT)])
+            )
+            self.assertEqual(rc_chk, 0, chk_payload)
+            self.assertEqual(chk_payload["status"], "clean")
+            self.assertFalse(chk_payload["drift"])
+            self.assertEqual(chk_payload["hardening_state"], "hardened_no_sandbox")
+
+            rc_st, st_payload = harden_mod.cmd_status(
+                parser.parse_args(["status", "--claude-dir", str(self.claude_dir), "--harness-dir", str(REPO_ROOT)])
+            )
+            self.assertEqual(rc_st, 0)
+            self.assertEqual(st_payload["hardening_state"], "hardened_no_sandbox")
+            self.assertIs(st_payload["os_sandbox"], False)
+            self.assertIs(st_payload["hmac_key"]["expected"], False)
+            self.assertIs(st_payload["hmac_key"]["present"], False)
+
+    def test_cmd_harden_win32_stray_hmac_key_refuses_and_rotate_purges(self) -> None:
+        hs = _import_runtime_state()
+        harden_mod = _import_harden()
+        parser = harden_mod.build_parser()
+
+        with mock.patch.object(sys, "platform", "win32"):
+            rc_h, _ = harden_mod.cmd_harden(
+                parser.parse_args(
+                    [
+                        "harden",
+                        "--allow-uncontained-windows",
+                        "--claude-dir",
+                        str(self.claude_dir),
+                        "--harness-dir",
+                        str(REPO_ROOT),
+                    ]
+                )
+            )
+            self.assertEqual(rc_h, 0)
+
+            # Seed stray hmac.key + sealed plan + check cache + stop state
+            vdir = self.claude_dir / "verify-state"
+            vdir.mkdir(parents=True, exist_ok=True)
+            kpath = vdir / "hmac.key"
+            kpath.write_bytes(b"k" * 32)
+
+            ledger_obj = {"plan_id": "demo-win", "active_phase_id": "P1", "project_root": str(self.repo)}
+            ledger_bytes = (json.dumps(ledger_obj, indent=2) + "\n").encode("utf-8")
+            (self.state_dir / "plan-ledger.json").write_bytes(ledger_bytes)
+            ppath = hs._plan_state_path(str(self.home), str(self.state_dir), claude_dir=self.claude_dir)
+            hs._atomic_write_json(
+                ppath,
+                {
+                    "version": 1,
+                    "state_dir": hs._canonical_path(str(self.state_dir)),
+                    "project_root": hs._canonical_path(str(self.repo)),
+                    "sealed": True,
+                    "needs_reseal": False,
+                    "ledger_hmac": "deadbeef" * 8,
+                },
+            )
+            cpath = hs._checks_state_path(str(self.home), str(self.repo), claude_dir=self.claude_dir)
+            hs._atomic_write_json(cpath, {"version": 1, "checks": {"k": {"cmd": "ruff"}}})
+
+            # status and check report degraded_drift and ntfs-default mode
+            _, st_drift = harden_mod.cmd_status(
+                parser.parse_args(["status", "--claude-dir", str(self.claude_dir), "--harness-dir", str(REPO_ROOT)])
+            )
+            self.assertEqual(st_drift["hardening_state"], "degraded_drift")
+            self.assertIs(st_drift["hmac_key"]["expected"], False)
+            self.assertIs(st_drift["hmac_key"]["present"], True)
+            self.assertEqual(st_drift["hmac_key"]["mode"], "ntfs-default")
+            self.assertIs(st_drift["hmac_key"]["valid_length"], True)
+
+            rc_chk, chk_drift = harden_mod.cmd_check(
+                parser.parse_args(["check", "--claude-dir", str(self.claude_dir), "--harness-dir", str(REPO_ROOT)])
+            )
+            self.assertEqual(rc_chk, 1)
+            self.assertTrue(chk_drift["drift"])
+
+            # Plain harden refuses in degraded_drift
+            with self.assertRaises(harden_mod.RefusalError) as ctx:
+                harden_mod.cmd_harden(
+                    parser.parse_args(
+                        [
+                            "harden",
+                            "--allow-uncontained-windows",
+                            "--claude-dir",
+                            str(self.claude_dir),
+                            "--harness-dir",
+                            str(REPO_ROOT),
+                        ]
+                    )
+                )
+            self.assertIn("--rotate-key", str(ctx.exception))
+
+            # --rotate-key unlinks stray hmac.key, purges caches, does NOT mint a new key
+            rc_rot, rot_payload = harden_mod.cmd_harden(
+                parser.parse_args(
+                    [
+                        "harden",
+                        "--rotate-key",
+                        "--claude-dir",
+                        str(self.claude_dir),
+                        "--harness-dir",
+                        str(REPO_ROOT),
+                    ]
+                )
+            )
+            self.assertEqual(rc_rot, 0)
+            self.assertEqual(rot_payload["hardening_state"], "hardened_no_sandbox")
+            self.assertFalse(kpath.exists())
+            self.assertEqual(list(vdir.glob("checks-*.json")), [])
+            self.assertEqual(len(rot_payload["unresealed_plans"]), 1)
+            self.assertTrue(hs.is_needs_reseal(str(self.home), str(self.state_dir), claude_dir=self.claude_dir))
+
+            # --reseal-plans writes .ledger-digest unkeyed and clears needs_reseal without minting hmac.key
+            rc_res, res_payload = harden_mod.cmd_harden(
+                parser.parse_args(
+                    [
+                        "harden",
+                        "--reseal-plans",
+                        "--claude-dir",
+                        str(self.claude_dir),
+                        "--harness-dir",
+                        str(REPO_ROOT),
+                    ]
+                )
+            )
+            self.assertEqual(rc_res, 0)
+            self.assertEqual(res_payload["hardening_state"], "hardened_no_sandbox")
+            self.assertFalse(kpath.exists())
+            self.assertEqual(len(res_payload["resealed_plans"]), 1)
+            self.assertEqual(res_payload["resealed_plans"][0]["status"], "resealed")
+            self.assertFalse(hs.is_needs_reseal(str(self.home), str(self.state_dir), claude_dir=self.claude_dir))
+            self.assertTrue((self.state_dir / ".ledger-digest").is_file())
+            self.assertTrue(
+                hs.verify_ledger_hmac(str(self.home), str(self.state_dir), ledger_bytes, claude_dir=self.claude_dir)
+            )
 
 
 if __name__ == "__main__":

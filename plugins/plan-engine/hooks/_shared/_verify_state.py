@@ -6,14 +6,12 @@ Python 3.9+ stdlib only. Uses named exception tuples rather than `except (A, B):
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
-import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
@@ -22,6 +20,7 @@ if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 
 import _harness_contain  # noqa: E402
+import _harness_platform  # noqa: E402
 
 ABSENT_CHECK_FAST = "__ABSENT__"
 STATE_ERRORS = (OSError, ValueError)
@@ -70,12 +69,16 @@ def sha256_text(text: str) -> str:
 
 def resolve_claude_dir(home: Path | str | None = None) -> Path:
     home_str = str(home) if home is not None else ""
-    if home_str and os.path.realpath(home_str) != os.path.realpath(os.path.expanduser("~")):
+    win = _harness_platform.is_windows()
+    user_home = _harness_platform.resolve_home()
+    if home_str and _harness_platform.path_key_str(home_str, force_win32=win) != _harness_platform.path_key_str(
+        user_home, force_win32=win
+    ):
         return Path(home_str) / ".claude"
     env_dir = os.environ.get("CLAUDE_DIR") or os.environ.get("CLAUDE_CONFIG_DIR")
     if env_dir:
-        return Path(os.path.expanduser(env_dir))
-    return Path(home_str or os.path.expanduser("~")) / ".claude"
+        return Path(_harness_platform.msys_to_win_path(os.path.expanduser(env_dir), force_win32=win))
+    return Path(home_str or user_home) / ".claude"
 
 
 def state_dir(home: Path | str | None = None) -> Path:
@@ -83,7 +86,9 @@ def state_dir(home: Path | str | None = None) -> Path:
 
 
 def state_path(root: Path | str, home: Path | str | None = None) -> Path:
-    key = sha256_text(os.path.realpath(str(root)))[:16]
+    key = sha256_text(
+        _harness_platform.path_key_str(str(root), force_win32=_harness_platform.is_windows())
+    )[:16]
     return state_dir(home) / f"stop-{key}.json"
 
 
@@ -99,19 +104,8 @@ def read_state(root: Path | str, home: Path | str | None = None) -> dict[str, ob
 def write_state(root: Path | str, home: Path | str | None, data: dict[str, object]) -> None:
     path = state_path(root, home)
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        os.chmod(str(path.parent), 0o700)
-        fd, tmp = tempfile.mkstemp(prefix=f".{path.stem}.", dir=str(path.parent))
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(data, fh, indent=2, sort_keys=True)
-                fh.write("\n")
-            os.chmod(tmp, 0o600)
-            os.replace(tmp, str(path))
-        except BaseException:
-            with contextlib.suppress(OSError):
-                os.remove(tmp)
-            raise
+        text = json.dumps(data, indent=2, sort_keys=True) + "\n"
+        _harness_platform.atomic_write_text(path, text, mode=0o600, ensure_dir_mode=0o700)
     except STATE_ERRORS:
         return
 
@@ -269,7 +263,7 @@ def _default_run(args: list[str], cwd: str) -> subprocess.CompletedProcess[str]:
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
-        errors="replace",
+        **_harness_platform.UTF8_SUBPROCESS_KWARGS,
         timeout=3.0,
         check=False,
     )
@@ -448,21 +442,13 @@ def compute_tree_fingerprint(
         elif not os.path.lexists(full):
             blobs.pop(path, None)
     if to_hash:
-        try:
-            proc = subprocess.run(
-                [*git_prefix, "hash-object", "--no-filters", "--stdin-paths"],
-                cwd=root,
-                input="\n".join(to_hash) + "\n",
-                capture_output=True,
-                text=True,
-                errors="replace",
-                timeout=10.0,
-                check=False,
-            )
-        except SUBPROCESS_ERRORS:
-            return "unavailable"
-        shas = proc.stdout.split()
-        if proc.returncode != 0 or len(shas) != len(to_hash):
+        shas = _harness_platform.git_hash_object_stdin(
+            root,
+            _harness_contain.SAFE_GIT_ARGS,
+            to_hash,
+            timeout=10.0,
+        )
+        if shas is None:
             return "unavailable"
         blobs.update(zip(to_hash, shas))
 
@@ -508,7 +494,7 @@ def record_baseline(
         retries[session_id] = 0
     state: dict[str, object] = {
         "version": 1,
-        "root": os.path.realpath(root),
+        "root": _harness_platform.canonical_path(root, force_win32=_harness_platform.is_windows()),
         "start_head": head,
         "start_stash": stash,
         "check_fast_hash": cf_hash,
@@ -533,7 +519,7 @@ def ensure_baseline_fast(start_dir: str, home: str, session_id: str) -> None:
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            errors="replace",
+            **_harness_platform.UTF8_SUBPROCESS_KWARGS,
             timeout=2.0,
             check=False,
         )

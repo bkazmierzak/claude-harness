@@ -2,6 +2,7 @@
 # skill and developers all call these recipes; no check command is duplicated elsewhere.
 # Installed by claude-harness init-repo. Human-owned: Claude may not edit it.
 set shell := ["bash", "-euo", "pipefail", "-c"]
+set windows-shell := ["bash", "-euo", "pipefail", "-c"]
 
 # List recipes
 default:

@@ -39,6 +39,25 @@ STRIKE_LIMIT = 3  # TaskCompleted failures before the block message escalates to
 STOP_STRIKE_LIMIT = 3  # Stop claims blocked per session (resets on real user prompt, D11)
 _PROTOCOL_PATH = os.path.join(os.path.dirname(__file__), "protocol.md")
 
+_LOCK_ERRORS = (OSError, core.EngineError)
+_JSON_ERRORS = (OSError, ValueError)
+_SUBPROCESS_ERRORS = (OSError, subprocess.SubprocessError)
+_WIN_ABS_RE = re.compile(r"^[A-Za-z]:[/\\]")
+
+
+def _canon(path: str) -> str:
+    hp = core.harness_platform()
+    if hp is not None:
+        return hp.canonical_path(path)
+    return os.path.realpath(path)
+
+
+def _is_abs_path(path: str) -> bool:
+    if os.path.isabs(path):
+        return True
+    hp = core.harness_platform()
+    return bool(hp is not None and hp.is_windows() and _WIN_ABS_RE.match(path))
+
 
 def _matches_agent(agent: Any, expected: str) -> bool:
     if not isinstance(agent, str) or not agent or not expected:
@@ -219,9 +238,11 @@ def _resolve_tool_context(data: Dict[str, Any], *, check_hmac: bool = False,
     ti = data.get("tool_input") or {}
     path = ti.get("file_path") or ti.get("notebook_path") or ""
     cwd_raw = data.get("cwd") or os.getcwd()
-    cwd = os.path.realpath(cwd_raw)
+    cwd = _canon(cwd_raw)
+    hp = core.harness_platform()
     if isinstance(path, str) and path:
-        target = path if os.path.isabs(path) else os.path.realpath(os.path.join(cwd, path))
+        p_exp = hp.msys_to_win_path(path) if hp is not None else path
+        target = _canon(p_exp) if _is_abs_path(p_exp) else _canon(os.path.join(cwd, p_exp))
         cand = os.path.dirname(target) or target
         ctx = _active_ctx_for(cand, check_hmac=check_hmac, seal_if_missing=seal_if_missing,
                               keep_sealed_completed=keep_sealed_completed)
@@ -242,12 +263,27 @@ def _resolve_tool_context(data: Dict[str, Any], *, check_hmac: bool = False,
     if keep_sealed_completed:
         hs = core.harness_state()
         if hs is not None:
+            seen_keys = {hp.path_key_str(r) for r in roots} if hp is not None else set(roots)
             for sroot in hs.sealed_roots(core.home()):
-                if sroot not in roots:
+                skey = hp.path_key_str(sroot) if hp is not None else sroot
+                if skey not in seen_keys:
+                    seen_keys.add(skey)
                     roots.append(sroot)
     if isinstance(cmd, str) and cmd:
+        cmd_norm = cmd.replace("\\", "/")
+        cmd_low = cmd_norm.lower()
+        win = hp is not None and hp.is_windows()
         for root in roots:
-            if root in cmd:
+            root_norm = _canon(root).replace("\\", "/")
+            matched = root in cmd or root_norm in cmd_norm
+            if not matched and win:
+                if root_norm.lower() in cmd_low:
+                    matched = True
+                elif len(root_norm) >= 2 and root_norm[1] == ":" and root_norm[0].isalpha():
+                    msys_root = f"/{root_norm[0].lower()}{root_norm[2:]}"
+                    if msys_root in cmd_low:
+                        matched = True
+            if matched:
                 ctx = _active_ctx_for(root, check_hmac=check_hmac, seal_if_missing=seal_if_missing,
                                       keep_sealed_completed=keep_sealed_completed)
                 if ctx is not None:
@@ -372,6 +408,12 @@ def _session_security_warnings() -> List[str]:
             "HMAC sealing is disabled (unkeyed .ledger-digest mode; hmac.key NOT minted). "
             "Run 'claude-harness harden' in your terminal."
         )
+    elif status == "hardened_no_sandbox":
+        warnings.append(
+            "NOTICE [plan-engine]: Native Windows host running without OS sandbox containment "
+            "(hmac.key disabled, unkeyed .ledger-digest mode). "
+            "Use WSL2 + bwrap for adversarial OS containment."
+        )
     elif status == "degraded_drift":
         warnings.append(
             f"CRITICAL [plan-engine]: Host hardening drifted ({missing}) while hmac.key exists on disk "
@@ -467,11 +509,11 @@ def _capture(ctx: Ctx, source: str, text: str, data: Dict[str, Any],
     try:
         lock.__enter__()
         locked = True
-    except (OSError, core.EngineError):
+    except _LOCK_ERRORS:
         locked = False
     try:
         core.append_prompt(ctx.proj.path(core.PROMPTS_LOG), record)
-    except (OSError, ValueError):
+    except _JSON_ERRORS:
         pass
     finally:
         if locked:
@@ -498,7 +540,7 @@ def _read_reminder_state(proj: Project) -> Optional[Dict[str, Any]]:
         with open(proj.path(core.LAST_REMINDER_STATE), encoding="utf-8") as fh:
             raw = json.load(fh)
         return raw if isinstance(raw, dict) else None
-    except (OSError, ValueError):
+    except _JSON_ERRORS:
         return None
 
 
@@ -715,7 +757,7 @@ def on_pre_tool(data: Dict[str, Any]) -> int:
     tool = data.get("tool_name") or ""
     ti = data.get("tool_input") or {}
     agent = data.get("agent_type") or ""
-    cwd = os.path.realpath(data.get("cwd") or os.getcwd())
+    cwd = _canon(data.get("cwd") or os.getcwd())
     proj = ctx.proj
     lock_msg = core.lockout_reason(proj)
     if ctx.corrupt:
@@ -770,7 +812,7 @@ def on_pre_tool(data: Dict[str, Any]) -> int:
                 f"(corrupt plan state in {proj.state_dir}). Recover the ledger or remove the "
                 "corrupt state and re-initialize with /plan-init before editing code."))
         return 0
-    plan_root = os.path.realpath(ctx.ledger.get("project_root") or proj.root)
+    plan_root = _canon(ctx.ledger.get("project_root") or proj.root)
     strict = bool(ctx.ledger.get("strict_scope_lock", True)) and ctx.phase is not None
     if tool == "Bash":
         cmd = ti.get("command") or ""
@@ -860,7 +902,18 @@ def on_pre_tool(data: Dict[str, Any]) -> int:
         return 0
     allowed = ctx.phase.get("allowed_paths", [])
     if guards.under(target, plan_root):
-        rel = os.path.relpath(target, plan_root).replace(os.sep, "/")
+        hp = core.harness_platform()
+        norm_t = target.replace("\\", "/")
+        norm_r = plan_root.replace("\\", "/").rstrip("/")
+        if hp is not None and hp.is_windows():
+            if norm_t.casefold() == norm_r.casefold():
+                rel = "."
+            elif norm_t.casefold().startswith(norm_r.casefold() + "/"):
+                rel = norm_t[len(norm_r) + 1:]
+            else:
+                rel = os.path.relpath(norm_t, norm_r).replace("\\", "/")
+        else:
+            rel = os.path.relpath(target, plan_root).replace(os.sep, "/")
         if not guards.path_allowed(rel, allowed):
             return block(ctx, "pre-tool", (
                 f"Blocked by plan-engine scope lock: {rel} is outside {ctx.phase['id']} allowed_paths "
@@ -944,7 +997,7 @@ def _post_bash_verify_hmac(ctx: Ctx, data: Dict[str, Any]) -> Tuple[Optional[int
             t_phase: Optional[str] = None
             if subcmd == "transition-phase":
                 _s, t_status, t_phase = guards.ledger_cli_ticket_info(
-                    cmd, os.path.realpath(data.get("cwd") or os.getcwd()), sdir, agent
+                    cmd, _canon(data.get("cwd") or os.getcwd()), sdir, agent
                 )
             fail_reject_sub = subcmd in ("init", "deactivate", "restore-ledger") or (
                 subcmd == "transition-phase" and t_status == "completed"
@@ -1022,7 +1075,7 @@ def _post_bash_verify_hmac(ctx: Ctx, data: Dict[str, Any]) -> Tuple[Optional[int
         if lock_msg and not dig_tampered and led_after is not None:
             from . import guards
 
-            cwd = os.path.realpath(data.get("cwd") or os.getcwd())
+            cwd = _canon(data.get("cwd") or os.getcwd())
             subcmd, _ts, _tp = guards.ledger_cli_ticket_info(cmd, cwd, sdir, agent)
             if _cli_only_in(cmd, subcmd, _LOCKOUT_READONLY_SUBS) or (
                 subcmd is None and _is_readonly_bash(cmd, cwd)
@@ -1064,7 +1117,7 @@ def on_post_bash(data: Dict[str, Any]) -> int:
         return 0
     if not ctx.ledger.get("strict_scope_lock", True) or ctx.phase is None or not ctx.proj.is_git:
         return 0
-    plan_root = os.path.realpath(ctx.ledger.get("project_root") or ctx.proj.root)
+    plan_root = _canon(ctx.ledger.get("project_root") or ctx.proj.root)
     allowed = ctx.phase.get("allowed_paths", [])
     from . import gitops, guards
 
@@ -1098,7 +1151,7 @@ def on_verifier_bash(data: Dict[str, Any]) -> int:
     proj = Project(data.get("cwd") or os.getcwd())
     ledger, _ = core.load_ledger(proj)
     cmd = (data.get("tool_input") or {}).get("command") or ""
-    cwd = os.path.realpath(data.get("cwd") or os.getcwd())
+    cwd = _canon(data.get("cwd") or os.getcwd())
     reason = guards.verifier_check(cmd, declared_commands(ledger), cwd, proj.root)
     if reason:
         print(f"Blocked (phase-verifier is read-only): {reason} Allowed: read-only inspection "
@@ -1271,7 +1324,7 @@ def _read_cv_state(path: str) -> Optional[Dict[str, Any]]:
         with open(path, encoding="utf-8") as fh:
             raw = json.load(fh)
         return raw if isinstance(raw, dict) else None
-    except (OSError, ValueError):
+    except _JSON_ERRORS:
         return None
 
 
@@ -1283,13 +1336,15 @@ def _safe_git_args() -> Tuple[str, ...]:
 
 
 def _git_out(root: str, args: List[str]) -> Tuple[int, str]:
+    hp = core.harness_platform()
+    utf8_kwargs = hp.UTF8_SUBPROCESS_KWARGS if hp is not None else {"encoding": "utf-8", "errors": "replace"}
     try:
         proc = subprocess.run(
             ["git", *_safe_git_args(), *args], cwd=root, stdin=subprocess.DEVNULL,
-            capture_output=True, text=True, errors="replace", timeout=3.0, check=False,
+            capture_output=True, text=True, timeout=3.0, check=False, **utf8_kwargs,
         )
         return proc.returncode, proc.stdout
-    except (OSError, subprocess.SubprocessError):
+    except _SUBPROCESS_ERRORS:
         return 1, ""
 
 
@@ -1341,7 +1396,7 @@ def _verification_plugin_installed(cdir: str) -> bool:
     try:
         with open(reg_path, encoding="utf-8") as fh:
             raw = json.load(fh)
-    except (OSError, ValueError):
+    except _JSON_ERRORS:
         return False
     if not isinstance(raw, dict):
         return False
@@ -1361,9 +1416,11 @@ def _cv_stop_blocked(proj: Project, session_id: str) -> bool:
     if vs is not None and hasattr(vs, "state_path"):
         state_file = str(vs.state_path(proj.root, core.home()))
     else:
+        hp = core.harness_platform()
+        key_str = hp.path_key_str(proj.root) if hp is not None else os.path.realpath(proj.root)
         state_file = os.path.join(
             cdir, "verify-state",
-            f"stop-{core.sha256_text(os.path.realpath(proj.root))[:16]}.json",
+            f"stop-{core.sha256_text(key_str)[:16]}.json",
         )
     cv_active_host = (
         os.path.isfile(state_file)

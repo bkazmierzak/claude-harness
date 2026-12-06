@@ -19,6 +19,9 @@ from .ledger import (
     next_ready_phase, require_phase, unpassed, validate_spec,
 )
 
+_LOCK_ERRORS = (OSError, EngineError)
+_SUBPROCESS_ERRORS = (OSError, subprocess.SubprocessError)
+
 
 def out(obj: Any) -> None:
     print(json.dumps(obj, indent=2, ensure_ascii=False) if not isinstance(obj, str) else obj)
@@ -98,7 +101,7 @@ def cmd_status(args: argparse.Namespace) -> int:
                     core.set_reanchor(proj, ledger.get("active_phase_id"), "repaired corrupt .needs-reanchor")
                     print("plan-engine: warning: corrupt .needs-reanchor repaired with a fresh nonce; "
                           "read checkpoint and run ack-reanchor", file=sys.stderr)
-        except (OSError, EngineError) as exc:
+        except _LOCK_ERRORS as exc:
             print(f"plan-engine: warning: could not repair corrupt .needs-reanchor ({exc})", file=sys.stderr)
     phase = find_phase(ledger, ledger.get("active_phase_id"))
     fp = None
@@ -147,15 +150,29 @@ def cmd_detect_baseline(args: argparse.Namespace) -> int:
         found.append(f"{runner} test")
     pyproject_has_pytest = False
     if has("pyproject.toml"):
-        with open(os.path.join(root, "pyproject.toml"), errors="ignore") as fh:
+        with open(os.path.join(root, "pyproject.toml"), encoding="utf-8", errors="replace") as fh:
             pyproject_has_pytest = "pytest" in fh.read()
     has_pytest_layout = (
         (has("pytest.ini", "conftest.py", "tox.ini") or pyproject_has_pytest or has("tests"))
         and has("pyproject.toml", "setup.py", "setup.cfg", "pytest.ini", "requirements.txt")
     )
+    hp = core.harness_platform()
+    if sys.platform == "win32":
+        py_bins: List[str] = []
+        cmd_py = "python"
+        for cand in ("python3", "python"):
+            resolved = shutil.which(cand)
+            if resolved and not (hp is not None and hp.is_windows_apps_stub(resolved)):
+                if not py_bins:
+                    cmd_py = cand
+                py_bins.append(cand)
+        if sys.executable and sys.executable not in py_bins:
+            py_bins.append(sys.executable)
+    else:
+        py_bins = ["python3"] if sys.executable == "python3" else ["python3", sys.executable]
+        cmd_py = "python3"
     if has_pytest_layout:
         has_pytest = False
-        py_bins = ["python3"] if sys.executable == "python3" else ["python3", sys.executable]
         for py_bin in py_bins:
             try:
                 probe = subprocess.run(
@@ -170,15 +187,15 @@ def cmd_detect_baseline(args: argparse.Namespace) -> int:
                 break
             except FileNotFoundError:
                 continue
-            except (OSError, subprocess.SubprocessError):
+            except _SUBPROCESS_ERRORS:
                 has_pytest = False
                 break
         if has_pytest:
-            found.append("python3 -m pytest -q")
+            found.append(f"{cmd_py} -m pytest -q")
         elif has("tests"):
-            found.append("python3 -m unittest discover -s tests -q")
+            found.append(f"{cmd_py} -m unittest discover -s tests -q")
     elif has("tests"):
-        found.append("python3 -m unittest discover -s tests -q")
+        found.append(f"{cmd_py} -m unittest discover -s tests -q")
     if has("Cargo.toml"):
         found.append("cargo test")
     if has("go.mod"):
@@ -186,13 +203,13 @@ def cmd_detect_baseline(args: argparse.Namespace) -> int:
     for mk in ("Makefile", "makefile", "GNUmakefile"):
         p = os.path.join(root, mk)
         if os.path.exists(p):
-            with open(p, errors="ignore") as fh:
+            with open(p, encoding="utf-8", errors="replace") as fh:
                 if re.search(r"^test\s*:", fh.read(), re.M):
                     found.append("make test")
     for jf in ("justfile", "Justfile", ".justfile"):
         p = os.path.join(root, jf)
         if os.path.exists(p):
-            with open(p, errors="ignore") as fh:
+            with open(p, encoding="utf-8", errors="replace") as fh:
                 text = fh.read()
             for recipe in ("check-fast", "check", "test"):
                 if re.search(rf"^{re.escape(recipe)}\b[^\n]*:", text, re.M):
@@ -243,7 +260,13 @@ def cmd_init(args: argparse.Namespace) -> int:
     proj = Project(args.cwd)
     if proj.is_git:
         top = core.git_toplevel(proj.cwd)
-        if top and top != proj.root:
+        hp = core.harness_platform()
+        mismatch = (
+            hp.path_key_str(top) != hp.path_key_str(proj.root)
+            if (top and hp is not None)
+            else bool(top and top != proj.root)
+        )
+        if top and mismatch:
             raise EngineError(f"walk-up root {proj.root} != git toplevel {top}; run from the repo root")
     existing, _ = core.load_ledger(proj)
     if existing is not None:
@@ -492,7 +515,8 @@ def _is_trivial_verify_cmd(vc: Any, depth: int = 0) -> bool:
         if not seg.argv:
             return True
         cmd0 = seg.argv[0]
-        b0 = os.path.basename(cmd0)
+        hp = core.harness_platform()
+        b0 = hp.norm_cmd_name(cmd0) if hp is not None else os.path.basename(cmd0)
         if cmd0 in _TRIVIAL_NOOP_CMDS or b0 in ("true", ":", "echo", "printf"):
             return True
         if b0 == "exit" and (len(seg.argv) == 1 or seg.argv[1] == "0"):
@@ -521,7 +545,8 @@ def _is_trivial_verify_cmd(vc: Any, depth: int = 0) -> bool:
         if not seg.argv:
             return False
         cmd0 = seg.argv[0]
-        b0 = os.path.basename(cmd0)
+        hp = core.harness_platform()
+        b0 = hp.norm_cmd_name(cmd0) if hp is not None else os.path.basename(cmd0)
         if cmd0 in _FALSE_NOOP_CMDS or b0 == "false":
             return True
         return b0 == "exit" and len(seg.argv) >= 2 and seg.argv[1] != "0"

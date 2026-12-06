@@ -6,8 +6,8 @@
   1. `plan-engine:phase-implementer` implements one phase.
   2. `plan-engine:phase-verifier`, given ONLY the phase ID, verifies independently.
   3. `TaskUpdate` completed runs the gate.
-  4. `python3 "$PLAN_ENGINE_CLI" transition-phase <Pn> --status completed` auto-commits the checkpoint (never push).
+  4. `python3 "$PLAN_ENGINE_CLI" transition-phase <Pn> --status completed` (or `"$PLAN_ENGINE_PY" "$PLAN_ENGINE_CLI"` on Windows Git Bash) auto-commits the checkpoint (never push).
 - Any mid-execution user decision, constraint change, or unscoped requirement -> `/plan-triage` (verbatim ADR) BEFORE further code edits.
-- Plan state lives only on disk: `python3 "$PLAN_ENGINE_CLI" status`. Never reconstruct plan, scope or decisions from chat memory or a compaction summary.
+- Plan state lives only on disk: `python3 "$PLAN_ENGINE_CLI" status` (or `"$PLAN_ENGINE_PY" "$PLAN_ENGINE_CLI" status`). Never reconstruct plan, scope or decisions from chat memory or a compaction summary.
 - If an edit is blocked for re-anchoring: read the checkpoint file, then `bash "$PLAN_ENGINE_ACK" <REANCHOR-TOKEN>`.
 - Never edit `plan-ledger.json`, hooks, plugin files, or settings directly, and never bypass hooks (`--no-verify`, `core.hooksPath`).

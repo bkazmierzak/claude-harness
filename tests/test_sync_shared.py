@@ -16,10 +16,22 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 SYNC_SCRIPT = REPO_ROOT / "scripts" / "sync-shared.py"
 EXPECTED_PLUGINS = ("verification", "plan-engine", "python-hooks")
 EXPECTED_SHARED_MAP = {
-    "verification": ("_harness_contain.py", "_harness_state.py", "_verify_state.py"),
-    "plan-engine": ("_harness_contain.py", "_harness_state.py", "_verify_state.py"),
-    "python-hooks": ("_harness_contain.py",),
+    "verification": ("_harness_platform.py", "_harness_contain.py", "_harness_state.py", "_verify_state.py"),
+    "plan-engine": ("_harness_platform.py", "_harness_contain.py", "_harness_state.py", "_verify_state.py"),
+    "python-hooks": ("_harness_platform.py", "_harness_contain.py"),
 }
+_SYMLINK_ERRORS = (OSError, NotImplementedError)
+
+
+def _can_symlink(base: Path) -> bool:
+    probe = base / ".symlink-probe"
+    target = base / "VERSION"
+    try:
+        os.symlink(str(target), str(probe))
+    except _SYMLINK_ERRORS:
+        return False
+    probe.unlink()
+    return True
 
 
 def _seed_temp_repo(tmp: Path) -> Path:
@@ -32,7 +44,7 @@ def _seed_temp_repo(tmp: Path) -> Path:
     shutil.copy2(REPO_ROOT / "pyproject.toml", root / "pyproject.toml")
     shutil.copy2(REPO_ROOT / ".claude-plugin" / "marketplace.json", root / ".claude-plugin" / "marketplace.json")
     shutil.copy2(REPO_ROOT / "core" / "protected-paths.json", root / "core" / "protected-paths.json")
-    for fname in ("_harness_contain.py", "_harness_state.py", "_verify_state.py"):
+    for fname in ("_harness_platform.py", "_harness_contain.py", "_harness_state.py", "_verify_state.py"):
         shutil.copy2(REPO_ROOT / "core" / "runtime" / fname, root / "core" / "runtime" / fname)
     for plugin in EXPECTED_PLUGINS:
         pdir = root / "plugins" / plugin / ".claude-plugin"
@@ -153,21 +165,22 @@ class TestSyncSharedScript(unittest.TestCase):
             self.assertIn("_harness_contain.py", chk_drift.stdout + chk_drift.stderr)
             target.write_bytes(orig)
 
-            # Symlink inside plugins/ fails --check
-            sym = root / "plugins" / "verification" / "hooks" / "bad-link"
-            os.symlink(str(root / "VERSION"), str(sym))
-            chk_sym = _run_sync(root, "--check")
-            self.assertEqual(chk_sym.returncode, 1)
-            self.assertIn("symlink", (chk_sym.stdout + chk_sym.stderr).lower())
-            sym.unlink()
+            # Symlink inside plugins/ fails --check (skip only symlink creation if runner lacks privilege)
+            if _can_symlink(root):
+                sym = root / "plugins" / "verification" / "hooks" / "bad-link"
+                os.symlink(str(root / "VERSION"), str(sym))
+                chk_sym = _run_sync(root, "--check")
+                self.assertEqual(chk_sym.returncode, 1)
+                self.assertIn("symlink", (chk_sym.stdout + chk_sym.stderr).lower())
+                sym.unlink()
 
-            # Symlink in _shared/ is replaced by regular file when sync runs
-            target.unlink()
-            os.symlink(str(root / "core" / "runtime" / "_harness_contain.py"), str(target))
-            self.assertEqual(_run_sync(root, "--check").returncode, 1)
-            self.assertEqual(_run_sync(root).returncode, 0)
-            self.assertFalse(target.is_symlink())
-            self.assertEqual(_run_sync(root, "--check").returncode, 0)
+                # Symlink in _shared/ is replaced by regular file when sync runs
+                target.unlink()
+                os.symlink(str(root / "core" / "runtime" / "_harness_contain.py"), str(target))
+                self.assertEqual(_run_sync(root, "--check").returncode, 1)
+                self.assertEqual(_run_sync(root).returncode, 0)
+                self.assertFalse(target.is_symlink())
+                self.assertEqual(_run_sync(root, "--check").returncode, 0)
 
             # Version mismatch in plugin.json fails --check
             pj = root / "plugins" / "verification" / ".claude-plugin" / "plugin.json"
@@ -193,6 +206,81 @@ class TestSyncSharedScript(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertEqual(_run_sync(root, "--check").returncode, 0)
+
+    def test_check_protected_paths_validates_win32_overlay(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = _seed_temp_repo(Path(td))
+            self.assertEqual(_run_sync(root).returncode, 0)
+            pp_path = root / "core" / "protected-paths.json"
+            base = json.loads(pp_path.read_text(encoding="utf-8"))
+
+            # Valid win32_overlay passes --check
+            valid = dict(base)
+            valid["win32_overlay"] = {
+                "read_deny": ["~/_netrc", "~/AppData/Roaming/GitHub CLI/**"],
+                "sandbox_deny_read": ["~/_netrc"],
+                "sandbox_allow_write": ["~/AppData/Local/uv/cache"],
+            }
+            pp_path.write_text(json.dumps(valid), encoding="utf-8")
+            res_ok = _run_sync(root, "--check")
+            self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+
+            # Non-dict win32_overlay fails --check
+            bad_type = dict(base)
+            bad_type["win32_overlay"] = ["not-a-dict"]
+            pp_path.write_text(json.dumps(bad_type), encoding="utf-8")
+            self.assertEqual(_run_sync(root, "--check").returncode, 1)
+
+            # Non-list or empty string entry in win32_overlay fails --check
+            bad_list = dict(base)
+            bad_list["win32_overlay"] = {"read_deny": [""]}
+            pp_path.write_text(json.dumps(bad_list), encoding="utf-8")
+            self.assertEqual(_run_sync(root, "--check").returncode, 1)
+
+            # Forbidden plan-state or plugins/data entries inside win32_overlay deny lists fail --check
+            for deny_key in ("read_deny", "edit_write_deny", "sandbox_deny_read", "sandbox_deny_write"):
+                for forbidden in ("~/.claude/plan-state", "~/.claude/plugins/data"):
+                    with self.subTest(deny_key=deny_key, forbidden=forbidden):
+                        bad_overlay = dict(base)
+                        bad_overlay["win32_overlay"] = {deny_key: [forbidden]}
+                        pp_path.write_text(json.dumps(bad_overlay), encoding="utf-8")
+                        res = _run_sync(root, "--check")
+                        self.assertEqual(res.returncode, 1)
+                        self.assertIn("win32_overlay", res.stdout + res.stderr)
+
+    def test_atomic_write_copy_retries_on_permission_error_and_skips_chmod_on_win32(self) -> None:
+        import importlib.util
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location("sync_shared_mod", SYNC_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "src.py"
+            dst = Path(td) / "dst.py"
+            src.write_bytes(b"print('ok')\n")
+
+            real_replace = os.replace
+            attempts = {"count": 0}
+
+            def flaky_replace(a: str, b: str) -> None:
+                attempts["count"] += 1
+                if attempts["count"] <= 3:
+                    raise PermissionError("sharing violation")
+                real_replace(a, b)
+
+            with (
+                mock.patch.object(mod.os, "replace", side_effect=flaky_replace),
+                mock.patch.object(mod.os, "chmod") as mock_chmod,
+                mock.patch.object(mod.sys, "platform", "win32"),
+            ):
+                mod._atomic_write_copy(src, dst)
+
+            self.assertEqual(attempts["count"], 4)
+            mock_chmod.assert_not_called()
+            self.assertEqual(dst.read_bytes(), b"print('ok')\n")
 
 
 if __name__ == "__main__":

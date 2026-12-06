@@ -8,7 +8,6 @@ Python 3.9+ stdlib only. Uses named exception tuples rather than `except (A, B):
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import hashlib
 import hmac
 import json
@@ -17,13 +16,19 @@ import re
 import secrets
 import stat
 import sys
-import tempfile
 import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+
+import _harness_platform  # noqa: E402
+
 STATE_ERRORS = (OSError, ValueError, TypeError, RecursionError)
+_LEDGER_READ_ERRORS = (OSError, UnicodeDecodeError, ValueError, RecursionError)
 TICKET_TTL_S = 1800.0
 MAX_VALID_HMACS = 64
 MAX_VERDICT_HMACS = 64
@@ -60,11 +65,12 @@ _HOOKS_KEY_RE = re.compile(r"^[ \t]*hooks[ \t]*:", re.M)
 
 
 def _canonical_path(path: str) -> str:
-    return os.path.realpath(path)
+    return _harness_platform.canonical_path(path, force_win32=_harness_platform.is_windows())
 
 
 def _path_key(path: str) -> str:
-    return hashlib.sha256(_canonical_path(path).encode("utf-8", "surrogateescape")).hexdigest()[:16]
+    key_str = _harness_platform.path_key_str(path, force_win32=_harness_platform.is_windows())
+    return hashlib.sha256(key_str.encode("utf-8", "surrogateescape")).hexdigest()[:16]
 
 
 def _canonical_json_bytes(obj: Any) -> bytes:
@@ -81,12 +87,16 @@ def _sha256_bytes(payload: bytes) -> str:
 def resolve_claude_dir(home: str = "", claude_dir: Path | str | None = None) -> Path:
     if claude_dir is not None and str(claude_dir):
         return Path(claude_dir)
-    if home and os.path.realpath(home) != os.path.realpath(os.path.expanduser("~")):
+    win = _harness_platform.is_windows()
+    user_home = _harness_platform.resolve_home()
+    if home and _harness_platform.path_key_str(home, force_win32=win) != _harness_platform.path_key_str(
+        user_home, force_win32=win
+    ):
         return Path(home) / ".claude"
     env_dir = os.environ.get("CLAUDE_DIR") or os.environ.get("CLAUDE_CONFIG_DIR")
     if env_dir:
-        return Path(os.path.expanduser(env_dir))
-    return Path(home or os.path.expanduser("~")) / ".claude"
+        return Path(_harness_platform.msys_to_win_path(os.path.expanduser(env_dir), force_win32=win))
+    return Path(home or user_home) / ".claude"
 
 
 def verify_state_dir(home: str = "", *, claude_dir: Path | str | None = None) -> Path:
@@ -119,11 +129,6 @@ def _lock_path_for(target: Path) -> Path:
     return target.with_name(f".{target.name}.lock")
 
 
-def _ensure_dir_0700(vdir: Path) -> None:
-    vdir.mkdir(parents=True, exist_ok=True)
-    os.chmod(str(vdir), 0o700)
-
-
 def _atomic_write_bytes(
     path: Path,
     data: bytes,
@@ -131,29 +136,12 @@ def _atomic_write_bytes(
     *,
     ensure_0700: bool = True,
 ) -> None:
-    if ensure_0700:
-        _ensure_dir_0700(path.parent)
-    else:
-        path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=f".{path.stem}.", dir=str(path.parent))
-    try:
-        with contextlib.suppress(OSError):
-            os.fchmod(fd, mode)
-        view = memoryview(data)
-        written = 0
-        while written < len(view):
-            written += os.write(fd, view[written:])
-        os.close(fd)
-        fd = -1
-        os.chmod(tmp, mode)
-        os.replace(tmp, str(path))
-    except BaseException:
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-        with contextlib.suppress(OSError):
-            os.remove(tmp)
-        raise
+    _harness_platform.atomic_write_bytes(
+        path,
+        data,
+        mode=mode,
+        ensure_dir_mode=0o700 if ensure_0700 else None,
+    )
 
 
 def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
@@ -163,18 +151,8 @@ def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
 
 @contextlib.contextmanager
 def _locked(target: Path) -> Iterator[None]:
-    _ensure_dir_0700(target.parent)
-    lock_p = _lock_path_for(target)
-    fd = os.open(str(lock_p), os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        with contextlib.suppress(OSError):
-            os.fchmod(fd, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX)
+    with _harness_platform.exclusive_lock(_lock_path_for(target)):
         yield
-    finally:
-        with contextlib.suppress(OSError):
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
 
 
 def _read_json_dict(path: Path) -> dict[str, Any] | None:
@@ -192,26 +170,32 @@ def matches_agent_type(agent_type: Any, expected: str) -> bool:
 
 
 def _claude_subpath_candidates(cdir: Path, rel: str) -> set[str]:
-    clean_rel = rel.lstrip("/")
-    raw_cdir = str(cdir).rstrip("/")
+    clean_rel = rel.replace("\\", "/").lstrip("/")
+    raw_cdir = str(cdir).replace("\\", "/").rstrip("/")
+    abs_cdir = os.path.abspath(str(cdir)).replace("\\", "/").rstrip("/")
+    real_cdir = _canonical_path(str(cdir)).replace("\\", "/").rstrip("/")
     cands = {
         f"~/.claude/{clean_rel}",
         f"$HOME/.claude/{clean_rel}",
         f"${{HOME}}/.claude/{clean_rel}",
-        f"{os.path.abspath(str(cdir)).rstrip('/')}/{clean_rel}",
-        f"{os.path.realpath(str(cdir)).rstrip('/')}/{clean_rel}",
+        f"{abs_cdir}/{clean_rel}",
+        f"{real_cdir}/{clean_rel}",
     }
     if raw_cdir:
         cands.add(f"{raw_cdir}/{clean_rel}")
+    if _harness_platform.is_windows():
+        cands.update({c.lower() for c in list(cands)})
     return cands
 
 
 def _norm_path_entry(raw: Any) -> str:
     if not isinstance(raw, str):
         return ""
-    val = raw.strip()
+    val = raw.strip().replace("\\", "/")
     if len(val) > 1 and val.endswith("/"):
         val = val.rstrip("/")
+    if _harness_platform.is_windows():
+        return val.lower()
     return val
 
 
@@ -281,13 +265,67 @@ def is_host_hardened(claude_dir: Path | str) -> tuple[bool, list[str]]:
     return len(missing) == 0, missing
 
 
+def is_host_hardened_win32(claude_dir: Path | str) -> tuple[bool, list[str]]:
+    cdir = Path(claude_dir)
+    settings_path = cdir / "settings.json"
+    try:
+        data = _read_json_dict(settings_path)
+    except STATE_ERRORS:
+        data = None
+    if not isinstance(data, dict):
+        return False, ["settings.json missing or invalid"]
+
+    missing: list[str] = []
+    perms = data.get("permissions")
+    raw_deny = perms.get("deny") if isinstance(perms, dict) else None
+    deny_list = raw_deny if isinstance(raw_deny, list) else []
+    read_targets = _extract_deny_rule_targets(deny_list, "Read")
+    edit_targets = _extract_deny_rule_targets(deny_list, "Edit")
+
+    vstate_cands = _claude_subpath_candidates(cdir, "verify-state")
+    vstate_glob_cands = _claude_subpath_candidates(cdir, "verify-state/**")
+    pcache_glob_cands = _claude_subpath_candidates(cdir, "plugins/cache/**")
+
+    if not ((read_targets & vstate_cands) and (read_targets & vstate_glob_cands)):
+        missing.append("permissions.deny(Read(verify-state) & Read(verify-state/**))")
+    if not (edit_targets & pcache_glob_cands):
+        missing.append("permissions.deny(Edit(plugins/cache/**))")
+
+    env_map = data.get("env")
+    if not isinstance(env_map, dict) or env_map.get("CLAUDE_CODE_ENABLE_TODO_TOOLS") != "1":
+        missing.append("env.CLAUDE_CODE_ENABLE_TODO_TOOLS=1")
+
+    hardening_path = cdir / ".claude-harness-hardening.json"
+    try:
+        hardening_data = _read_json_dict(hardening_path) if hardening_path.is_file() else None
+    except STATE_ERRORS:
+        hardening_data = None
+    if not isinstance(hardening_data, dict) or hardening_data.get("allow_uncontained_windows") is not True:
+        missing.append("allow_uncontained_windows")
+
+    return len(missing) == 0, missing
+
+
 def has_hmac_key(home: str = "", *, claude_dir: Path | str | None = None) -> bool:
     kpath = _hmac_key_path(home, claude_dir=claude_dir)
     return os.path.lexists(str(kpath))
 
 
-def host_hardening_status(claude_dir: Path | str) -> tuple[str, list[str]]:
+def host_hardening_status(
+    claude_dir: Path | str,
+    *,
+    platform_name: str | None = None,
+) -> tuple[str, list[str]]:
     cdir = Path(claude_dir)
+    if _harness_platform.is_windows(platform_name):
+        if os.path.lexists(str(cdir / "verify-state" / "hmac.key")):
+            _, missing = is_host_hardened_win32(cdir)
+            if not missing:
+                missing.append("unexpected verify-state/hmac.key on native Windows")
+            return "degraded_drift", missing
+        ok, missing = is_host_hardened_win32(cdir)
+        return ("hardened_no_sandbox", []) if ok else ("unhardened", missing)
+
     hardened, missing = is_host_hardened(cdir)
     if hardened:
         return "hardened", []
@@ -303,12 +341,17 @@ def _read_hmac_key_if_present(
 ) -> bytes | None:
     kpath = _hmac_key_path(home, claude_dir=claude_dir)
     vdir = kpath.parent
+    win = _harness_platform.is_windows()
     try:
         dir_st = os.lstat(str(vdir))
-        if not stat.S_ISDIR(dir_st.st_mode) or (stat.S_IMODE(dir_st.st_mode) & 0o077) != 0:
+        if not stat.S_ISDIR(dir_st.st_mode):
+            return None
+        if not win and (stat.S_IMODE(dir_st.st_mode) & 0o077) != 0:
             return None
         key_st = os.lstat(str(kpath))
-        if not stat.S_ISREG(key_st.st_mode) or (stat.S_IMODE(key_st.st_mode) & 0o077) != 0:
+        if not stat.S_ISREG(key_st.st_mode):
+            return None
+        if not win and (stat.S_IMODE(key_st.st_mode) & 0o077) != 0:
             return None
         data = kpath.read_bytes()
     except OSError:
@@ -334,6 +377,8 @@ def mint_hmac_key(
     rotate: bool = False,
     claude_dir: Path | str | None = None,
 ) -> bytes:
+    if _harness_platform.is_windows():
+        raise PermissionError("hmac.key is disabled on native Windows (no OS sandbox containment)")
     cdir = resolve_claude_dir(home, claude_dir)
     hardened, missing = is_host_hardened(cdir)
     if not hardened:
@@ -348,7 +393,8 @@ def mint_hmac_key(
                 if stat.S_ISREG(key_st.st_mode):
                     existing = kpath.read_bytes()
                     if len(existing) == 32:
-                        os.chmod(str(kpath), 0o600)
+                        if not _harness_platform.IS_WINDOWS:
+                            os.chmod(str(kpath), 0o600)
                         return existing
             except OSError:
                 pass
@@ -519,8 +565,8 @@ def verify_ledger_hmac(
         if seal_if_missing:
             return sign_ledger_host(home, state_dir, ledger_bytes, claude_dir=cdir) is not None
         return True
-    if status == "unhardened" and not has_hmac_key(home, claude_dir=cdir):
-        # Genuine unhardened host: operate in unkeyed .ledger-digest mode without minting/sealing.
+    if status in ("unhardened", "hardened_no_sandbox") and not has_hmac_key(home, claude_dir=cdir):
+        # Genuine unhardened or hardened_no_sandbox host: operate in unkeyed .ledger-digest mode without minting/sealing.
         return True
     # degraded_drift: refuse seal_if_missing so unsealed work cannot proceed under an exposed key.
     return not seal_if_missing
@@ -714,7 +760,8 @@ def purge_untrusted_state_and_rotate_key(
     claude_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     cdir = resolve_claude_dir(home, claude_dir)
-    hardened, missing = is_host_hardened(cdir)
+    win32 = _harness_platform.is_windows()
+    hardened, missing = is_host_hardened_win32(cdir) if win32 else is_host_hardened(cdir)
     if not hardened:
         raise PermissionError(
             f"Host is not hardened ({', '.join(missing)}); refusing rotate-key purge"
@@ -754,24 +801,34 @@ def purge_untrusted_state_and_rotate_key(
                 proj_root = str(pdata.get("project_root") or "")
                 if not proj_root and sdir:
                     proj_root = _infer_project_root(sdir)
+                was_sealed = bool(pdata.get("sealed"))
+                was_needs_reseal = bool(pdata.get("needs_reseal"))
                 pdata["gate_passes"] = {}
                 pdata["verdicts"] = {}
                 pdata["tickets"] = {}
                 pdata["valid_ledger_hmacs"] = []
                 pdata.pop("ledger_hmac", None)
                 pdata["sealed"] = False
-                pdata["needs_reseal"] = True
+                mark_reseal = (not win32) or was_sealed or was_needs_reseal
+                pdata["needs_reseal"] = mark_reseal
                 _atomic_write_json(ppath, pdata)
-                ledger_path = str(Path(sdir) / "plan-ledger.json") if sdir else ""
-                unresealed_plans.append(
-                    {
-                        "project_root": proj_root,
-                        "state_dir": sdir,
-                        "ledger_path": ledger_path,
-                    }
-                )
+                if mark_reseal:
+                    ledger_path = str(Path(sdir) / "plan-ledger.json") if sdir else ""
+                    unresealed_plans.append(
+                        {
+                            "project_root": proj_root,
+                            "state_dir": sdir,
+                            "ledger_path": ledger_path,
+                        }
+                    )
 
-    mint_hmac_key(home, rotate=True, claude_dir=cdir)
+    if win32:
+        kpath = _hmac_key_path(home, claude_dir=cdir)
+        with _locked(kpath), contextlib.suppress(OSError):
+            if os.path.lexists(str(kpath)):
+                kpath.unlink()
+    else:
+        mint_hmac_key(home, rotate=True, claude_dir=cdir)
     return {
         "deleted_checks": deleted_checks,
         "cleared_stops": cleared_stops,
@@ -785,16 +842,24 @@ def reseal_plans(
     claude_dir: Path | str | None = None,
 ) -> list[dict[str, str]]:
     cdir = resolve_claude_dir(home, claude_dir)
-    hardened, missing = is_host_hardened(cdir)
+    win32 = _harness_platform.is_windows()
+    hardened, missing = is_host_hardened_win32(cdir) if win32 else is_host_hardened(cdir)
     if not hardened:
         raise PermissionError(
             f"Host is not hardened ({', '.join(missing)}); refusing reseal-plans"
         )
-    key = _read_trusted_hmac_key(home, claude_dir=cdir)
-    if key is None:
-        raise PermissionError(
-            "Trusted hmac.key is missing or invalid; run 'claude-harness harden --rotate-key' first"
-        )
+    if win32:
+        if has_hmac_key(home, claude_dir=cdir):
+            raise PermissionError(
+                "Unexpected hmac.key present on native Windows; run 'claude-harness harden --rotate-key' first"
+            )
+        key: bytes | None = None
+    else:
+        key = _read_trusted_hmac_key(home, claude_dir=cdir)
+        if key is None:
+            raise PermissionError(
+                "Trusted hmac.key is missing or invalid; run 'claude-harness harden --rotate-key' first"
+            )
     vdir = verify_state_dir(home, claude_dir=cdir)
     results: list[dict[str, str]] = []
     if not vdir.is_dir():
@@ -853,7 +918,7 @@ def reseal_plans(
             try:
                 ledger_bytes = ledger_path.read_bytes()
                 ledger_obj = json.loads(ledger_bytes.decode("utf-8"))
-            except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+            except _LEDGER_READ_ERRORS:
                 ledger_obj = None
                 ledger_bytes = b""
             if not isinstance(ledger_obj, dict):
@@ -873,20 +938,32 @@ def reseal_plans(
                 continue
 
             needs = bool(state.get("needs_reseal"))
-            unsealed_active = (not state.get("sealed")) and (ledger_obj.get("active_phase_id") is not None)
-            if not needs and not unsealed_active:
-                results.append(
-                    {
-                        "plan_state": str(ppath),
-                        "project_root": proj_root,
-                        "state_dir": sdir,
-                        "ledger_path": str(ledger_path),
-                        "status": "already_sealed",
-                    }
-                )
-                continue
+            if win32:
+                if not needs and not state.get("sealed"):
+                    results.append(
+                        {
+                            "plan_state": str(ppath),
+                            "project_root": proj_root,
+                            "state_dir": sdir,
+                            "ledger_path": str(ledger_path),
+                            "status": "already_sealed",
+                        }
+                    )
+                    continue
+            else:
+                unsealed_active = (not state.get("sealed")) and (ledger_obj.get("active_phase_id") is not None)
+                if not needs and not unsealed_active:
+                    results.append(
+                        {
+                            "plan_state": str(ppath),
+                            "project_root": proj_root,
+                            "state_dir": sdir,
+                            "ledger_path": str(ledger_path),
+                            "status": "already_sealed",
+                        }
+                    )
+                    continue
 
-            sig = compute_hmac(key, ledger_bytes)
             digest_hex = _sha256_bytes(_canonical_json_bytes(ledger_obj)) + "\n"
             _atomic_write_bytes(
                 Path(sdir) / ".ledger-digest",
@@ -898,10 +975,18 @@ def reseal_plans(
             state["state_dir"] = _canonical_path(sdir)
             if proj_root:
                 state["project_root"] = proj_root
-            state["sealed"] = True
-            state["needs_reseal"] = False
-            state["ledger_hmac"] = sig
-            state["valid_ledger_hmacs"] = [sig]
+            if win32:
+                state["sealed"] = False
+                state["needs_reseal"] = False
+                state.pop("ledger_hmac", None)
+                state["valid_ledger_hmacs"] = []
+            else:
+                assert key is not None
+                sig = compute_hmac(key, ledger_bytes)
+                state["sealed"] = True
+                state["needs_reseal"] = False
+                state["ledger_hmac"] = sig
+                state["valid_ledger_hmacs"] = [sig]
             _atomic_write_json(ppath, state)
             results.append(
                 {
@@ -1175,13 +1260,16 @@ def detect_legacy_v2(claude_dir: Path | str) -> list[str]:
     if os.path.lexists(str(manifest)):
         findings.append(f"Legacy manifest present: {manifest}")
 
+    norm_cdir = str(cdir).replace("\\", "/").rstrip("/")
+    abs_cdir = os.path.abspath(str(cdir)).replace("\\", "/").rstrip("/")
+    real_cdir = _canonical_path(str(cdir)).replace("\\", "/").rstrip("/")
     hook_prefixes = (
         "~/.claude/hooks/",
         "$HOME/.claude/hooks/",
         "${HOME}/.claude/hooks/",
-        f"{str(cdir).rstrip('/')}/hooks/",
-        f"{os.path.abspath(str(cdir)).rstrip('/')}/hooks/",
-        f"{os.path.realpath(str(cdir)).rstrip('/')}/hooks/",
+        f"{norm_cdir}/hooks/",
+        f"{abs_cdir}/hooks/",
+        f"{real_cdir}/hooks/",
     )
 
     settings_path = cdir / "settings.json"
@@ -1209,10 +1297,11 @@ def detect_legacy_v2(claude_dir: Path | str) -> list[str]:
                         cmd = hk.get("command")
                         if not isinstance(cmd, str) or not cmd:
                             continue
+                        cmd_norm = cmd.replace("\\", "/")
                         for script in LEGACY_V2_HOOK_SCRIPTS:
                             if script in matched_scripts:
                                 continue
-                            if any(f"{prefix}{script}" in cmd for prefix in hook_prefixes):
+                            if any(f"{prefix}{script}" in cmd_norm for prefix in hook_prefixes):
                                 matched_scripts.append(script)
             if matched_scripts:
                 findings.append(
@@ -1223,8 +1312,9 @@ def detect_legacy_v2(claude_dir: Path | str) -> list[str]:
         if isinstance(env, dict):
             cli_val = env.get("PLAN_ENGINE_CLI")
             if isinstance(cli_val, str) and cli_val.strip():
+                cli_norm = cli_val.replace("\\", "/")
                 cli_targets = tuple(f"{prefix}ledger-cli.py" for prefix in hook_prefixes)
-                if any(target in cli_val for target in cli_targets):
+                if any(target in cli_norm for target in cli_targets):
                     findings.append(f"Residual legacy settings.json env.PLAN_ENGINE_CLI={cli_val!r}")
 
     for agent_name in ("blind-reviewer.md", "phase-verifier.md"):
@@ -1238,7 +1328,7 @@ def detect_legacy_v2(claude_dir: Path | str) -> list[str]:
         m = _FRONTMATTER_RE.match(text)
         if m:
             fm = m.group(1)
-            if _HOOKS_KEY_RE.search(fm) and ".claude/hooks/" in fm:
+            if _HOOKS_KEY_RE.search(fm) and ".claude/hooks/" in fm.replace("\\", "/"):
                 findings.append(f"Legacy agent frontmatter hooks in {agent_path}")
 
     return findings

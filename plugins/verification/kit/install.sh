@@ -18,8 +18,19 @@ if [ -f .claude/verification.lock ]; then
 fi
 [ -f pyproject.toml ] || die "no pyproject.toml: the kit supports Python projects only"
 [ -f uv.lock ] || die "no uv.lock: the kit expects a uv project. Run 'uv lock' first to adopt uv."
+is_windows=0
+case "$(uname -s 2>/dev/null || echo unknown)" in
+  MINGW* | MSYS* | CYGWIN*) is_windows=1 ;;
+esac
+
 for tool in uv just ast-grep jq; do
-  command -v "$tool" >/dev/null 2>&1 || die "$tool is not installed (brew install $tool)"
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    if [ "$is_windows" -eq 1 ]; then
+      die "$tool is not installed (winget/scoop install $tool)"
+    else
+      die "$tool is not installed (brew install $tool)"
+    fi
+  fi
 done
 
 added=""
@@ -35,7 +46,7 @@ put() { # TEMPLATE DEST
     added=$(add_line "$added" "$2")
   fi
 }
-has() { grep -Eq "$1" pyproject.toml 2>/dev/null; }
+has() { tr -d '\r' < pyproject.toml 2>/dev/null | grep -Eq "$1"; }
 
 echo "Installing verification checks into $root"
 put justfile.template justfile
@@ -65,8 +76,8 @@ fi
 if [ -f mypy.ini ] || [ -f .mypy.ini ] || has '^\[tool\.mypy\]'; then
   warnings=$(add_line "$warnings" "mypy config found: the typecheck recipe uses basedpyright; switch it to mypy if you prefer.")
 fi
-if [ -f pytest.ini ] || has '^\[tool\.pytest' || grep -q '^\[tool:pytest\]' setup.cfg 2>/dev/null \
-  || grep -q '^\[pytest\]' tox.ini 2>/dev/null; then
+if [ -f pytest.ini ] || has '^\[tool\.pytest' || { [ -f setup.cfg ] && tr -d '\r' < setup.cfg 2>/dev/null | grep -q '^\[tool:pytest\]'; } \
+  || { [ -f tox.ini ] && tr -d '\r' < tox.ini 2>/dev/null | grep -q '^\[pytest\]'; }; then
   kept=$(add_line "$kept" "pytest config (existing, unchanged)")
 else
   put pytest.ini.template pytest.ini
@@ -74,7 +85,7 @@ fi
 
 missing=""
 for dep in pytest ruff basedpyright; do
-  grep -q "^name = \"$dep\"$" uv.lock || missing="$missing $dep"
+  tr -d '\r' < uv.lock | grep -q "^name = \"$dep\"$" || missing="$missing $dep"
 done
 if [ -n "$missing" ]; then
   echo "Adding dev dependencies:$missing"
@@ -98,7 +109,7 @@ fi
 
 touch .gitignore
 for line in ".verify-tmp/" ".env" ".env.*" "!.env.example" ".claude/settings.local.json"; do
-  grep -qxF -- "$line" .gitignore || printf '%s\n' "$line" >>.gitignore
+  tr -d '\r' < .gitignore | grep -qxF -- "$line" || printf '%s\n' "$line" >>.gitignore
 done
 
 if [ "$new_typecheck" = yes ] && ! uv run basedpyright >/dev/null 2>&1; then
@@ -111,10 +122,14 @@ if [ -f .pre-commit-config.yaml ] || [ -d .husky ]; then
 elif command -v lefthook >/dev/null 2>&1; then
   lefthook install >/dev/null
 else
-  warnings=$(add_line "$warnings" "lefthook not installed: git hooks inactive (brew install lefthook, then 'lefthook install').")
+  if [ "$is_windows" -eq 1 ]; then
+    warnings=$(add_line "$warnings" "lefthook not installed: git hooks inactive (winget/scoop install lefthook, then 'lefthook install').")
+  else
+    warnings=$(add_line "$warnings" "lefthook not installed: git hooks inactive (brew install lefthook, then 'lefthook install').")
+  fi
 fi
 
-if ! just --summary 2>/dev/null | tr ' ' '\n' | grep -qx check-fast; then
+if ! just --summary 2>/dev/null | tr -d '\r' | tr ' ' '\n' | grep -qx check-fast; then
   warnings=$(add_line "$warnings" "justfile has no check-fast recipe: copy the recipes from $kit/justfile.template. Until then the git hooks do nothing and the global Stop hook falls back to auto-detected checks (configured type checkers, ruff and pytest, but not the ast-grep rules) instead of the full gate.")
 fi
 

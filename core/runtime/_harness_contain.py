@@ -6,22 +6,28 @@ Python 3.9+ stdlib only. Uses named exception tuples rather than `except (A, B):
 
 from __future__ import annotations
 
-import contextlib
-import ctypes
 import json
 import os
 import shutil
-import signal
 import subprocess
 import sys
-import tempfile
 from collections.abc import Sequence
 from pathlib import Path
+
+_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+
+import _harness_platform  # noqa: E402
 
 SAFE_GIT_ARGS: tuple[str, ...] = ("-c", "core.fsmonitor=false", "-c", "core.quotepath=false")
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 INHERIT_NOTE = (
     "verify: checks ran inside the existing sandbox (nested sandbox-exec is not possible)"
+)
+WIN32_UNCONTAINED_NOTE = (
+    "verify: checks ran WITHOUT OS sandbox containment on native Windows "
+    "(opted in via --allow-uncontained-windows; use WSL2 + bwrap for adversarial containment)"
 )
 
 DENY_READ: tuple[str, ...] = (
@@ -34,6 +40,7 @@ DENY_READ: tuple[str, ...] = (
     "~/.netrc",
     "~/.claude/verify-state",
 )
+WIN32_DENY_READ: tuple[str, ...] = ("~/_netrc", "~/AppData/Roaming/GitHub CLI")
 ALLOW_WRITE_DEFAULT: tuple[str, ...] = ("~/.cache/uv", "~/.npm", "~/.cache/huggingface")
 
 ROOT_PROTECTED_REL: tuple[str, ...] = (
@@ -125,7 +132,11 @@ def sanitized_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
 
 
 def in_sandbox() -> bool:
+    if _harness_platform.is_windows():
+        return False
     try:
+        import ctypes
+
         libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
         fn = libc.sandbox_check
         fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
@@ -138,13 +149,20 @@ def in_sandbox() -> bool:
 def expand_home(raw: str, home: str) -> str:
     if raw == "~":
         return home
-    if raw.startswith("~/"):
+    if raw.startswith(("~/", "~\\")):
         return os.path.join(home, raw[2:])
     return raw
 
 
 def add_path_variants(out: list[str], seen: set[str], raw: str) -> None:
-    for candidate in (os.path.abspath(raw), os.path.realpath(raw)):
+    win = _harness_platform.is_windows()
+    if win:
+        expanded = _harness_platform.msys_to_win_path(raw, force_win32=True)
+        canon = _harness_platform.canonical_path(expanded, force_win32=True)
+        candidates = (expanded, canon)
+    else:
+        candidates = (os.path.abspath(raw), os.path.realpath(raw))
+    for candidate in candidates:
         if candidate not in seen:
             seen.add(candidate)
             out.append(candidate)
@@ -153,12 +171,16 @@ def add_path_variants(out: list[str], seen: set[str], raw: str) -> None:
 def _resolve_claude_dir(home: str = "", claude_dir: Path | str | None = None) -> Path:
     if claude_dir is not None and str(claude_dir):
         return Path(claude_dir)
-    if home and os.path.realpath(home) != os.path.realpath(os.path.expanduser("~")):
+    win = _harness_platform.is_windows()
+    user_home = _harness_platform.resolve_home()
+    if home and _harness_platform.path_key_str(home, force_win32=win) != _harness_platform.path_key_str(
+        user_home, force_win32=win
+    ):
         return Path(home) / ".claude"
     env_dir = os.environ.get("CLAUDE_DIR") or os.environ.get("CLAUDE_CONFIG_DIR")
     if env_dir:
-        return Path(os.path.expanduser(env_dir))
-    return Path(home or os.path.expanduser("~")) / ".claude"
+        return Path(_harness_platform.msys_to_win_path(os.path.expanduser(env_dir), force_win32=win))
+    return Path(home or user_home) / ".claude"
 
 
 def _find_plugin_root_from_file(hook_file: str) -> str | None:
@@ -235,6 +257,8 @@ def plugin_root_paths(
 
 def deny_read_paths(home: str) -> list[str]:
     entries: list[str] = list(DENY_READ)
+    if _harness_platform.is_windows():
+        entries.extend(WIN32_DENY_READ)
     settings_path = Path(home) / ".claude" / "settings.json"
     try:
         data = json.loads(settings_path.read_text(encoding="utf-8"))
@@ -287,8 +311,8 @@ def allow_write_paths(
     add_path_variants(out, seen, root)
     if git_common_dir:
         add_path_variants(out, seen, git_common_dir)
-    tmp = os.environ.get("TMPDIR") or tempfile.gettempdir()
-    add_path_variants(out, seen, tmp)
+    for tmp in _harness_platform.temp_dirs(force_win32=_harness_platform.is_windows()):
+        add_path_variants(out, seen, tmp)
     for entry in ALLOW_WRITE_DEFAULT:
         add_path_variants(out, seen, expand_home(entry, home))
     return out
@@ -396,11 +420,8 @@ def sandbox_profile_args(
 
 
 def _is_under_any(path: str, bases: Sequence[str]) -> bool:
-    for base in bases:
-        b = base.rstrip("/") or "/"
-        if path == b or path.startswith(b + "/"):
-            return True
-    return False
+    win = _harness_platform.is_windows()
+    return any(_harness_platform.is_under(path, base, force_win32=win) for base in bases)
 
 
 def bwrap_args(
@@ -452,35 +473,23 @@ def bwrap_args(
     return cmd
 
 
-def run_with_pgkill(
-    args: list[str],
-    cwd: str,
+run_with_pgkill = _harness_platform.run_with_tree_kill
+
+
+def win32_uncontained_opted_in(
+    home: str = "",
     *,
-    timeout: float,
-    env: dict[str, str] | None = None,
-) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.Popen(
-        args,
-        cwd=cwd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        errors="replace",
-        env=env,
-        start_new_session=True,
-    )
+    claude_dir: Path | str | None = None,
+) -> bool:
+    if os.environ.get("CLAUDE_HARNESS_ALLOW_UNCONTAINED_WINDOWS") == "1":
+        return True
+    cdir = _resolve_claude_dir(home, claude_dir)
+    hardening_path = cdir / ".claude-harness-hardening.json"
     try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-    except BaseException:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            proc.kill()
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            proc.communicate(timeout=5)
-        raise
-    return subprocess.CompletedProcess(args, proc.returncode, stdout, stderr)
+        raw = json.loads(hardening_path.read_text(encoding="utf-8"))
+    except SETTINGS_ERRORS:
+        return False
+    return isinstance(raw, dict) and raw.get("allow_uncontained_windows") is True
 
 
 def run_contained(
@@ -495,6 +504,7 @@ def run_contained(
     extra_env: dict[str, str] | None = None,
     noted: list[bool] | None = None,
     sandbox_exec: str | None = None,
+    claude_dir: Path | str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     env = sanitized_env(extra_env)
     if in_sandbox():
@@ -529,5 +539,19 @@ def run_contained(
                 git_common_dir=common_dir,
             )
             return run_with_pgkill([*bw_args, "--", *args], cwd, timeout=timeout, env=env)
+
+    if _harness_platform.is_windows():
+        if win32_uncontained_opted_in(home, claude_dir=claude_dir):
+            if noted is None or not noted:
+                print(WIN32_UNCONTAINED_NOTE, file=sys.stderr)
+                if noted is not None:
+                    noted.append(True)
+            return run_with_pgkill(args, cwd, timeout=timeout, env=env)
+        raise ContainmentUnavailable(
+            "No OS sandbox containment available on native Windows. "
+            "Re-run 'claude-harness harden --allow-uncontained-windows' "
+            "(or set CLAUDE_HARNESS_ALLOW_UNCONTAINED_WINDOWS=1) to run uncontained, "
+            "or run inside WSL2 + bwrap for OS-level containment."
+        )
 
     raise ContainmentUnavailable

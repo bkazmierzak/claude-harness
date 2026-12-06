@@ -369,6 +369,7 @@ class TestHarnessContain(unittest.TestCase):
         self.assertIn(self.contain.INHERIT_NOTE, stderr_buf.getvalue())
         self.assertEqual(noted, [True])
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX os.killpg test; Win32 Job Object covered in test_platform.py")
     def test_timeout_grandchild_cleanup_os_killpg(self) -> None:
         pid_file = self.tmp_root / "grandchild.pid"
         cmd = ["/bin/sh", "-c", f"sleep 30 & echo $! > '{pid_file}'; wait"]
@@ -451,6 +452,7 @@ class TestRuffContainment(unittest.TestCase):
                 ruff_on_edit.main()
             self.assertEqual((self.repo / "src" / "app.py").read_text(encoding="utf-8"), "x = 1\n")
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX .venv/bin + #!/bin/sh shim test; win32 covered in test_python_hooks.py")
     def test_venv_ruff_uses_run_contained_and_fallback_respects_version_pin(self) -> None:
         import _harness_contain
 
@@ -524,7 +526,7 @@ class TestRuffContainment(unittest.TestCase):
             ruff_on_edit.main()
         self.assertTrue(path_ruff_log.is_file())
 
-    @unittest.skipUnless(shutil.which("ruff"), "ruff binary required")
+    @unittest.skipIf(sys.platform == "win32" or not shutil.which("ruff"), "ruff binary required (POSIX .venv/bin shim)")
     def test_venv_ruff_formats_in_current_sandbox_without_inherit_note(self) -> None:
         real_ruff = shutil.which("ruff")
         assert real_ruff is not None
@@ -596,7 +598,7 @@ class TestCheckFastAndSessionPinning(unittest.TestCase):
             }
         )
         with (
-            mock.patch.dict(os.environ, {"HOME": str(self.home), "CLAUDE_PROJECT_DIR": str(self.repo)}, clear=False),
+            mock.patch.dict(os.environ, {"HOME": str(self.home), "USERPROFILE": str(self.home), "CLAUDE_PROJECT_DIR": str(self.repo)}, clear=False),
             mock.patch.object(sys, "stdin", io.StringIO(payload_start)),
         ):
             self.assertEqual(verify_session.main(), 0)
@@ -612,7 +614,7 @@ class TestCheckFastAndSessionPinning(unittest.TestCase):
         stderr_buf = io.StringIO()
         stop_payload = json.dumps({"session_id": "s-absent", "stop_hook_active": False})
         with (
-            mock.patch.dict(os.environ, {"HOME": str(self.home), "CLAUDE_PROJECT_DIR": str(self.repo)}, clear=False),
+            mock.patch.dict(os.environ, {"HOME": str(self.home), "USERPROFILE": str(self.home), "CLAUDE_PROJECT_DIR": str(self.repo)}, clear=False),
             mock.patch.object(sys, "stdin", io.StringIO(stop_payload)),
             mock.patch.object(sys, "stderr", stderr_buf),
         ):
@@ -634,7 +636,9 @@ class TestCheckFastAndSessionPinning(unittest.TestCase):
                 data["source"] = source
             with (
                 mock.patch.dict(
-                    os.environ, {"HOME": str(self.home), "CLAUDE_PROJECT_DIR": str(self.repo)}, clear=False
+                    os.environ,
+                    {"HOME": str(self.home), "USERPROFILE": str(self.home), "CLAUDE_PROJECT_DIR": str(self.repo)},
+                    clear=False,
                 ),
                 mock.patch.object(sys, "stdin", io.StringIO(json.dumps(data))),
             ):
@@ -899,6 +903,7 @@ class TestHardenAndSharedRuntime(unittest.TestCase):
             env = {
                 "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                 "HOME": str(home),
+                "USERPROFILE": str(home),
                 "CLAUDE_DIR": str(cdir),
                 "LC_ALL": "C",
                 "LANG": "C",
@@ -915,8 +920,9 @@ class TestHardenAndSharedRuntime(unittest.TestCase):
             )
             self.assertNotEqual(chk_pre.returncode, 0)
 
+            harden_args = ["harden", "--allow-uncontained-windows"] if sys.platform == "win32" else ["harden"]
             res = subprocess.run(
-                [sys.executable, str(HARDEN_PY), "harden", "--claude-dir", str(cdir), "--harness-dir", str(REPO_ROOT)],
+                [sys.executable, str(HARDEN_PY), *harden_args, "--claude-dir", str(cdir), "--harness-dir", str(REPO_ROOT)],
                 cwd=str(REPO_ROOT),
                 env=env,
                 capture_output=True,
@@ -924,7 +930,8 @@ class TestHardenAndSharedRuntime(unittest.TestCase):
                 timeout=60,
             )
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-            self.assertEqual(stat.S_IMODE((cdir / "verify-state" / "hmac.key").stat().st_mode), 0o600)
+            if sys.platform != "win32":
+                self.assertEqual(stat.S_IMODE((cdir / "verify-state" / "hmac.key").stat().st_mode), 0o600)
 
             chk = subprocess.run(
                 [sys.executable, str(HARDEN_PY), "check", "--claude-dir", str(cdir), "--harness-dir", str(REPO_ROOT)],
@@ -989,6 +996,7 @@ class TestHarnessState(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX hmac.key mint/chmod flow; win32 covered in test_win32_host_hardening_status_transitions")
     def test_key_permissions_and_hmac_ledger_tickets_verdict_and_checks(self) -> None:
         vdir = self.hs.verify_state_dir(str(self.home))
         self.assertEqual(vdir, self.home / ".claude" / "verify-state")
@@ -1132,6 +1140,303 @@ class TestHarnessState(unittest.TestCase):
             self.assertFalse(self.hs.has_state(str(ro_home), str(self.state_dir)))
         finally:
             (ro_home / ".claude").chmod(0o755)
+
+    def test_win32_host_hardening_status_transitions(self) -> None:
+        cdir = self.home / ".claude"
+        cdir.mkdir(parents=True, exist_ok=True)
+
+        # Missing settings.json -> unhardened
+        ok, missing = self.hs.is_host_hardened_win32(cdir)
+        self.assertFalse(ok)
+        self.assertEqual(missing, ["settings.json missing or invalid"])
+        st, st_missing = self.hs.host_hardening_status(cdir, platform_name="win32")
+        self.assertEqual(st, "unhardened")
+        self.assertEqual(st_missing, ["settings.json missing or invalid"])
+
+        # Missing controls -> unhardened
+        (cdir / "settings.json").write_text(json.dumps({"permissions": {"deny": []}}), encoding="utf-8")
+        ok, missing = self.hs.is_host_hardened_win32(cdir)
+        self.assertFalse(ok)
+        self.assertGreaterEqual(len(missing), 3)
+        st, _ = self.hs.host_hardening_status(cdir, platform_name="win32")
+        self.assertEqual(st, "unhardened")
+
+        # Controls present, no opt-in in .claude-harness-hardening.json -> unhardened (missing allow_uncontained_windows)
+        _write_hardened_settings_for_home(self.home)
+        ok, missing = self.hs.is_host_hardened_win32(cdir)
+        self.assertFalse(ok)
+        self.assertEqual(missing, ["allow_uncontained_windows"])
+        st, st_missing = self.hs.host_hardening_status(cdir, platform_name="win32")
+        self.assertEqual(st, "unhardened")
+        self.assertEqual(st_missing, ["allow_uncontained_windows"])
+
+        # Controls + opt-in, no hmac.key -> hardened_no_sandbox
+        (cdir / ".claude-harness-hardening.json").write_text(
+            json.dumps({"schema": 3, "allow_uncontained_windows": True}),
+            encoding="utf-8",
+        )
+        ok, missing = self.hs.is_host_hardened_win32(cdir)
+        self.assertTrue(ok, missing)
+        self.assertEqual(missing, [])
+        st, st_missing = self.hs.host_hardening_status(cdir, platform_name="win32")
+        self.assertEqual(st, "hardened_no_sandbox")
+        self.assertEqual(st_missing, [])
+
+        # mint_hmac_key refuses on win32; _read_trusted_hmac_key returns None
+        with mock.patch.object(sys, "platform", "win32"):
+            with self.assertRaises(PermissionError):
+                self.hs.mint_hmac_key(str(self.home))
+            self.assertIsNone(self.hs._read_trusted_hmac_key(str(self.home)))
+
+    def test_win32_stray_hmac_key_triggers_degraded_drift(self) -> None:
+        cdir = self.home / ".claude"
+        _write_hardened_settings_for_home(self.home)
+        (cdir / ".claude-harness-hardening.json").write_text(
+            json.dumps({"schema": 3, "allow_uncontained_windows": True}),
+            encoding="utf-8",
+        )
+        vdir = cdir / "verify-state"
+        vdir.mkdir(parents=True, exist_ok=True)
+        (vdir / "hmac.key").write_bytes(b"x" * 32)
+
+        st, missing = self.hs.host_hardening_status(cdir, platform_name="win32")
+        self.assertEqual(st, "degraded_drift")
+        self.assertEqual(missing, ["unexpected verify-state/hmac.key on native Windows"])
+
+        # Also when a control is dropped AND hmac.key exists -> degraded_drift with dropped control
+        (cdir / "settings.json").write_text(json.dumps({"permissions": {"deny": []}}), encoding="utf-8")
+        st2, missing2 = self.hs.host_hardening_status(cdir, platform_name="win32")
+        self.assertEqual(st2, "degraded_drift")
+        self.assertTrue(any("permissions.deny" in m for m in missing2), missing2)
+
+    def test_verify_ledger_hmac_allows_hardened_no_sandbox_unkeyed_and_recovery(self) -> None:
+        cdir = self.home / ".claude"
+        _write_hardened_settings_for_home(self.home)
+        (cdir / ".claude-harness-hardening.json").write_text(
+            json.dumps({"schema": 3, "allow_uncontained_windows": True}),
+            encoding="utf-8",
+        )
+        ledger_obj = {"plan_id": "p-win", "active_phase_id": "P1", "project_root": str(self.repo)}
+        ledger_bytes = (json.dumps(ledger_obj, indent=2) + "\n").encode("utf-8")
+        (self.state_dir / "plan-ledger.json").write_bytes(ledger_bytes)
+
+        with mock.patch.object(sys, "platform", "win32"):
+            self.assertTrue(
+                self.hs.verify_ledger_hmac(
+                    str(self.home),
+                    str(self.state_dir),
+                    ledger_bytes,
+                    seal_if_missing=True,
+                )
+            )
+            self.assertFalse(self.hs.has_hmac_key(str(self.home)))
+            self.assertFalse(self.hs.is_sealed(str(self.home), str(self.state_dir)))
+
+        # Seed stray hmac.key + sealed plan + checks + stop verified under win32 path key
+        (cdir / "verify-state").mkdir(parents=True, exist_ok=True)
+        (cdir / "verify-state" / "hmac.key").write_bytes(b"k" * 32)
+        with mock.patch.object(sys, "platform", "win32"):
+            ppath = self.hs._plan_state_path(str(self.home), str(self.state_dir))
+            self.hs._atomic_write_json(
+                ppath,
+                {
+                    "version": 1,
+                    "state_dir": self.hs._canonical_path(str(self.state_dir)),
+                    "project_root": self.hs._canonical_path(str(self.repo)),
+                    "sealed": True,
+                    "needs_reseal": False,
+                    "ledger_hmac": "deadbeef" * 8,
+                },
+            )
+            cpath = self.hs._checks_state_path(str(self.home), str(self.repo))
+            self.hs._atomic_write_json(cpath, {"version": 1, "checks": {"k": {"cmd": "ruff"}}})
+            _verify_state.write_state(str(self.repo), str(self.home), {"verified": ["k1"], "retries": {"s1": 1}})
+
+            # reseal_plans refuses while stray hmac.key is present
+            with self.assertRaises(PermissionError):
+                self.hs.reseal_plans(str(self.home))
+
+            rot = self.hs.purge_untrusted_state_and_rotate_key(str(self.home))
+            self.assertEqual(len(rot["deleted_checks"]), 1)
+            self.assertEqual(len(rot["cleared_stops"]), 1)
+            self.assertEqual(len(rot["unresealed_plans"]), 1)
+            self.assertFalse(self.hs.has_hmac_key(str(self.home)))
+            self.assertTrue(self.hs.is_needs_reseal(str(self.home), str(self.state_dir)))
+            self.assertFalse(
+                self.hs.verify_ledger_hmac(str(self.home), str(self.state_dir), ledger_bytes, seal_if_missing=True)
+            )
+
+            res = self.hs.reseal_plans(str(self.home))
+            self.assertEqual(len(res), 1)
+            self.assertEqual(res[0]["status"], "resealed")
+            self.assertFalse(self.hs.is_needs_reseal(str(self.home), str(self.state_dir)))
+            self.assertFalse(self.hs.is_sealed(str(self.home), str(self.state_dir)))
+            self.assertFalse(self.hs.has_hmac_key(str(self.home)))
+            self.assertTrue((self.state_dir / ".ledger-digest").is_file())
+            self.assertTrue(
+                self.hs.verify_ledger_hmac(str(self.home), str(self.state_dir), ledger_bytes, seal_if_missing=True)
+            )
+
+    def test_claude_subpath_candidates_normalizes_win32_backslashes(self) -> None:
+        win_cdir = Path("C:\\Users\\u\\.claude")
+        cands = self.hs._claude_subpath_candidates(win_cdir, "verify-state")
+        self.assertIn("C:/Users/u/.claude/verify-state", cands)
+        self.assertEqual(self.hs._norm_path_entry("C:\\Users\\u\\.claude\\verify-state\\"), "C:/Users/u/.claude/verify-state")
+
+        cdir = self.home / ".claude"
+        cdir.mkdir(parents=True, exist_ok=True)
+        (cdir / "settings.json").write_text(
+            json.dumps(
+                {
+                    "hooks": {
+                        "PreToolUse": [
+                            {
+                                "matcher": "Bash",
+                                "hooks": [
+                                    {"type": "command", "command": f'bash "{cdir}\\hooks\\guard_bash.py"'}
+                                ],
+                            }
+                        ]
+                    },
+                    "env": {"PLAN_ENGINE_CLI": f"{cdir}\\hooks\\ledger-cli.py"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        findings = self.hs.detect_legacy_v2(cdir)
+        self.assertEqual(len(findings), 2, findings)
+
+    def test_verify_state_write_retries_sharing_violation(self) -> None:
+        real_replace = os.replace
+        calls = 0
+
+        def flaky_replace(src: str, dst: str) -> None:
+            nonlocal calls
+            calls += 1
+            if calls <= 2:
+                raise PermissionError("sharing violation")
+            real_replace(src, dst)
+
+        with mock.patch.object(os, "replace", side_effect=flaky_replace):
+            _verify_state.write_state(str(self.repo), str(self.home), {"verified": ["a"], "retries": {"s": 0}})
+
+        self.assertEqual(calls, 3)
+        sp = _verify_state.state_path(str(self.repo), str(self.home))
+        raw = sp.read_bytes()
+        self.assertIn(b"\n", raw)
+        self.assertNotIn(b"\r\n", raw)
+
+    def test_run_contained_win32_requires_explicit_opt_in(self) -> None:
+        import _harness_contain
+        import _harness_platform
+
+        self.assertIs(_harness_contain.run_with_pgkill, _harness_platform.run_with_tree_kill)
+
+        real_isfile = os.path.isfile
+
+        def no_sandbox_exec(p: str) -> bool:
+            if p == _harness_contain.SANDBOX_EXEC:
+                return False
+            return real_isfile(p)
+
+        # Not opted in -> ContainmentUnavailable with guidance
+        with (
+            mock.patch.object(sys, "platform", "win32"),
+            mock.patch.object(os.path, "isfile", side_effect=no_sandbox_exec),
+            mock.patch.object(shutil, "which", return_value=None),
+        ):
+            self.assertFalse(_harness_contain.in_sandbox())
+            deny_reads = _harness_contain.deny_read_paths(str(self.home))
+            self.assertTrue(any("_netrc" in p for p in deny_reads), deny_reads)
+            self.assertTrue(any("GitHub CLI" in p for p in deny_reads), deny_reads)
+
+            with self.assertRaises(_harness_contain.ContainmentUnavailable) as ctx:
+                _harness_contain.run_contained(
+                    ["echo", "hi"],
+                    cwd=str(self.repo),
+                    root=str(self.repo),
+                    home=str(self.home),
+                    timeout=5.0,
+                )
+            msg = str(ctx.exception)
+            self.assertIn("--allow-uncontained-windows", msg)
+            self.assertIn("WSL2", msg)
+            self.assertIn("bwrap", msg)
+
+        # Opted in via .claude-harness-hardening.json
+        cdir = self.home / ".claude"
+        cdir.mkdir(parents=True, exist_ok=True)
+        (cdir / ".claude-harness-hardening.json").write_text(
+            json.dumps({"schema": 3, "allow_uncontained_windows": True}),
+            encoding="utf-8",
+        )
+        captured_envs: list[dict[str, str]] = []
+
+        def fake_run(args: list[str], cwd: str, *, timeout: float, env: dict[str, str] | None = None):
+            captured_envs.append(dict(env or {}))
+            return subprocess.CompletedProcess(args, 0, stdout="ok\n", stderr="")
+
+        noted: list[bool] = []
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch.object(sys, "platform", "win32"),
+            mock.patch.object(os.path, "isfile", side_effect=no_sandbox_exec),
+            mock.patch.object(shutil, "which", return_value=None),
+            mock.patch.object(_harness_contain, "run_with_pgkill", side_effect=fake_run),
+            mock.patch.dict(
+                os.environ,
+                {"FOO_TOKEN": "secret1", "AWS_SECRET_ACCESS_KEY": "secret2", "KEEP_VAR": "yes"},
+                clear=False,
+            ),
+            mock.patch.object(sys, "stderr", stderr_buf),
+        ):
+            res1 = _harness_contain.run_contained(
+                ["echo", "ok"],
+                cwd=str(self.repo),
+                root=str(self.repo),
+                home=str(self.home),
+                timeout=5.0,
+                noted=noted,
+            )
+            res2 = _harness_contain.run_contained(
+                ["echo", "ok2"],
+                cwd=str(self.repo),
+                root=str(self.repo),
+                home=str(self.home),
+                timeout=5.0,
+                noted=noted,
+            )
+
+        self.assertEqual(res1.returncode, 0)
+        self.assertEqual(res2.returncode, 0)
+        self.assertEqual(noted, [True])
+        self.assertEqual(stderr_buf.getvalue().count(_harness_contain.WIN32_UNCONTAINED_NOTE), 1)
+        self.assertEqual(len(captured_envs), 2)
+        self.assertNotIn("FOO_TOKEN", captured_envs[0])
+        self.assertNotIn("AWS_SECRET_ACCESS_KEY", captured_envs[0])
+        self.assertEqual(captured_envs[0].get("KEEP_VAR"), "yes")
+
+        # Opted in via CLAUDE_HARNESS_ALLOW_UNCONTAINED_WINDOWS=1
+        (cdir / ".claude-harness-hardening.json").unlink()
+        with (
+            mock.patch.object(sys, "platform", "win32"),
+            mock.patch.dict(os.environ, {"CLAUDE_HARNESS_ALLOW_UNCONTAINED_WINDOWS": "1"}, clear=False),
+        ):
+            self.assertTrue(_harness_contain.win32_uncontained_opted_in(str(self.home)))
+            with (
+                mock.patch.object(os.path, "isfile", side_effect=no_sandbox_exec),
+                mock.patch.object(shutil, "which", return_value=None),
+                mock.patch.object(_harness_contain, "run_with_pgkill", side_effect=fake_run),
+                mock.patch.object(sys, "stderr", io.StringIO()),
+            ):
+                res3 = _harness_contain.run_contained(
+                    ["echo", "env-opt"],
+                    cwd=str(self.repo),
+                    root=str(self.repo),
+                    home=str(self.home),
+                    timeout=5.0,
+                )
+        self.assertEqual(res3.returncode, 0)
 
 
 class TestPhase2GuardsNoActivePlan(unittest.TestCase):

@@ -65,6 +65,7 @@ class TestMigrateV2ToV3(unittest.TestCase):
     def _run_harden_py(self, *args: str) -> subprocess.CompletedProcess[str]:
         env = dict(os.environ)
         env["HOME"] = str(self.home)
+        env["USERPROFILE"] = str(self.home)
         env["CLAUDE_DIR"] = str(self.claude_dir)
         env.pop("CLAUDE_CONFIG_DIR", None)
         return subprocess.run(
@@ -257,7 +258,8 @@ class TestMigrateV2ToV3(unittest.TestCase):
         self.assertEqual(json.loads(res2.stdout)["removed_files"], [])
 
         # Now harden & check succeed
-        self.assertEqual(self._run_harden_py("harden").returncode, 0)
+        harden_args = ("harden", "--allow-uncontained-windows") if sys.platform == "win32" else ("harden",)
+        self.assertEqual(self._run_harden_py(*harden_args).returncode, 0)
         self.assertEqual(self._run_harden_py("check").returncode, 0)
 
     def test_migrate_manifest_deleted_cleans_residual_hooks_env_markers_and_signature_matched_agents_skills_skipping_custom(
@@ -311,7 +313,8 @@ class TestMigrateV2ToV3(unittest.TestCase):
         self.assertNotIn("plan-engine:begin", (self.claude_dir / "CLAUDE.md").read_text(encoding="utf-8"))
 
         # Now harden & check succeed
-        self.assertEqual(self._run_harden_py("harden").returncode, 0)
+        harden_args = ("harden", "--allow-uncontained-windows") if sys.platform == "win32" else ("harden",)
+        self.assertEqual(self._run_harden_py(*harden_args).returncode, 0)
         self.assertEqual(self._run_harden_py("check").returncode, 0)
 
         # With --force, custom content at legacy paths CAN be cleaned while unrelated custom files stay safe

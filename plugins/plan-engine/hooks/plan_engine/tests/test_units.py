@@ -6,6 +6,7 @@
 import copy
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -16,6 +17,33 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.realp
 
 from plan_engine import core, gitops, guards, hooks, ledger, render  # noqa: E402
 from plan_engine.core import EngineError  # noqa: E402
+
+SHELL_BIN = shutil.which("bash") or shutil.which("sh") or "/bin/sh"
+_SYMLINK_ERRORS = (OSError, NotImplementedError)
+
+
+def _home_env(home_dir: str, **extra: str) -> dict[str, str]:
+    env = {"HOME": home_dir, "USERPROFILE": home_dir}
+    env.update(extra)
+    return env
+
+
+def _can_symlink(base_dir: str) -> bool:
+    target = os.path.join(base_dir, ".sym_probe_target")
+    link = os.path.join(base_dir, ".sym_probe_link")
+    try:
+        with open(target, "w", encoding="utf-8") as fh:
+            fh.write("x")
+        os.symlink(target, link)
+        return True
+    except _SYMLINK_ERRORS:
+        return False
+    finally:
+        for p in (link, target):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
 
 def w(path, text):
     with open(path, "w") as fh:
@@ -61,6 +89,9 @@ def _harden_temp_home(home_dir: str, prefix: str = "~/.claude") -> bytes:
         "env": {"CLAUDE_CODE_ENABLE_TODO_TOOLS": "1"},
     }
     w(os.path.join(cdir, "settings.json"), json.dumps(settings, indent=2) + "\n")
+    if sys.platform == "win32":
+        w(os.path.join(cdir, ".claude-harness-hardening.json"), json.dumps({"schema": 3, "allow_uncontained_windows": True}, indent=2) + "\n")
+        return b""
     hs = core.harness_state()
     assert hs is not None
     return hs.mint_hmac_key(home_dir)
@@ -102,7 +133,7 @@ class TestCore(unittest.TestCase):
 
     def test_repo_shipped_state_is_ignored(self):
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h, \
-                mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h}):
+                mock.patch.dict(os.environ, _home_env(h, CLAUDE_PLAN_STATE_HOME=h)):
             home_projects = os.path.join(os.path.realpath(h), "projects") + os.sep
             p = core.Project(d)
             self.assertTrue(p.state_dir.startswith(home_projects))
@@ -123,7 +154,7 @@ class TestCore(unittest.TestCase):
         import io
         from plan_engine import cli
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h, \
-                mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h}):
+                mock.patch.dict(os.environ, _home_env(h, CLAUDE_PLAN_STATE_HOME=h)):
             p = core.Project(d)
             with core.Lock(p.state_dir):
                 core.save_ledger(p, ledger.build_ledger(SPEC, p.root))
@@ -152,7 +183,7 @@ class TestCore(unittest.TestCase):
 
     def test_digest_detects_out_of_band_edit(self):
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h, \
-                mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h}):
+                mock.patch.dict(os.environ, _home_env(h, CLAUDE_PLAN_STATE_HOME=h)):
             p = core.Project(d)
             led = ledger.build_ledger(SPEC, p.root)
             with core.Lock(p.state_dir):
@@ -324,7 +355,7 @@ class TestTaskCompletedBarrier(unittest.TestCase):
 
     def _run(self, retries_text=None, gate_raises=False):
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h, \
-                mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h}):
+                mock.patch.dict(os.environ, _home_env(h, CLAUDE_PLAN_STATE_HOME=h)):
             saved_gate = hooks.gate.run_gate
             try:
                 p = core.Project(d)
@@ -372,7 +403,7 @@ class TestReanchorLock(unittest.TestCase):
         self._d = tempfile.TemporaryDirectory()
         self._h = tempfile.TemporaryDirectory()
         patcher = mock.patch.dict(
-            os.environ, {"HOME": self._h.name, "CLAUDE_PLAN_STATE_HOME": self._h.name}
+            os.environ, _home_env(self._h.name, CLAUDE_PLAN_STATE_HOME=self._h.name)
         )
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -603,8 +634,10 @@ class TestGuards(unittest.TestCase):
         rv = "record-" + "verdict"
         with tempfile.TemporaryDirectory() as d, \
                 mock.patch.dict(os.environ, {"PLAN_ENGINE_CLI": cli_path}):
+            can_sym = _can_symlink(d)
             link = os.path.join(os.path.realpath(d), "v.py")
-            os.symlink(cli_path, link)
+            if can_sym:
+                os.symlink(cli_path, link)
             forms = ['python3 %s "%s" %s' % (opt, env, rv)
                      for opt in ["-u", "-I", "-B", "-E", "-O", "-OO", "-S", "-s", "-X dev", "-W ignore",
                                  "-b", "-q", "-v"]]
@@ -613,7 +646,7 @@ class TestGuards(unittest.TestCase):
                 'python3 "%s" %s' % (env, rv), "python3 '%s' %s" % (env, rv),
                 "cd %s && python3 ledger-cli.py %s" % (hooks_dir, rv),
                 "python3 ledger-cli.py %s" % rv, "python3 ./ledger-cli.py rec",
-                "python3 ./ledger-cli.py record-v", "python3 %s %s" % (link, rv), "%s %s" % (link, rv),
+                "python3 ./ledger-cli.py record-v",
                 "python3 %s %s" % (cli_path, rv), "%s %s" % (cli_path, rv),
                 'python3 "%s" --cwd x %s' % (env, rv), 'python3 "%s" reco' % env,
                 'python3 "%s" record-verd{ict,}' % env, 'S=%s; python3 "%s" "$S"' % (rv, env),
@@ -621,13 +654,17 @@ class TestGuards(unittest.TestCase):
                 "python3 -c \"__import__('plan_engine.cli').cli.main(['%s'])\"" % rv,
                 'python3 "%s" "$(echo %s)"' % (env, rv), 'python3 "%s" `echo rv`' % env,
             ]
+            if can_sym:
+                forms += ["python3 %s %s" % (link, rv), "%s %s" % (link, rv)]
             for c in forms:
                 for agent in ["", "phase-implementer"]:
                     self.assertIsNotNone(guards.check_bash(c, d, None, agent), (agent, c))
             # Still allowed for the verifier where the strict rule holds (check_bash and its classifier).
-            for c in ['python3 "%s" %s' % (env, rv), 'python3 "${PLAN_ENGINE_CLI}" %s' % rv,
-                      "python3 %s %s" % (cli_path, rv), "python3 %s %s" % (link, rv),
-                      "%s %s" % (cli_path, rv)]:
+            allowed_forms = ['python3 "%s" %s' % (env, rv), 'python3 "${PLAN_ENGINE_CLI}" %s' % rv,
+                             "python3 %s %s" % (cli_path, rv), "%s %s" % (cli_path, rv)]
+            if can_sym:
+                allowed_forms.append("python3 %s %s" % (link, rv))
+            for c in allowed_forms:
                 self.assertIsNone(guards.check_bash(c, d, None, "phase-verifier"), c)
                 if "${" not in c:  # the verifier classifier refuses '${' expansions on its own
                     self.assertIsNone(guards.verifier_check(c, []), c)
@@ -885,7 +922,7 @@ class TestVerifierArgPolicy(unittest.TestCase):
         the configuration of the repository git will use and refuses paths that do not exist, so the
         option-policy tests run where '.git' and 'grep' exist."""
         d = os.path.realpath(tempfile.mkdtemp())
-        self.addCleanup(lambda: subprocess.run(["rm", "-rf", d]))
+        self.addCleanup(lambda: shutil.rmtree(d, ignore_errors=True))
         subprocess.run(["git", "init", "-q", d], check=True)
         subprocess.run(["git", "init", "-q", "--bare", os.path.join(d, "grep")], check=True)
         return d
@@ -1404,7 +1441,9 @@ class TestVerifierArgPolicy(unittest.TestCase):
             w(evil, "open('pwned', 'w')\n")
             evil_ack = os.path.join(os.path.realpath(d), "ack-reanchor.sh")
             w(evil_ack, "touch pwned\n")
-            os.symlink(cli_path, os.path.join(d, "link-cli.py"))
+            can_sym = _can_symlink(d)
+            if can_sym:
+                os.symlink(cli_path, os.path.join(d, "link-cli.py"))
             denied = [
                 'python3 -c "open(\'pwned\',\'w\')  #ledger-cli.py" status',
                 'python3 -c "open(\'pwned\',\'w\') #ledger-cli.py" status',
@@ -1434,10 +1473,11 @@ class TestVerifierArgPolicy(unittest.TestCase):
                 "python3 %s --cwd /tmp record-verdict" % cli_path: ("cli", "record-verdict"),
                 "python3 %s --cwd=/tmp status" % cli_path: ("cli", "status"),
                 "python3.12 %s status" % cli_path: ("cli", "status"),
-                "python3 %s status" % os.path.join(d, "link-cli.py"): ("cli", "status"),
                 "%s status" % cli_path: ("cli", "status"),
                 "bash %s abc" % core.ACK_PATH: ("ack", None),
             }
+            if can_sym:
+                allowed["python3 %s status" % os.path.join(d, "link-cli.py")] = ("cli", "status")
             for c, want in allowed.items():
                 argv = guards.segments(guards.lex(c).toks)[0].argv
                 self.assertEqual(guards.sanctioned(argv), want, c)
@@ -1704,10 +1744,11 @@ class TestVerifierReadonlyConstructs(unittest.TestCase):
         self.assertIn("root", guards.verifier_check('cat x > "$TMPDIR/out.txt"', []))
         self.assertIsNotNone(self.check('mkdir -p "$TMPDIR/v"', root=False))
         # A temp path that resolves into the project (a symlink) is refused.
-        link = os.path.join(self.tmp, "proj")
-        os.symlink(self.root, link)
-        self.addCleanup(os.unlink, link)
-        self.assertIn("project root", self.check('echo x > "$TMPDIR/proj/f"'))
+        if _can_symlink(self.tmp):
+            link = os.path.join(self.tmp, "proj")
+            os.symlink(self.root, link)
+            self.addCleanup(os.unlink, link)
+            self.assertIn("project root", self.check('echo x > "$TMPDIR/proj/f"'))
         # Under the project even when the project itself lives in $TMPDIR.
         inner = os.path.join(self.tmp, "repo")
         os.mkdir(inner)
@@ -1729,7 +1770,7 @@ class TestGuardGapsP4(unittest.TestCase):
 
     def setUp(self):
         self.base = os.path.realpath(tempfile.mkdtemp())
-        self.addCleanup(lambda: subprocess.run(["rm", "-rf", self.base]))
+        self.addCleanup(lambda: shutil.rmtree(self.base, ignore_errors=True))
         self.repo = os.path.join(self.base, "repo")
         os.mkdir(self.repo)
 
@@ -1789,19 +1830,22 @@ class TestGuardGapsP4(unittest.TestCase):
         # entries (e.g. projects/ or verify-state/) must still block ~/.claude/^foo and ~/.claude/*.
         real_home = os.path.join(self.base, "partial-home")
         os.makedirs(real_home)
-        link_home = os.path.join(self.base, "partial-home-link")
-        os.symlink(real_home, link_home)
-        for home_val in (real_home, link_home):
+        home_candidates = [real_home]
+        if _can_symlink(self.base):
+            link_home = os.path.join(self.base, "partial-home-link")
+            os.symlink(real_home, link_home)
+            home_candidates.append(link_home)
+        for home_val in home_candidates:
             for setup in ("absent", "empty", "projects_only", "verify_state_only"):
                 claude_dir = os.path.join(real_home, ".claude")
-                subprocess.run(["rm", "-rf", claude_dir], check=True)
+                shutil.rmtree(claude_dir, ignore_errors=True)
                 if setup == "empty":
                     os.makedirs(claude_dir)
                 elif setup == "projects_only":
                     os.makedirs(os.path.join(claude_dir, "projects", "p1"))
                 elif setup == "verify_state_only":
                     os.makedirs(os.path.join(claude_dir, "verify-state"))
-                with mock.patch.dict(os.environ, {"HOME": home_val}):
+                with mock.patch.dict(os.environ, _home_env(home_val)):
                     for cmd in (
                         "rm -rf ~/.claude/^foo",
                         "rm -rf ~/.claude/*",
@@ -1816,7 +1860,7 @@ class TestGuardGapsP4(unittest.TestCase):
     def test_additional_harness_protected_paths_blocked(self):
         fake_home = os.path.join(self.base, "prot-home")
         os.makedirs(fake_home)
-        with mock.patch.dict(os.environ, {"HOME": fake_home}):
+        with mock.patch.dict(os.environ, _home_env(fake_home)):
             protected_targets = [
                 "~/.claude/verify-state",
                 "~/.claude/CLAUDE.md",
@@ -1882,7 +1926,7 @@ class TestGuardGapsP4(unittest.TestCase):
         fake_home = os.path.join(self.base, "home")
         os.makedirs(os.path.join(fake_home, ".claude", "hooks"))
         flag = "--no-" + "veri"
-        with mock.patch.dict(os.environ, {"HOME": fake_home, "EDITOR": "vim"}):
+        with mock.patch.dict(os.environ, _home_env(fake_home, EDITOR="vim")):
             denied = ["{rm,-rf} ~", "R=rm; $R -rf ~", "$(echo rm) -rf ~", "{mv,~/.claude} /tmp/x",
                       '"$(printf rm)" -rf ~', "`echo rm` -rf ~", 'R=rm; "$R" -rf ~',
                       "{git,commit} %s -m x" % flag, "for c in echo rm; do $c -rf ~; done",
@@ -1910,7 +1954,7 @@ class TestGuardGapsP4(unittest.TestCase):
         from unittest import mock
         fake_home = os.path.join(self.base, "home")
         os.makedirs(os.path.join(fake_home, ".claude", "hooks"))
-        with mock.patch.dict(os.environ, {"HOME": fake_home}):
+        with mock.patch.dict(os.environ, _home_env(fake_home)):
             for c in ["bash -c 'IFS=:; X=x:$HOME; rm -rf $X'", "IFS=:; X=-rf:$HOME; rm $X",
                       "IFS=:; X=a:b; rm -f $X", "export IFS=:; rm -f $Y", "eval 'IFS=:; X=x:$HOME; rm -rf $X'",
                       "read IFS < f; X=a; mv $X b", "IFS=: find $X -delete",
@@ -2060,7 +2104,7 @@ class TestGuardGapsP4(unittest.TestCase):
             # probing (~, ~/x), and a path the guard can't resolve is refused, not trusted.
             fake_home = os.path.join(self.base, "home")
             os.mkdir(fake_home)
-            with mock.patch.dict(os.environ, {"HOME": fake_home}):
+            with mock.patch.dict(os.environ, _home_env(fake_home)):
                 evil = self._repo(os.path.join("home", "p4evil"))
                 self._git(evil, "config", "core.fsmonitor", prog)
                 ext = self._repo(os.path.join("home", "p4ext"))
@@ -2179,7 +2223,7 @@ class TestInterpreterBlockMessage(unittest.TestCase):
 class TestRender(unittest.TestCase):
     def test_checkpoint_budget_and_priority(self):
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h, \
-                mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h}):
+                mock.patch.dict(os.environ, _home_env(h, CLAUDE_PLAN_STATE_HOME=h)):
             p = core.Project(d)
             spec = copy.deepcopy(SPEC)
             spec["global_invariants"] = [{"id": f"INV-{i:02d}", "rule": "ü long rule — " * 30}
@@ -2202,7 +2246,7 @@ class TestRenderSweep(unittest.TestCase):
     def test_truncation_always_marked(self):
         with tempfile.TemporaryDirectory() as d:
             for home in ("/h", "/private/tmp/claude-501/plan-selftest-state.ABCDEF/deeper/still"):
-                with mock.patch.dict(os.environ, {"HOME": d, "CLAUDE_PLAN_STATE_HOME": home}):
+                with mock.patch.dict(os.environ, _home_env(d, CLAUDE_PLAN_STATE_HOME=home)):
                     p = core.Project(d)
                     for n in range(1, 80, 3):
                         for size in (40, 230, 900):
@@ -2317,7 +2361,7 @@ class TestGuardGapsP5(unittest.TestCase):
         hooks_dir = os.path.dirname(cli_path)
         fake_home = os.path.dirname(os.path.dirname(hooks_dir))
         with tempfile.TemporaryDirectory() as d, \
-                mock.patch.dict(os.environ, {"PLAN_ENGINE_CLI": cli_path, "HOME": fake_home}):
+                mock.patch.dict(os.environ, _home_env(fake_home, PLAN_ENGINE_CLI=cli_path)):
             d = os.path.realpath(d)
             home_rel = os.path.relpath(hooks_dir, fake_home)   # e.g. payload/hooks
             denied = [
@@ -2482,7 +2526,7 @@ class TestStopGateGroup3(unittest.TestCase):
             d = os.path.realpath(d)
             fake_home = os.path.realpath(os.path.join(d, "fakehome"))
             os.makedirs(fake_home)
-            with mock.patch.dict(os.environ, {"HOME": fake_home, "CLAUDE_PLAN_STATE_HOME": h}):
+            with mock.patch.dict(os.environ, _home_env(fake_home, CLAUDE_PLAN_STATE_HOME=h)):
                 self._init_repo(d, h)
 
                 def call_stop(active=False):
@@ -2537,7 +2581,7 @@ class TestStopGateGroup3(unittest.TestCase):
             os.makedirs(os.path.join(fake_home, ".claude", "verify-state"))
             repo = os.path.join(d, "repo")
             os.makedirs(repo)
-            with mock.patch.dict(os.environ, {"HOME": fake_home, "CLAUDE_PLAN_STATE_HOME": h}):
+            with mock.patch.dict(os.environ, _home_env(fake_home, CLAUDE_PLAN_STATE_HOME=h)):
                 p = self._init_repo(repo, h)
                 head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo,
                                       capture_output=True, text=True, check=True).stdout.strip()
@@ -2582,7 +2626,7 @@ class TestStopGateGroup3(unittest.TestCase):
             d, h = os.path.realpath(d), os.path.realpath(h)
             counter = os.path.join(os.path.realpath(log_dir), "runs.log")
             cmd = f"echo run >> {counter}"
-            with mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h}, clear=False):
+            with mock.patch.dict(os.environ, _home_env(h, CLAUDE_PLAN_STATE_HOME=h), clear=False):
                 _harden_temp_home(h)
                 p = self._init_repo(d, h, verify_cmd=cmd)
                 led, _ = core.load_ledger(p)
@@ -2740,7 +2784,7 @@ class TestGroup4GuardsAndAuthority(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h, \
                 tempfile.TemporaryDirectory() as td:
             d, h, td = os.path.realpath(d), os.path.realpath(h), os.path.realpath(td)
-            with mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h}):
+            with mock.patch.dict(os.environ, _home_env(h, CLAUDE_PLAN_STATE_HOME=h)):
                 self._make_git_plan(d, h)
                 diff_p = os.path.join(td, "evil.diff")
                 w(diff_p, "--- src/forbidden.py\n+++ src/forbidden.py\n@@ -1 +1 @@\n-SECRET = 1\n+SECRET = 2\n")
@@ -2817,7 +2861,7 @@ class TestGroup4GuardsAndAuthority(unittest.TestCase):
         from unittest import mock
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
             d, h = os.path.realpath(d), os.path.realpath(h)
-            with mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h}):
+            with mock.patch.dict(os.environ, _home_env(h, CLAUDE_PLAN_STATE_HOME=h)):
                 self._make_git_plan(d, h)
                 w(os.path.join(d, "src", "feature", "ok.py"), "x = 2\n")
                 with mock.patch.object(sys, "stderr", io.StringIO()) as se:
@@ -2844,7 +2888,7 @@ class TestGroup4GuardsAndAuthority(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h, \
                 tempfile.TemporaryDirectory() as outside:
             d, h, outside = os.path.realpath(d), os.path.realpath(h), os.path.realpath(outside)
-            with mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h}):
+            with mock.patch.dict(os.environ, _home_env(h, CLAUDE_PLAN_STATE_HOME=h)):
                 self._make_git_plan(d, h)
                 with mock.patch.object(sys, "stderr", io.StringIO()):
                     rc_bad = hooks.on_pre_tool({
@@ -2862,7 +2906,7 @@ class TestGroup4GuardsAndAuthority(unittest.TestCase):
         from plan_engine import gate
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
             d, h = os.path.realpath(d), os.path.realpath(h)
-            with mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h}):
+            with mock.patch.dict(os.environ, _home_env(h, CLAUDE_PLAN_STATE_HOME=h)):
                 p = self._make_git_plan(d, h)
                 w(os.path.join(d, "src", "feature", "local.cfg"), "debug = false\n")
                 os.makedirs(os.path.join(d, "tests", "__pycache__"), exist_ok=True)
@@ -2891,7 +2935,7 @@ class TestGroup4GuardsAndAuthority(unittest.TestCase):
         from plan_engine import cli
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
             d, h = os.path.realpath(d), os.path.realpath(h)
-            with mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h}):
+            with mock.patch.dict(os.environ, _home_env(h, CLAUDE_PLAN_STATE_HOME=h)):
                 p = self._make_git_plan(d, h)
 
                 def run_cli(*argv, stdin_text=""):
@@ -3003,7 +3047,7 @@ class TestGroup4GuardsAndAuthority(unittest.TestCase):
         from plan_engine import cli
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
             d, h = os.path.realpath(d), os.path.realpath(h)
-            with mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h}):
+            with mock.patch.dict(os.environ, _home_env(h, CLAUDE_PLAN_STATE_HOME=h)):
                 p = self._make_git_plan(d, h)
                 with mock.patch.object(sys, "stdout", io.StringIO()):
                     self.assertEqual(hooks.on_post_compact({"cwd": d, "trigger": "auto", "compact_summary": ""}), 0)
@@ -3077,7 +3121,7 @@ class TestGroup6ConcurrencyCorruptionAndFastpath(unittest.TestCase):
         from plan_engine import cli
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
             d, h = os.path.realpath(d), os.path.realpath(h)
-            with mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h}):
+            with mock.patch.dict(os.environ, _home_env(h, CLAUDE_PLAN_STATE_HOME=h)):
                 p = self._make_git_plan(d, h)
                 w(p.path(core.LEDGER), "{corrupt")
                 w(p.path(core.LAST_GOOD), "{corrupt")
@@ -3100,7 +3144,7 @@ class TestGroup6ConcurrencyCorruptionAndFastpath(unittest.TestCase):
         from plan_engine import cli
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
             d, h = os.path.realpath(d), os.path.realpath(h)
-            with mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h}):
+            with mock.patch.dict(os.environ, _home_env(h, CLAUDE_PLAN_STATE_HOME=h)):
                 p = self._make_git_plan(d, h)
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                     self.assertEqual(cli.main(["mark-criterion", "P1-AC1", "--cwd", d]), 0)
@@ -3123,7 +3167,7 @@ class TestGroup6ConcurrencyCorruptionAndFastpath(unittest.TestCase):
         from plan_engine import cli, gate
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
             d, h = os.path.realpath(d), os.path.realpath(h)
-            with mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h}):
+            with mock.patch.dict(os.environ, _home_env(h, CLAUDE_PLAN_STATE_HOME=h)):
                 p = self._make_git_plan(d, h)
                 orig_run = gate.run_cmd
 
@@ -3150,7 +3194,7 @@ class TestGroup6ConcurrencyCorruptionAndFastpath(unittest.TestCase):
         from plan_engine import cli, gate
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
             d, h = os.path.realpath(d), os.path.realpath(h)
-            with mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h}):
+            with mock.patch.dict(os.environ, _home_env(h, CLAUDE_PLAN_STATE_HOME=h)):
                 p = self._make_git_plan(d, h)
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                     self.assertEqual(cli.main(["mark-criterion", "P1-AC1", "--cwd", d]), 0)
@@ -3186,7 +3230,7 @@ class TestGroup6ConcurrencyCorruptionAndFastpath(unittest.TestCase):
         from plan_engine import cli
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
             d, h = os.path.realpath(d), os.path.realpath(h)
-            with mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h}):
+            with mock.patch.dict(os.environ, _home_env(h, CLAUDE_PLAN_STATE_HOME=h)):
                 p = self._make_git_plan(d, h)
                 with open(p.path(core.PROGRESS_LOG), "a", encoding="utf-8") as fh:
                     fh.write("{broken\n")
@@ -3216,7 +3260,7 @@ class TestGroup6ConcurrencyCorruptionAndFastpath(unittest.TestCase):
         from plan_engine import gitops
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
             d, h = os.path.realpath(d), os.path.realpath(h)
-            with mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h}):
+            with mock.patch.dict(os.environ, _home_env(h, CLAUDE_PLAN_STATE_HOME=h)):
                 p = self._make_git_plan(d, h)
                 huge = "9" * 5000
                 raw = (f'{{"seq":2,"source":"user_prompt","text":"hi"}}\n'
@@ -3286,6 +3330,7 @@ class TestPhase2ContainmentAndHmac(unittest.TestCase):
             self.assertEqual(cli.main(["transition-phase", "P1", "--status", "in_progress", "--cwd", root]), 0)
         return core.Project(root)
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX 0o555 directory mode does not prevent file creation on Windows")
     def test_cmd_status_succeeds_on_readonly_plan_state(self):
         import contextlib
         import io
@@ -3293,7 +3338,7 @@ class TestPhase2ContainmentAndHmac(unittest.TestCase):
         from plan_engine import cli
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
             d, h = os.path.realpath(d), os.path.realpath(h)
-            with mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": os.path.join(h, ".claude", "plan-state")}, clear=False):
+            with mock.patch.dict(os.environ, _home_env(h, CLAUDE_PLAN_STATE_HOME=os.path.join(h, ".claude", "plan-state")), clear=False):
                 p = self._make_git_plan(d, h)
                 try:
                     os.chmod(p.state_dir, 0o555)
@@ -3321,7 +3366,7 @@ class TestPhase2ContainmentAndHmac(unittest.TestCase):
             d, h = os.path.realpath(d), os.path.realpath(h)
             hc = core.harness_contain()
             self.assertIsNotNone(hc)
-            with mock.patch.dict(os.environ, {"HOME": h}, clear=False):
+            with mock.patch.dict(os.environ, _home_env(h), clear=False):
                 # ContainmentUnavailable must never fall back to host subprocess execution.
                 with mock.patch.object(hc, "run_contained", side_effect=hc.ContainmentUnavailable()), \
                         mock.patch.object(gate.subprocess, "run", side_effect=AssertionError("host subprocess called")):
@@ -3346,7 +3391,7 @@ class TestPhase2ContainmentAndHmac(unittest.TestCase):
             counter = os.path.join(log_dir, "runs.log")
             cmd = f"echo tick >> {counter}"
             try:
-                with mock.patch.dict(os.environ, {"HOME": h}, clear=False):
+                with mock.patch.dict(os.environ, _home_env(h), clear=False):
                     p = self._make_git_plan(d, h, verify_cmd=cmd)
                     led, _ = core.load_ledger(p)
                     led["baseline_regression_commands"] = []
@@ -3417,10 +3462,10 @@ class TestPhase2ContainmentAndHmac(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
             d, h = os.path.realpath(d), os.path.realpath(h)
             try:
-                with mock.patch.dict(os.environ, {"HOME": h}, clear=False):
+                with mock.patch.dict(os.environ, _home_env(h), clear=False):
                     p = self._make_git_plan(d, h)
                     cli_path = core.CLI_PATH
-                    env_cli = {"PLAN_ENGINE_CLI": cli_path, "HOME": h}
+                    env_cli = _home_env(h, PLAN_ENGINE_CLI=cli_path)
                     with mock.patch.dict(os.environ, env_cli, clear=False):
                         compound = f'cd "{d}" && python3 "$PLAN_ENGINE_CLI" mark-criterion P1-AC1'
                         self.assertEqual(hooks.on_pre_tool({
@@ -3520,7 +3565,7 @@ class TestPhase2ContainmentAndHmac(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
             d, h = os.path.realpath(d), os.path.realpath(h)
             try:
-                with mock.patch.dict(os.environ, {"HOME": h, "PLAN_ENGINE_CLI": core.CLI_PATH}, clear=False):
+                with mock.patch.dict(os.environ, _home_env(h, PLAN_ENGINE_CLI=core.CLI_PATH), clear=False):
                     p = self._make_git_plan(d, h)
                     with contextlib.redirect_stdout(io.StringIO()):
                         self.assertEqual(cli.main(["mark-criterion", "P1-AC1", "--cwd", d]), 0)
@@ -3585,14 +3630,14 @@ class TestPhase2ContainmentAndHmac(unittest.TestCase):
             post_sh = os.path.join(core.HOOKS_DIR, "post-bash-scope-audit.sh")
             env = {
                 "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-                "HOME": h,
+                "HOME": h, "USERPROFILE": h,
                 "CLAUDE_PLAN_STATE_HOME": h,
                 "PLAN_ENGINE_CLI": core.CLI_PATH,
                 "LC_ALL": "C",
                 "LANG": "C",
                 "PYTHONDONTWRITEBYTECODE": "1",
             }
-            with mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": h}, clear=False):
+            with mock.patch.dict(os.environ, _home_env(h, CLAUDE_PLAN_STATE_HOME=h), clear=False):
                 p = self._make_git_plan(d, h)
                 def run_sh_cli(cli_args, *, agent="", tuid=""):
                     import shlex
@@ -3736,7 +3781,7 @@ class TestPhase3Features(unittest.TestCase):
             with mock.patch.dict(
                 os.environ,
                 {
-                    "HOME": h,
+                    "HOME": h, "USERPROFILE": h,
                     "CLAUDE_PLAN_STATE_HOME": h,
                     "PLAN_ENGINE_CLI": core.CLI_PATH,
                     "TMPDIR": tempfile.gettempdir(),
@@ -3791,7 +3836,7 @@ class TestPhase3Features(unittest.TestCase):
             with mock.patch.dict(
                 os.environ,
                 {
-                    "HOME": h,
+                    "HOME": h, "USERPROFILE": h,
                     "CLAUDE_PLAN_STATE_HOME": h,
                     "PLAN_ENGINE_CLI": core.CLI_PATH,
                     "TMPDIR": tempfile.gettempdir(),
@@ -3934,7 +3979,7 @@ class TestPhase3Features(unittest.TestCase):
             with mock.patch.dict(
                 os.environ,
                 {
-                    "HOME": h,
+                    "HOME": h, "USERPROFILE": h,
                     "CLAUDE_PLAN_STATE_HOME": h,
                     "PLAN_ENGINE_CLI": core.CLI_PATH,
                     "TMPDIR": tempfile.gettempdir(),
@@ -4085,7 +4130,7 @@ class TestPhase3Features(unittest.TestCase):
             with mock.patch.dict(
                 os.environ,
                 {
-                    "HOME": h,
+                    "HOME": h, "USERPROFILE": h,
                     "CLAUDE_PLAN_STATE_HOME": h,
                     "PLAN_ENGINE_CLI": core.CLI_PATH,
                     "TMPDIR": tempfile.gettempdir(),
@@ -4175,7 +4220,7 @@ class TestPhase3Features(unittest.TestCase):
                 with mock.patch.dict(
                     os.environ,
                     {
-                        "HOME": h,
+                        "HOME": h, "USERPROFILE": h,
                         "CLAUDE_PLAN_STATE_HOME": h,
                         "PLAN_ENGINE_CLI": core.CLI_PATH,
                         "TMPDIR": tempfile.gettempdir(),
@@ -4249,7 +4294,7 @@ class TestPhase3Features(unittest.TestCase):
                 with mock.patch.dict(
                     os.environ,
                     {
-                        "HOME": h,
+                        "HOME": h, "USERPROFILE": h,
                         "CLAUDE_PLAN_STATE_HOME": h,
                         "PLAN_ENGINE_CLI": core.CLI_PATH,
                         "TMPDIR": tempfile.gettempdir(),
@@ -4312,7 +4357,7 @@ class TestPhase3Features(unittest.TestCase):
                 with mock.patch.dict(
                     os.environ,
                     {
-                        "HOME": h,
+                        "HOME": h, "USERPROFILE": h,
                         "CLAUDE_PLAN_STATE_HOME": h,
                         "PLAN_ENGINE_CLI": core.CLI_PATH,
                         "TMPDIR": tempfile.gettempdir(),
@@ -4409,7 +4454,7 @@ class TestChainedTicketsAndMutatingCliGuard(unittest.TestCase):
                 with mock.patch.dict(
                     os.environ,
                     {
-                        "HOME": h,
+                        "HOME": h, "USERPROFILE": h,
                         "CLAUDE_PLAN_STATE_HOME": h,
                         "PLAN_ENGINE_CLI": core.CLI_PATH,
                         "TMPDIR": tempfile.gettempdir(),
@@ -4512,7 +4557,7 @@ class TestChainedTicketsAndMutatingCliGuard(unittest.TestCase):
                 with mock.patch.dict(
                     os.environ,
                     {
-                        "HOME": h,
+                        "HOME": h, "USERPROFILE": h,
                         "CLAUDE_PLAN_STATE_HOME": h,
                         "PLAN_ENGINE_CLI": core.CLI_PATH,
                         "TMPDIR": tempfile.gettempdir(),
@@ -4575,7 +4620,7 @@ class TestChainedTicketsAndMutatingCliGuard(unittest.TestCase):
                 with mock.patch.dict(
                     os.environ,
                     {
-                        "HOME": h,
+                        "HOME": h, "USERPROFILE": h,
                         "CLAUDE_PLAN_STATE_HOME": h,
                         "PLAN_ENGINE_CLI": core.CLI_PATH,
                         "TMPDIR": tempfile.gettempdir(),
@@ -4830,7 +4875,7 @@ class TestChainedTicketsAndMutatingCliGuard(unittest.TestCase):
                     pre_sh = os.path.join(core.HOOKS_DIR, "pre-tool-scope-and-integrity.sh")
                     sh_env = {
                         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-                        "HOME": h,
+                        "HOME": h, "USERPROFILE": h,
                         "CLAUDE_PLAN_STATE_HOME": h,
                         "PLAN_ENGINE_CLI": core.CLI_PATH,
                         "LC_ALL": "C",
@@ -4874,7 +4919,7 @@ class TestChainedTicketsAndMutatingCliGuard(unittest.TestCase):
             with mock.patch.dict(
                 os.environ,
                 {
-                    "HOME": h,
+                    "HOME": h, "USERPROFILE": h,
                     "CLAUDE_PLAN_STATE_HOME": h,
                     "PLAN_ENGINE_CLI": core.CLI_PATH,
                     "TMPDIR": tempfile.gettempdir(),
@@ -4918,7 +4963,7 @@ class TestChainedTicketsAndMutatingCliGuard(unittest.TestCase):
                 with mock.patch.dict(
                     os.environ,
                     {
-                        "HOME": h,
+                        "HOME": h, "USERPROFILE": h,
                         "CLAUDE_PLAN_STATE_HOME": h,
                         "PLAN_ENGINE_CLI": core.CLI_PATH,
                         "TMPDIR": tempfile.gettempdir(),
@@ -5027,7 +5072,7 @@ class TestChainedTicketsAndMutatingCliGuard(unittest.TestCase):
                 with mock.patch.dict(
                     os.environ,
                     {
-                        "HOME": h,
+                        "HOME": h, "USERPROFILE": h,
                         "CLAUDE_PLAN_STATE_HOME": h,
                         "PLAN_ENGINE_CLI": core.CLI_PATH,
                         "TMPDIR": tempfile.gettempdir(),
@@ -5180,7 +5225,7 @@ class TestChainedTicketsAndMutatingCliGuard(unittest.TestCase):
                 with mock.patch.dict(
                     os.environ,
                     {
-                        "HOME": h,
+                        "HOME": h, "USERPROFILE": h,
                         "CLAUDE_PLAN_STATE_HOME": h,
                         "PLAN_ENGINE_CLI": core.CLI_PATH,
                         "TMPDIR": tempfile.gettempdir(),
@@ -5255,7 +5300,7 @@ class TestChainedTicketsAndMutatingCliGuard(unittest.TestCase):
                 # Explicitly test with CLAUDE_PLAN_STATE_HOME unset (default ~/.claude/plan-state under HOME=h)
                 with mock.patch.dict(
                     os.environ,
-                    {"HOME": h, "PLAN_ENGINE_CLI": core.CLI_PATH},
+                    _home_env(h, PLAN_ENGINE_CLI=core.CLI_PATH),
                     clear=False,
                 ):
                     os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
@@ -5341,7 +5386,7 @@ class TestChainedTicketsAndMutatingCliGuard(unittest.TestCase):
                 with mock.patch.dict(
                     os.environ,
                     {
-                        "HOME": h,
+                        "HOME": h, "USERPROFILE": h,
                         "CLAUDE_PLAN_STATE_HOME": h,
                         "PLAN_ENGINE_CLI": core.CLI_PATH,
                         "TMPDIR": tempfile.gettempdir(),
@@ -5470,7 +5515,7 @@ class TestChainedTicketsAndMutatingCliGuard(unittest.TestCase):
             with mock.patch.dict(
                 os.environ,
                 {
-                    "HOME": h,
+                    "HOME": h, "USERPROFILE": h,
                     "CLAUDE_PLAN_STATE_HOME": h,
                     "PLAN_ENGINE_CLI": core.CLI_PATH,
                     "TMPDIR": tempfile.gettempdir(),
@@ -5569,14 +5614,14 @@ class TestPluginV030AndMitigations(unittest.TestCase):
         import shutil
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
             d, h = os.path.realpath(d), os.path.realpath(h)
-            with mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": os.path.join(h, ".claude", "plan-state")}, clear=False):
+            with mock.patch.dict(os.environ, _home_env(h, CLAUDE_PLAN_STATE_HOME=os.path.join(h, ".claude", "plan-state")), clear=False):
                 _harden_temp_home(h)
                 self._init_plan(d, h)
                 # Copy hooks dir and remove ledger-cli.py -> PreToolUse & verifier-bash MUST exit 2
                 hcopy = os.path.join(h, "hooks_copy")
                 shutil.copytree(core.HOOKS_DIR, hcopy)
                 os.remove(os.path.join(hcopy, "ledger-cli.py"))
-                env = dict(os.environ, HOME=h, CLAUDE_PLAN_STATE_HOME=os.path.join(h, ".claude", "plan-state"))
+                env = dict(os.environ, HOME=h, USERPROFILE=h, CLAUDE_PLAN_STATE_HOME=os.path.join(h, ".claude", "plan-state"))
                 r_pre = subprocess.run(
                     ["bash", os.path.join(hcopy, "pre-tool-scope-and-integrity.sh")],
                     input=json.dumps({"cwd": d, "tool_name": "Edit", "tool_input": {"file_path": os.path.join(d, "src", "app.py")}}),
@@ -5596,10 +5641,11 @@ class TestPluginV030AndMitigations(unittest.TestCase):
                 # Non-0/non-2 exit from python inside fastpath.sh (e.g. broken python3) -> exit 2
                 bin_dir = os.path.join(h, "fakebin")
                 os.makedirs(bin_dir)
-                fake_py = os.path.join(bin_dir, "python3")
-                w(fake_py, "#!/bin/sh\nexit 7\n")
-                os.chmod(fake_py, 0o755)
-                bad_env = dict(env, PATH=f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}")
+                for py_name in ("python3", "python"):
+                    fake_py = os.path.join(bin_dir, py_name)
+                    w(fake_py, "#!/bin/sh\nexit 7\n")
+                    os.chmod(fake_py, 0o755)
+                bad_env = dict(env, PATH=f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}")
                 r_crash = subprocess.run(
                     ["bash", os.path.join(core.HOOKS_DIR, "pre-tool-scope-and-integrity.sh")],
                     input=json.dumps({"cwd": d, "tool_name": "Edit", "tool_input": {"file_path": os.path.join(d, "src", "app.py")}}),
@@ -5631,10 +5677,10 @@ class TestPluginV030AndMitigations(unittest.TestCase):
         pv_cmd = hooks_cfg["hooks"]["PreToolUse"][1]["hooks"][0]["command"]
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
             d, h = os.path.realpath(d), os.path.realpath(h)
-            with mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": os.path.join(h, ".claude", "plan-state")}, clear=False):
+            with mock.patch.dict(os.environ, _home_env(h, CLAUDE_PLAN_STATE_HOME=os.path.join(h, ".claude", "plan-state")), clear=False):
                 _harden_temp_home(h)
                 p = self._init_plan(d, h)
-                env = dict(os.environ, HOME=h, CLAUDE_PLAN_STATE_HOME=h, CLAUDE_PLUGIN_ROOT=core.PLUGIN_ROOT)
+                env = dict(os.environ, HOME=h, USERPROFILE=h, CLAUDE_PLAN_STATE_HOME=h, CLAUDE_PLUGIN_ROOT=core.PLUGIN_ROOT)
 
                 # Main-session Bash (even containing 'phase-verifier' substring) -> exit 0
                 for payload in (
@@ -5642,14 +5688,14 @@ class TestPluginV030AndMitigations(unittest.TestCase):
                     {"cwd": d, "tool_name": "Bash", "tool_input": {"command": "echo phase-verifier"}},
                 ):
                     res = subprocess.run(
-                        ["/bin/sh", "-c", pv_cmd],
+                        [SHELL_BIN, "-c", pv_cmd],
                         input=json.dumps(payload), text=True, capture_output=True, env=env, check=False,
                     )
                     self.assertEqual(res.returncode, 0, res.stderr)
 
                 # Plugin-namespaced plan-engine:phase-verifier -> blocked on rm, allowed on ls
                 res_bad = subprocess.run(
-                    ["/bin/sh", "-c", pv_cmd],
+                    [SHELL_BIN, "-c", pv_cmd],
                     input=json.dumps({
                         "cwd": d, "tool_name": "Bash",
                         "agent_type": "plan-engine:phase-verifier",
@@ -5661,7 +5707,7 @@ class TestPluginV030AndMitigations(unittest.TestCase):
 
                 # Corrupt JSON containing 'phase-verifier' -> fail closed (2)
                 res_corrupt = subprocess.run(
-                    ["/bin/sh", "-c", pv_cmd],
+                    [SHELL_BIN, "-c", pv_cmd],
                     input="{corrupt phase-verifier",
                     text=True, capture_output=True, env=env, check=False,
                 )
@@ -5688,7 +5734,7 @@ class TestPluginV030AndMitigations(unittest.TestCase):
     def test_plan_engine_ack_expansion_and_schema3_plugin_protection(self):
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
             d, h = os.path.realpath(d), os.path.realpath(h)
-            with mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": os.path.join(h, ".claude", "plan-state")}, clear=False):
+            with mock.patch.dict(os.environ, _home_env(h, CLAUDE_PLAN_STATE_HOME=os.path.join(h, ".claude", "plan-state")), clear=False):
                 os.environ.pop("PLAN_ENGINE_ACK", None)
                 os.environ.pop("PLAN_ENGINE_CLI", None)
                 # Expands via HOOKS_DIR fallback even when absent from os.environ
@@ -5727,7 +5773,7 @@ class TestPluginV030AndMitigations(unittest.TestCase):
             os.makedirs(non_git)
             os.makedirs(repo)
             envf = os.path.join(h, "claude.env")
-            with mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": os.path.join(h, ".claude", "plan-state")}, clear=False):
+            with mock.patch.dict(os.environ, _home_env(h, CLAUDE_PLAN_STATE_HOME=os.path.join(h, ".claude", "plan-state")), clear=False):
                 # Lazy creation: Project / resolve-dir / SessionStart with no plan do NOT create plan-state/{active,projects}
                 so, se = io.StringIO(), io.StringIO()
                 with contextlib.redirect_stdout(so), contextlib.redirect_stderr(se):
@@ -5740,7 +5786,7 @@ class TestPluginV030AndMitigations(unittest.TestCase):
                     ["bash", os.path.join(core.HOOKS_DIR, "session-reinject.sh")],
                     input=json.dumps({"cwd": non_git, "source": "startup"}),
                     text=True, capture_output=True,
-                    env=dict(os.environ, HOME=h, CLAUDE_ENV_FILE=envf, CLAUDE_PLAN_STATE_HOME=os.path.join(h, ".claude", "plan-state")),
+                    env=dict(os.environ, HOME=h, USERPROFILE=h, CLAUDE_ENV_FILE=envf, CLAUDE_PLAN_STATE_HOME=os.path.join(h, ".claude", "plan-state")),
                     check=False,
                 )
                 self.assertEqual(res_ss.returncode, 0, res_ss.stderr)
@@ -5776,13 +5822,14 @@ class TestPluginV030AndMitigations(unittest.TestCase):
                     self.assertEqual(cli.main(["transition-phase", "P1", "--status", "completed", "--cwd", repo]), 0)
                 self.assertFalse(os.path.exists(os.path.join(h, ".claude", "verify-state", "hmac.key")))
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX hmac.key + sandbox denyRead drift flow; win32 tested separately")
     def test_rm5_rm6_rm7_degraded_drift_needs_reseal_and_legacy_v2(self):
         import contextlib
         import io
         from plan_engine import cli
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
             d, h = os.path.realpath(d), os.path.realpath(h)
-            with mock.patch.dict(os.environ, {"HOME": h, "CLAUDE_PLAN_STATE_HOME": os.path.join(h, ".claude", "plan-state")}, clear=False):
+            with mock.patch.dict(os.environ, _home_env(h, CLAUDE_PLAN_STATE_HOME=os.path.join(h, ".claude", "plan-state")), clear=False):
                 _harden_temp_home(h)
                 p = self._init_plan(d, h)
                 hs = core.harness_state()
@@ -5885,9 +5932,10 @@ class TestDetectBaseline(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             os.makedirs(os.path.join(d, "tests"))
             w(os.path.join(d, "pyproject.toml"), "[project]\nname = 'demo'\n")
-            with mock.patch.object(
-                subprocess, "run", return_value=subprocess.CompletedProcess(["python3"], 1)
-            ) as mrun:
+            with mock.patch.object(sys, "platform", "linux"), \
+                    mock.patch.object(
+                        subprocess, "run", return_value=subprocess.CompletedProcess(["python3"], 1)
+                    ) as mrun:
                 data = self._run_detect(d)
             mrun.assert_called_once()
             self.assertEqual(mrun.call_args[0][0], ["python3", "-m", "pytest", "--version"])
@@ -5895,6 +5943,7 @@ class TestDetectBaseline(unittest.TestCase):
             self.assertNotIn("python3 -m pytest -q", data["candidates"])
             self.assertIn("python3 -m unittest discover -s tests -q", data["candidates"])
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX #!/bin/sh python3 shim test")
     def test_detect_baseline_pytest_probe_via_path_failure(self):
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as bindir:
             os.makedirs(os.path.join(d, "tests"))
@@ -5902,7 +5951,7 @@ class TestDetectBaseline(unittest.TestCase):
             fake_py = os.path.join(bindir, "python3")
             w(fake_py, "#!/bin/sh\necho 'No module named pytest' >&2\nexit 1\n")
             os.chmod(fake_py, 0o755)
-            with mock.patch.dict(os.environ, {"PATH": f"{bindir}:{os.environ.get('PATH', '')}"}):
+            with mock.patch.dict(os.environ, {"PATH": f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}"}):
                 data = self._run_detect(d)
             self.assertNotIn("python -m pytest -q", data["candidates"])
             self.assertNotIn("python3 -m pytest -q", data["candidates"])
@@ -5912,9 +5961,10 @@ class TestDetectBaseline(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             os.makedirs(os.path.join(d, "tests"))
             w(os.path.join(d, "pyproject.toml"), "[tool.pytest.ini_options]\n")
-            with mock.patch.object(
-                subprocess, "run", return_value=subprocess.CompletedProcess(["python3"], 0)
-            ) as mrun:
+            with mock.patch.object(sys, "platform", "linux"), \
+                    mock.patch.object(
+                        subprocess, "run", return_value=subprocess.CompletedProcess(["python3"], 0)
+                    ) as mrun:
                 data = self._run_detect(d)
             mrun.assert_called_once()
             self.assertEqual(mrun.call_args[0][0], ["python3", "-m", "pytest", "--version"])
@@ -5934,7 +5984,8 @@ class TestDetectBaseline(unittest.TestCase):
                     raise FileNotFoundError("python3 not found")
                 return subprocess.CompletedProcess(cmd, 0)
 
-            with mock.patch.object(subprocess, "run", side_effect=fake_run):
+            with mock.patch.object(sys, "platform", "linux"), \
+                    mock.patch.object(subprocess, "run", side_effect=fake_run):
                 data = self._run_detect(d)
             self.assertEqual(
                 calls,
@@ -5947,6 +5998,410 @@ def mock_stdin(text):
     import io
     from unittest import mock
     return mock.patch.object(sys, "stdin", io.StringIO(text))
+
+
+class TestWindowsPortability(unittest.TestCase):
+    """TDD suite for native Windows (Git Bash) portability across plan-engine."""
+
+    def setUp(self):
+        _isolate_git_config(self)
+
+    def test_fastpath_matches_win32_forward_slash_cwd_against_backslash_active_root(self):
+        fastpath = os.path.join(core.HOOKS_DIR, "lib", "fastpath.sh")
+        with tempfile.TemporaryDirectory() as d:
+            home_dir = os.path.join(d, "home")
+            state_home = os.path.join(d, "plan-state")
+            active_dir = os.path.join(state_home, "active")
+            bin_dir = os.path.join(d, "bin")
+            hooks_dir = os.path.join(d, "hooks")
+            os.makedirs(active_dir, exist_ok=True)
+            os.makedirs(os.path.join(hooks_dir, "lib"), exist_ok=True)
+            os.makedirs(bin_dir, exist_ok=True)
+            w(os.path.join(active_dir, "proj.root"), "C:\\Users\\dev\\repo\r\nC:\\Users\\dev\\state\r\n")
+            with open(fastpath, encoding="utf-8") as src_fh:
+                w(os.path.join(hooks_dir, "lib", "fastpath.sh"), src_fh.read())
+            marker = os.path.join(d, "invoked.txt")
+            w(
+                os.path.join(hooks_dir, "ledger-cli.py"),
+                f"import pathlib, sys\npathlib.Path({marker!r}).write_text(' '.join(sys.argv[1:]), encoding='utf-8')\n",
+            )
+            env = {
+                "PATH": f"{os.path.dirname(sys.executable)}:/usr/bin:/bin",
+                "USERPROFILE": home_dir,
+                "CLAUDE_PLAN_STATE_HOME": state_home,
+            }
+            for cwd_val in ("C:/Users/dev/repo", "C:\\Users\\dev\\repo", "/c/Users/dev/repo"):
+                if os.path.exists(marker):
+                    os.remove(marker)
+                payload = json.dumps({"cwd": cwd_val, "tool_name": "Edit", "tool_input": {"file_path": f"{cwd_val}/a.py"}})
+                res = subprocess.run(
+                    ["bash", "-c", f'. "{hooks_dir}/lib/fastpath.sh" && plan_fastpath pre-tool'],
+                    input=payload,
+                    text=True,
+                    capture_output=True,
+                    env=env,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertTrue(os.path.isfile(marker), f"fastpath skipped active win32 root for {cwd_val}")
+                self.assertEqual(r(marker).strip(), "hook pre-tool")
+
+            # Non-matching Windows cwd still exits 0 via fastpath without invoking Python
+            if os.path.exists(marker):
+                os.remove(marker)
+            res_miss = subprocess.run(
+                ["bash", "-c", f'. "{hooks_dir}/lib/fastpath.sh" && plan_fastpath pre-tool'],
+                input=json.dumps({"cwd": "C:/Users/dev/other"}),
+                text=True,
+                capture_output=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(res_miss.returncode, 0, res_miss.stderr)
+            self.assertFalse(os.path.isfile(marker))
+
+    def test_sanctioned_accepts_win32_python_exe_py_launcher_and_plan_engine_py(self):
+        cli_path = core.CLI_PATH
+        ack_path = core.ACK_PATH
+        with mock.patch.dict(os.environ, {"PLAN_ENGINE_CLI": cli_path, "PLAN_ENGINE_ACK": ack_path}):
+            os.environ.pop("PLAN_ENGINE_PY", None)
+            for cmd, want in (
+                (f'python.exe "{cli_path}" status', ("cli", "status")),
+                (f'PYTHON3.12.EXE "{cli_path}" status', ("cli", "status")),
+                (f'py -3 "{cli_path}" status', ("cli", "status")),
+                (f'py.exe -3.11 "{cli_path}" transition-phase P1 --status completed', ("cli", "transition-phase")),
+                ('"$PLAN_ENGINE_PY" "$PLAN_ENGINE_CLI" status', ("cli", "status")),
+                ('"${PLAN_ENGINE_PY}" "$PLAN_ENGINE_CLI" link-task P1 1', ("cli", "link-task")),
+                (f'bash.exe "{ack_path}" tok123', ("ack", None)),
+                (f'sh.exe "{ack_path}" tok123', ("ack", None)),
+            ):
+                argv = guards.segments(guards.lex(cmd).toks)[0].argv
+                self.assertEqual(guards.sanctioned(argv), want, cmd)
+
+            for bad in (
+                f'py -3 -c "print(1)" "{cli_path}" status',
+                f'py -2 "{cli_path}" status',
+                f'python.exe -m plan_engine "{cli_path}" status',
+                f'C:\\evil\\python.exe "{cli_path}" status',
+                f'/tmp/evil/python3.exe "{cli_path}" status',
+            ):
+                argv = guards.segments(guards.lex(bad).toks)[0].argv
+                self.assertIsNone(guards.sanctioned(argv), bad)
+
+            # ledger_cli_ticket_info + sanctioned_command with $PLAN_ENGINE_PY and py -3
+            self.assertEqual(
+                guards.ledger_cli_ticket_info('"$PLAN_ENGINE_PY" "$PLAN_ENGINE_CLI" status', "/tmp", None)[0],
+                "status",
+            )
+            self.assertEqual(
+                guards.ledger_cli_ticket_info(
+                    '"${PLAN_ENGINE_PY}" "$PLAN_ENGINE_CLI" link-task P1 1', "/tmp", None
+                )[0],
+                "link-task",
+            )
+            self.assertEqual(
+                guards.ledger_cli_ticket_info(
+                    'py -3 "$PLAN_ENGINE_CLI" transition-phase P1 --status completed', "/tmp", None
+                ),
+                ("transition-phase", "completed", "P1"),
+            )
+            self.assertTrue(guards.sanctioned_command('"$PLAN_ENGINE_PY" "$PLAN_ENGINE_CLI" status'))
+            self.assertTrue(guards.sanctioned_command('py -3 "$PLAN_ENGINE_CLI" status'))
+            # $PLAN_ENGINE_PY must NOT be exempted in argument positions (i != 0)
+            self.assertIsNone(
+                guards.ledger_cli_ticket_info(
+                    'python3 "$PLAN_ENGINE_CLI" log-event --text "$PLAN_ENGINE_PY"', "/tmp", None
+                )[0]
+            )
+            self.assertFalse(
+                guards.sanctioned_command('python3 "$PLAN_ENGINE_CLI" log-event --text "$PLAN_ENGINE_PY"')
+            )
+            # Poisoned PLAN_ENGINE_PY env is rejected
+            with mock.patch.dict(os.environ, {"PLAN_ENGINE_PY": "/tmp/evil/python"}):
+                self.assertIsNone(guards.sanctioned(["$PLAN_ENGINE_PY", cli_path, "status"]))
+
+    def test_verifier_allows_plan_engine_py_and_win32_temp(self):
+        hp = core.harness_platform()
+        self.assertIsNotNone(hp)
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            root = os.path.join(d, "repo")
+            win_tmp = os.path.join(d, "WinTemp")
+            os.makedirs(root)
+            os.makedirs(win_tmp)
+            with mock.patch.object(sys, "platform", "win32"), \
+                    mock.patch.object(hp, "IS_WINDOWS", True), \
+                    mock.patch.dict(
+                        os.environ,
+                        {"PLAN_ENGINE_CLI": core.CLI_PATH, "TEMP": win_tmp, "TMP": win_tmp},
+                        clear=False,
+                    ):
+                os.environ.pop("PLAN_ENGINE_PY", None)
+                os.environ.pop("TMPDIR", None)
+                self.assertIsNone(
+                    guards.verifier_check('"$PLAN_ENGINE_PY" "$PLAN_ENGINE_CLI" status --json', [], root, root)
+                )
+                self.assertIsNone(
+                    guards.verifier_check('py -3 "$PLAN_ENGINE_CLI" status --json', [], root, root)
+                )
+                self.assertIsNone(
+                    guards.verifier_check(
+                        'cat <<\'EOF\' > "$TEMP/phase-reconstruction.md"\nok\nEOF', [], root, root
+                    )
+                )
+                self.assertIsNone(
+                    guards.verifier_check(
+                        'cat <<\'EOF\' > "$TMPDIR/phase-reconstruction.md"\nok\nEOF', [], root, root
+                    )
+                )
+                self.assertIsNone(
+                    guards.verifier_check('mkdir -p "${TMP}/v"', [], root, root)
+                )
+                for bad in (
+                    "powershell -Command ls",
+                    "pwsh.exe -c ls",
+                    "cmd /c dir",
+                    "wsl ls",
+                    "cscript foo.vbs",
+                    "wscript foo.js",
+                ):
+                    self.assertIsNotNone(guards.verifier_check(bad, [], root, root), bad)
+
+                # verifier_writable handles native Windows backslash temp paths
+                fake_win_temp = "C:\\Users\\alice\\AppData\\Local\\Temp"
+                with mock.patch.dict(os.environ, {"TEMP": fake_win_temp, "TMP": fake_win_temp}):
+                    self.assertTrue(guards.verifier_writable(fake_win_temp + "\\out.txt", "C:\\Users\\alice\\repo"))
+                    self.assertFalse(guards.verifier_writable("C:\\Users\\alice\\repo\\src.py", "C:\\Users\\alice\\repo"))
+
+    def test_guards_win32_basenames_and_msys_paths(self):
+        hp = core.harness_platform()
+        self.assertIsNotNone(hp)
+        state = os.path.join(core.plan_home(), "projects", "x")
+        for bad in (
+            "git.exe commit --no-verify -m x",
+            "rm.exe -rf ~/.claude/plan-state",
+            "cp.exe a ~/.claude/settings.json",
+            'cmd /c "del .git\\hooks\\pre-commit"',
+            'powershell -c "rm .claude/settings.json"',
+            'pwsh.exe -Command "rm ~/.claude/hooks/a.sh"',
+        ):
+            self.assertIsNotNone(guards.check_bash(bad, "/tmp", state, ""), bad)
+
+        # Active scope != None fails closed on -EncodedCommand and opaque Windows wrappers
+        scope = ("/tmp/repo", ["src/"], None)
+        for opaque in (
+            "powershell -EncodedCommand ZQBjAGgAbwA=",
+            "pwsh -enc ZQBjAGgAbwA=",
+            "cmd /k dir",
+            "cscript script.vbs",
+            "wscript script.js",
+            "wsl rm -rf /tmp/repo/outside.txt",
+        ):
+            self.assertIsNotNone(guards.check_bash(opaque, "/tmp/repo", state, "", scope=scope), opaque)
+
+        # MSYS /c/... protected target caught on win32
+        with mock.patch.object(sys, "platform", "win32"), \
+                mock.patch.object(hp, "IS_WINDOWS", True), \
+                mock.patch.dict(os.environ, {"HOME": "C:/Users/alice", "USERPROFILE": "C:/Users/alice"}):
+            self.assertIsNotNone(
+                guards.check_bash("rm -rf /c/Users/alice/.claude/settings.json", "C:/repo", state, "")
+            )
+
+    def test_gate_and_hooks_hardened_no_sandbox_mode(self):
+        from plan_engine import gate
+
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
+            d, h = os.path.realpath(d), os.path.realpath(h)
+            cdir = os.path.join(h, ".claude")
+            os.makedirs(cdir, exist_ok=True)
+            settings = {
+                "permissions": {
+                    "deny": [
+                        "Read(~/.claude/verify-state)",
+                        "Read(~/.claude/verify-state/**)",
+                        "Edit(~/.claude/plugins/cache/**)",
+                    ]
+                },
+                "env": {"CLAUDE_CODE_ENABLE_TODO_TOOLS": "1"},
+            }
+            w(os.path.join(cdir, "settings.json"), json.dumps(settings))
+            w(
+                os.path.join(cdir, ".claude-harness-hardening.json"),
+                json.dumps({"schema": 3, "allow_uncontained_windows": True}),
+            )
+            with mock.patch.dict(os.environ, _home_env(h, CLAUDE_PLAN_STATE_HOME=os.path.join(h, ".claude", "plan-state"))), \
+                    mock.patch.object(sys, "platform", "win32"), \
+                    mock.patch.object(core.harness_platform(), "IS_WINDOWS", True):
+                p = core.Project(d)
+                self.assertFalse(gate.should_require_verdict_hmac(p))
+
+                import contextlib
+                import io
+
+                so, se = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(so), contextlib.redirect_stderr(se):
+                    rc = hooks.on_session_start({"cwd": d, "source": "startup"})
+                self.assertEqual(rc, 0)
+                self.assertIn("NOTICE", se.getvalue())
+                self.assertIn("WSL2", se.getvalue())
+                ctx_out = json.loads(so.getvalue())["hookSpecificOutput"]["additionalContext"]
+                self.assertIn("NOTICE", ctx_out)
+                self.assertIn("WSL2", ctx_out)
+
+    def test_plan_engine_render_and_stdin_utf8(self):
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
+            d, h = os.path.realpath(d), os.path.realpath(h)
+            env = dict(os.environ, HOME=h, USERPROFILE=h, CLAUDE_PLAN_STATE_HOME=os.path.join(h, ".claude", "plan-state"), LC_ALL="C")
+            with mock.patch.dict(os.environ, env, clear=False):
+                p = core.Project(d)
+                led = ledger.build_ledger(SPEC, p.root)
+                with core.Lock(p.state_dir):
+                    core.save_ledger(p, led)
+                    core.append_jsonl(
+                        p.path(core.ADR_LOG),
+                        {
+                            "id": "ADR-001",
+                            "disposition": "ABSORB_INTO_CURRENT_PHASE",
+                            "verbatim_verified": False,
+                            "verbatim_user_input": "keep UTF-8 ❌",
+                            "ledger_changes_summary": "updated",
+                        },
+                    )
+            payload = json.dumps({"cwd": d, "source": "startup", "note": "❌"}, ensure_ascii=False).encode("utf-8")
+            res = subprocess.run(
+                [sys.executable, "-I", "-S", "-X", "utf8", os.path.join(core.HOOKS_DIR, "ledger-cli.py"), "hook", "session-start"],
+                input=payload,
+                capture_output=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr.decode("utf-8", "replace"))
+            out_txt = res.stdout.decode("utf-8")
+            ctx = json.loads(out_txt)["hookSpecificOutput"]["additionalContext"]
+            self.assertIn("⚠", ctx)
+            self.assertIn("→", ctx)
+
+    def test_session_reinject_py_launcher_and_detect_baseline_win32(self):
+        from plan_engine import cli
+
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            fake_bin = os.path.join(d, "fakebin")
+            py_real = os.path.join(d, "pyreal")
+            os.makedirs(fake_bin)
+            os.makedirs(py_real)
+            py_shim = os.path.join(fake_bin, "py")
+            if _can_symlink(py_real):
+                real_py_exe = os.path.join(py_real, "python")
+                os.symlink(sys.executable, real_py_exe)
+                py_target = real_py_exe.replace("\\", "/")
+            else:
+                py_target = sys.executable.replace("\\", "/")
+            # Shadow system python3/python so plan_resolve_python falls through to py -3
+            for shadowed in ("python3", "python"):
+                shim = os.path.join(fake_bin, shadowed)
+                w(shim, "#!/usr/bin/env bash\nexit 1\n")
+                os.chmod(shim, 0o755)
+            w(
+                py_shim,
+                f"#!/usr/bin/env bash\n"
+                f"if [ \"${{1:-}}\" = \"-3\" ]; then shift; exec \"{py_target}\" \"$@\"; fi\n"
+                f"exit 1\n",
+            )
+            os.chmod(py_shim, 0o755)
+            env_file = os.path.join(d, "claude_env")
+            w(env_file, "")
+            reinject = os.path.join(core.HOOKS_DIR, "session-reinject.sh")
+            env = _home_env(
+                d,
+                PATH=f"{fake_bin}{os.pathsep}/usr/bin{os.pathsep}/bin",
+                CLAUDE_ENV_FILE=env_file,
+                TMP=os.path.join(d, "win_tmp"),
+            )
+            res = subprocess.run(
+                ["bash", reinject],
+                input=json.dumps({"cwd": d, "source": "startup"}).encode("utf-8"),
+                capture_output=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr.decode("utf-8", "replace"))
+            with open(env_file, encoding="utf-8") as fh:
+                exported = fh.read()
+            self.assertIn("export PLAN_ENGINE_PY=python", exported)
+            self.assertRegex(exported, r'(?m)^export PATH=/[^:\n]+:"\$PATH"$')
+            self.assertIn("export PLAN_ENGINE_CLI=", exported)
+            self.assertIn("export PLAN_ENGINE_ACK=", exported)
+            self.assertIn("export TMPDIR=", exported)
+
+            # cli.cmd_detect_baseline skips WindowsApps on mocked win32
+            proj_dir = os.path.join(d, "proj")
+            os.makedirs(proj_dir)
+            w(os.path.join(proj_dir, "pyproject.toml"), "[tool.pytest.ini_options]\n")
+            winapps_py = r"C:\Users\alice\AppData\Local\Microsoft\WindowsApps\python3.exe"
+            real_py = r"C:\Python312\python.exe"
+            with mock.patch.object(sys, "platform", "win32"), \
+                    mock.patch("shutil.which", side_effect=lambda c: winapps_py if c == "python3" else (real_py if c == "python" else None)), \
+                    mock.patch("subprocess.run") as mrun:
+                mrun.return_value = mock.Mock(returncode=0, stdout="", stderr="")
+                import argparse
+                import contextlib
+                import io
+
+                so = io.StringIO()
+                with contextlib.redirect_stdout(so):
+                    rc = cli.cmd_detect_baseline(argparse.Namespace(cwd=proj_dir, json=True))
+                self.assertEqual(rc, 0)
+                data = json.loads(so.getvalue())
+                self.assertEqual(data["candidates"], ["python -m pytest -q"])
+
+    def test_verifier_hooks_json_closed_stdin_fails_closed(self):
+        hooks_path = os.path.join(core.HOOKS_DIR, "hooks.json")
+        with open(hooks_path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        cmd = data["hooks"]["PreToolUse"][1]["hooks"][0]["command"]
+        plugin_root = os.path.dirname(core.HOOKS_DIR)
+
+        def _close_fd0():
+            os.close(0)
+
+        res = subprocess.run(
+            ["bash", "-c", cmd],
+            preexec_fn=_close_fd0,
+            capture_output=True,
+            text=True,
+            env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "CLAUDE_PLUGIN_ROOT": plugin_root},
+            timeout=3,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("BLOCKED:", res.stderr)
+
+    def test_guards_win_shell_colon_two_token_and_double_slash_bypasses(self):
+        state = os.path.join(core.plan_home(), "projects", "x")
+        scope = ("/tmp/repo", ["src/"], None)
+        for bad in (
+            "powershell -EncodedCommand:ZQBjAGgAbwA=",
+            "powershell -enc:ZQBjAGgAbwA=",
+            "powershell -e:ZQBjAGgAbwA=",
+            "powershell -File:evil.ps1",
+            "pwsh -f:evil.ps1",
+            'powershell -Command:"rm /tmp/repo/outside.txt"',
+            'pwsh -c:"rm /tmp/repo/outside.txt"',
+            "powershell -ExecutionPolicy Bypass -EncodedCommand ZQBjAGgAbwA=",
+            "powershell -WindowStyle Hidden -File evil.ps1",
+            "powershell -OutputFormat Text -File evil.ps1",
+            "powershell -InputFormat Text -EncodedCommand ZQBjAGgAbwA=",
+            "powershell -ConfigurationName Default -EncodedCommand ZQBjAGgAbwA=",
+            'powershell -WorkingDirectory /tmp -Command "rm /tmp/repo/outside.txt"',
+            "powershell -SettingsFile a.json -EncodedCommand ZQBjAGgAbwA=",
+            "powershell -Version 5.1 -File evil.ps1",
+            "powershell -ExecutionPolicy:Bypass -EncodedCommand:ZQBjAGgAbwA=",
+            "powershell -UnknownFlag foo -Command ls",
+            'cmd //c "del /tmp/repo/outside.txt"',
+            "cmd //k dir",
+        ):
+            self.assertIsNotNone(guards.check_bash(bad, "/tmp/repo", state, "", scope=scope), bad)
 
 
 if __name__ == "__main__":

@@ -68,7 +68,12 @@ if _HOOK_DIR not in sys.path:
     sys.path.insert(0, _HOOK_DIR)
 
 import _harness_contain  # noqa: E402
+import _harness_platform  # noqa: E402
 import _verify_state  # noqa: E402
+
+_harness_platform.configure_stdio()
+
+_WIN_ABS_RE = re.compile(r"^[A-Za-z]:/")
 
 try:
     import _harness_state
@@ -134,10 +139,12 @@ def _resolve_git_common_dir(
     common = run(args, root, timeout=timeout)
     if common.returncode != 0:
         return None
-    raw_common = common.stdout.strip()
+    raw_common = _harness_platform.msys_to_win_path(common.stdout.strip())
     if not raw_common:
         return None
-    return raw_common if os.path.isabs(raw_common) else os.path.join(root, raw_common)
+    if os.path.isabs(raw_common) or _WIN_ABS_RE.match(raw_common.replace("\\", "/")):
+        return raw_common
+    return os.path.join(root, raw_common)
 
 
 def allow_write_paths(
@@ -171,7 +178,7 @@ def contained(
     budget: int = DEFAULT_TIMEOUT_SECONDS,
 ) -> subprocess.CompletedProcess[str]:
     step_timeout = remaining_budget(deadline, args, budget) if deadline is not None else timeout
-    home = (extra_env or {}).get("HOME") or os.environ.get("HOME") or os.path.expanduser("~")
+    home = _harness_platform.resolve_home((extra_env or {}).get("HOME", ""))
     return _harness_contain.run_contained(
         args,
         cwd=cwd,
@@ -247,7 +254,7 @@ def changed_paths(porcelain_z: str) -> list[str]:
     return [
         path
         for path in paths
-        if not any(part in IGNORED_DIRS for part in path.rstrip("/").split("/"))
+        if not any(part in IGNORED_DIRS for part in path.replace("\\", "/").rstrip("/").split("/"))
     ]
 
 
@@ -257,7 +264,7 @@ def is_project(directory: Path) -> bool:
 
 def project_of(root: Path, path: str) -> Path | None:
     """Nearest directory at or above `path`, up to `root`, that has a project marker."""
-    parts = [part for part in path.rstrip("/").split("/") if part]
+    parts = [part for part in path.replace("\\", "/").rstrip("/").split("/") if part]
     for depth in range(len(parts), -1, -1):
         directory = root.joinpath(*parts[:depth])
         if is_project(directory):
@@ -317,24 +324,28 @@ def locked_packages(lockfile: Path | None) -> set[str]:
     return names
 
 
+def _is_abs_path(path: str) -> bool:
+    norm = _harness_platform.msys_to_win_path(path).replace("\\", "/")
+    return os.path.isabs(path) or bool(_WIN_ABS_RE.match(norm))
+
+
 def which_trusted(name: str, root: Path) -> str | None:
     """Resolve a bare executable name from absolute PATH entries outside `root`."""
     if not name or "/" in name or "\\" in name:
         return None
     try:
-        root_real = os.path.realpath(str(root))
+        root_real = _harness_platform.canonical_path(str(root))
     except OSError:
         return None
-    root_prefix = root_real if root_real.endswith(os.sep) else root_real + os.sep
     trusted: list[str] = []
     for entry in os.environ.get("PATH", "").split(os.pathsep):
-        if not entry or not os.path.isabs(entry):
+        if not entry or not _is_abs_path(entry):
             continue
         try:
-            entry_real = os.path.realpath(entry)
+            entry_real = _harness_platform.canonical_path(entry)
         except OSError:
             continue
-        if entry_real == root_real or entry_real.startswith(root_prefix):
+        if _harness_platform.is_under(entry_real, root_real):
             continue
         trusted.append(entry)
     if not trusted:
@@ -364,9 +375,15 @@ def python_tool(runners: PythonRunners, tool: str) -> list[str] | None:
     if runners.uv is not None and tool in runners.uv_locked:
         return [runners.uv, "run", "--frozen", tool]
     if runners.venv is not None:
-        exe = runners.venv / "bin" / tool
-        if exe.is_file() and os.access(exe, os.X_OK):
-            return [str(exe)]
+        win = _harness_platform.is_windows() or _harness_platform.IS_WINDOWS
+        candidates = (
+            [runners.venv / "Scripts" / f"{tool}.exe", runners.venv / "Scripts" / tool, runners.venv / "bin" / tool]
+            if win
+            else [runners.venv / "bin" / tool, runners.venv / "Scripts" / f"{tool}.exe"]
+        )
+        for exe in candidates:
+            if exe.is_file() and (win or os.access(str(exe), os.X_OK)):
+                return [str(exe)]
     if runners.poetry is not None and tool in runners.poetry_locked:
         return [runners.poetry, "run", tool]
     if tool in PATH_TOOLS:
@@ -478,7 +495,8 @@ def js_checks(project: Path, root: Path) -> list[tuple[list[str], set[int], Path
 
 
 def display(args: list[str]) -> str:
-    return " ".join([Path(args[0]).name, *args[1:]])
+    head = _harness_platform.norm_cmd_name(args[0]) or args[0].replace("\\", "/").rsplit("/", 1)[-1]
+    return " ".join([head, *args[1:]])
 
 
 def not_runnable(args: list[str], result: subprocess.CompletedProcess[str]) -> bool:
@@ -490,14 +508,14 @@ def not_runnable(args: list[str], result: subprocess.CompletedProcess[str]) -> b
     if result.stdout.strip():
         return False
     first = next((line for line in result.stderr.splitlines() if line.strip()), "").strip()
-    runner = Path(args[0]).name
+    runner = _harness_platform.norm_cmd_name(args[0])
     if runner == "uv" and first.startswith("error:"):
         return True
     if runner == "poetry" and (
         "Command not found" in result.stderr or first.startswith("Poetry could not find")
     ):
         return True
-    if "pyright" in (Path(arg).name for arg in args):
+    if any("pyright" in _harness_platform.norm_cmd_name(arg) for arg in args):
         # The PyPI pyright wrapper fetches Node.js on first use; a failed fetch is not a finding.
         stderr = result.stderr.lower()
         return "node" in stderr or "download" in stderr
@@ -762,9 +780,9 @@ def main() -> int:
     if not session_id and stop_hook_active:
         return 0
 
-    start = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+    start = _harness_platform.msys_to_win_path(os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
     repo_root = start
-    home = os.path.expanduser("~")
+    home = _harness_platform.resolve_home()
     budget = check_timeout()
     deadline = now() + budget
 
@@ -773,12 +791,13 @@ def main() -> int:
 
     try:
         if os.path.isdir(start) and os.path.lexists(os.path.join(start, ".git")):
-            root = os.path.realpath(start)
+            root = _harness_platform.canonical_path(start)
         else:
             top = d_run(["git", *_harness_contain.SAFE_GIT_ARGS, "rev-parse", "--show-toplevel"], start)
             if top.returncode != 0:
                 return 0
-            root = top.stdout.strip()
+            raw_top = top.stdout.strip()
+            root = _harness_platform.canonical_path(raw_top) if raw_top else ""
         if not root:
             return 0
         repo_root = root

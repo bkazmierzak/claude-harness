@@ -6,6 +6,10 @@ on:
     tags: ["v*"]
   pull_request:
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   test:
     name: Test (${{ matrix.os }})
@@ -13,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest]
+        os: [macos-latest, ubuntu-latest, windows-latest]
 
     steps:
       - name: Checkout repository
@@ -35,25 +39,80 @@ jobs:
           sudo apt-get install -y jq perl git
           python3 -m pip install --upgrade pip ruff
 
-      - name: Install just (Ubuntu)
-        if: runner.os == 'Linux'
+      - name: Provision tools (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          set -euo pipefail
+          # Ensure Git Bash is prioritized ahead of System32\bash.exe for native Win32 child processes
+          win_bash="$(python -c "import shutil; print(shutil.which('bash') or '')")"
+          case "$win_bash" in
+            "" | *[Ss][Yy][Ss][Tt][Ee][Mm]32* | *[Ss][Yy][Ss][Nn][Aa][Tt][Ii][Vv][Ee]*)
+              for cand_dir in "/usr/bin" "/bin" "C:/Program Files/Git/usr/bin" "C:/Program Files/Git/bin"; do
+                if [ -x "$cand_dir/bash.exe" ] || [ -x "$cand_dir/bash" ]; then
+                  win_dir="$cand_dir"
+                  if command -v cygpath >/dev/null 2>&1; then
+                    win_dir="$(cygpath -w "$cand_dir")"
+                  fi
+                  echo "$win_dir" >> "$GITHUB_PATH"
+                  export PATH="$cand_dir:$PATH"
+                  break
+                fi
+              done
+              ;;
+          esac
+          bash_exe="$(command -v bash)"
+          case "$bash_exe" in
+            *[Ss][Yy][Ss][Tt][Ee][Mm]32* | *[Ss][Yy][Ss][Nn][Aa][Tt][Ii][Vv][Ee]*)
+              echo "ERROR: bash still resolves to $bash_exe" >&2
+              exit 1
+              ;;
+          esac
+          python -m pip install --upgrade pip ruff
+          if ! command -v jq >/dev/null 2>&1; then
+            choco install -y jq
+          fi
+
+      - name: Install just (Linux and Windows)
+        if: runner.os == 'Linux' || runner.os == 'Windows'
         uses: extractions/setup-just@v2
+
+      - name: Resolve portable Python command
+        run: |
+          set -euo pipefail
+          CI_PY=""
+          for cand in python3 python; do
+            p=$(command -v "$cand" 2>/dev/null || true)
+            case "$p" in
+              "" | *WindowsApps* | *windowsapps*) continue ;;
+            esac
+            if "$p" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' >/dev/null 2>&1; then
+              CI_PY="$cand"
+              break
+            fi
+          done
+          if [ -z "$CI_PY" ]; then
+            echo "ERROR: no valid python >= 3.9 found on PATH" >&2
+            exit 1
+          fi
+          echo "CI_PY=$CI_PY" >> "$GITHUB_ENV"
 
       - name: Verify tool versions
         run: |
           bash --version | head -n 1
-          python3 --version
+          command -v bash
+          "$CI_PY" --version
           ruff --version
           jq --version
           just --version
           shasum --version || true
 
       - name: Verify shared runtime sync and manifest parity
-        run: python3 scripts/sync-shared.py --check
+        run: |
+          "$CI_PY" scripts/sync-shared.py --check
 
       - name: Syntax check shell scripts (bash -n)
         run: |
-          bash -n install.sh bin/claude-harness
+          bash -n install.sh bin/claude-harness scripts/windows-phase0-spike.sh
           find plugins -name '*.sh' -print0 | xargs -0 bash -n
 
       - name: Lint with ruff
@@ -62,12 +121,14 @@ jobs:
       - name: Run core and installer unit tests
         env:
           PYTHONDONTWRITEBYTECODE: "1"
-        run: python3 -m unittest discover -s tests -v
+        run: |
+          "$CI_PY" -m unittest discover -s tests -v
 
       - name: Run plan-engine unit tests
         env:
           PYTHONDONTWRITEBYTECODE: "1"
-        run: python3 -m unittest discover -s plugins/plan-engine/hooks/plan_engine/tests -v
+        run: |
+          "$CI_PY" -m unittest discover -s plugins/plan-engine/hooks/plan_engine/tests -v
 
       - name: Run verification plugin selftest
         env:
@@ -85,8 +146,12 @@ jobs:
         run: |
           set -euo pipefail
           REPO_ROOT="$PWD"
-          SANDBOX_HOME="$(mktemp -d "${RUNNER_TEMP:-/tmp}/harness-ci-mig-home.XXXXXX")"
-          MOCK_BIN="$(mktemp -d "${RUNNER_TEMP:-/tmp}/harness-ci-mig-bin.XXXXXX")"
+          CI_TMP="${RUNNER_TEMP:-/tmp}"
+          if command -v cygpath >/dev/null 2>&1; then
+            CI_TMP="$(cygpath -u "$CI_TMP")"
+          fi
+          SANDBOX_HOME="$(mktemp -d "$CI_TMP/harness-ci-mig-home.XXXXXX")"
+          MOCK_BIN="$(mktemp -d "$CI_TMP/harness-ci-mig-bin.XXXXXX")"
           trap 'rm -rf "$SANDBOX_HOME" "$MOCK_BIN"' EXIT
 
           cat >"$MOCK_BIN/claude" <<'EOF'
@@ -99,7 +164,7 @@ jobs:
           EOF
           chmod 0755 "$MOCK_BIN/claude"
 
-          python3 - "$SANDBOX_HOME" <<'EOF'
+          "$CI_PY" - "$SANDBOX_HOME" <<'EOF'
           import hashlib, json, pathlib, sys
           home = pathlib.Path(sys.argv[1])
           cdir = home / ".claude"
@@ -155,7 +220,7 @@ jobs:
               "<!-- plan-engine:begin v1 -->\n## Multi-phase plan engine\n<!-- plan-engine:end -->\n",
               encoding="utf-8",
           )
-          (cdir / "plan-state" / "active" / "demo-proj.root").write_text("/tmp/demo\n", encoding="utf-8")
+          (cdir / "plan-state" / "active" / "demo-proj.root").write_text(f"{home / 'demo'}\n", encoding="utf-8")
           (cdir / "plan-state" / "projects" / "demo-proj" / "plan-ledger.json").write_text(
               '{"plan_id":"demo"}\n', encoding="utf-8"
           )
@@ -167,22 +232,35 @@ jobs:
 
           unset CLAUDE_CONFIG_DIR
           export HOME="$SANDBOX_HOME"
+          if command -v cygpath >/dev/null 2>&1; then
+            export USERPROFILE="$(cygpath -w "$SANDBOX_HOME")"
+          else
+            export USERPROFILE="$SANDBOX_HOME"
+          fi
           export CLAUDE_DIR="$SANDBOX_HOME/.claude"
           export CLAUDE_HARNESS_SHARE_DIR="$SANDBOX_HOME/.local/share/claude-harness"
           export CLAUDE_HARNESS_BIN_DIR="$SANDBOX_HOME/.local/bin"
-          export CLAUDE_HARNESS_TMP="${RUNNER_TEMP:-/tmp}"
+          export CLAUDE_HARNESS_TMP="$CI_TMP"
           export PATH="$MOCK_BIN:$PATH"
 
           # SessionStart must emit CRITICAL warning when v0.2.0 artifacts coexist with v0.3.0 plugins
-          python3 - "$REPO_ROOT" "$SANDBOX_HOME" <<'EOF'
+          "$CI_PY" - "$REPO_ROOT" "$SANDBOX_HOME" <<'EOF'
           import json, subprocess, sys
           repo_root, home = sys.argv[1:3]
           payload = json.dumps({"hook_event_name": "SessionStart", "source": "startup", "session_id": "ci-mig", "cwd": home})
           for cmd in (
-              ["python3", "-I", f"{repo_root}/plugins/verification/hooks/verify_session.py"],
+              [sys.executable, "-I", "-X", "utf8", f"{repo_root}/plugins/verification/hooks/verify_session.py"],
               ["bash", f"{repo_root}/plugins/plan-engine/hooks/session-reinject.sh"],
           ):
-              proc = subprocess.run(cmd, input=payload, text=True, capture_output=True, check=False)
+              proc = subprocess.run(
+                  cmd,
+                  input=payload,
+                  text=True,
+                  capture_output=True,
+                  encoding="utf-8",
+                  errors="replace",
+                  check=False,
+              )
               assert proc.returncode == 0, (cmd, proc.returncode, proc.stderr)
               assert "CRITICAL" in proc.stderr, (cmd, proc.stderr)
               out = json.loads(proc.stdout)
@@ -193,9 +271,16 @@ jobs:
           bash install.sh
 
           # harden and check must refuse unmigrated v0.2.0 hosts
-          if "$SANDBOX_HOME/.local/bin/claude-harness" harden; then
-            echo "ERROR: harden unexpectedly succeeded before migrate" >&2
-            exit 1
+          if [ "${RUNNER_OS:-}" = "Windows" ]; then
+            if "$SANDBOX_HOME/.local/bin/claude-harness" harden --allow-uncontained-windows; then
+              echo "ERROR: harden unexpectedly succeeded before migrate" >&2
+              exit 1
+            fi
+          else
+            if "$SANDBOX_HOME/.local/bin/claude-harness" harden; then
+              echo "ERROR: harden unexpectedly succeeded before migrate" >&2
+              exit 1
+            fi
           fi
           if "$SANDBOX_HOME/.local/bin/claude-harness" check; then
             echo "ERROR: check unexpectedly succeeded before migrate" >&2
@@ -204,7 +289,7 @@ jobs:
 
           # Migrate and re-run idempotently
           "$SANDBOX_HOME/.local/bin/claude-harness" migrate
-          "$SANDBOX_HOME/.local/bin/claude-harness" migrate --json | python3 -c '
+          "$SANDBOX_HOME/.local/bin/claude-harness" migrate --json | "$CI_PY" -c '
           import json, sys
           d = json.load(sys.stdin)
           assert d["status"] == "ok", d
@@ -213,7 +298,7 @@ jobs:
           assert d["removed_manifest"] is False, d
           '
 
-          python3 - "$SANDBOX_HOME" <<'EOF'
+          "$CI_PY" - "$SANDBOX_HOME" <<'EOF'
           import json, pathlib, sys
           cdir = pathlib.Path(sys.argv[1]) / ".claude"
           assert not (cdir / ".claude-harness-manifest.json").exists()
@@ -232,10 +317,33 @@ jobs:
           assert "plan-engine:begin" not in claude_md
           EOF
 
-          "$SANDBOX_HOME/.local/bin/claude-harness" harden
-          "$SANDBOX_HOME/.local/bin/claude-harness" check
+          if [ "${RUNNER_OS:-}" = "Windows" ]; then
+            if "$SANDBOX_HOME/.local/bin/claude-harness" harden; then
+              echo "ERROR: harden unexpectedly succeeded on Windows without --allow-uncontained-windows" >&2
+              exit 1
+            fi
+            "$SANDBOX_HOME/.local/bin/claude-harness" harden --allow-uncontained-windows
+            "$SANDBOX_HOME/.local/bin/claude-harness" check
+            "$SANDBOX_HOME/.local/bin/claude-harness" status --json | "$CI_PY" -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          assert data["hardening_state"] == "hardened_no_sandbox", data
+          assert data["os_sandbox"] is False, data
+          assert data["hmac_key"]["present"] is False, data
+          '
+          else
+            "$SANDBOX_HOME/.local/bin/claude-harness" harden
+            "$SANDBOX_HOME/.local/bin/claude-harness" check
+            "$SANDBOX_HOME/.local/bin/claude-harness" status --json | "$CI_PY" -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          assert data["hardening_state"] == "hardened", data
+          assert data["os_sandbox"] is True, data
+          '
+          fi
 
-      - name: Hermetic piped install.sh -> harden -> drift -> rotate-key -> reseal-plans -> unharden -> uninstall round-trip
+      - name: Hermetic piped install.sh -> harden -> drift -> rotate-key -> reseal-plans -> unharden -> uninstall round-trip (POSIX)
+        if: runner.os != 'Windows'
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
@@ -268,7 +376,7 @@ jobs:
           printf '# My Personal Notes\nKeep this line.\n' >"$SANDBOX_HOME/.claude/CLAUDE.md"
 
           TGZ_PATH="$TAR_DIR/claude-harness.tar.gz"
-          python3 - "$REPO_ROOT" "$TGZ_PATH" <<'EOF'
+          "$CI_PY" - "$REPO_ROOT" "$TGZ_PATH" <<'EOF'
           import pathlib, sys, tarfile
           src = pathlib.Path(sys.argv[1])
           dst = pathlib.Path(sys.argv[2])
@@ -285,6 +393,7 @@ jobs:
 
           unset CLAUDE_CONFIG_DIR
           export HOME="$SANDBOX_HOME"
+          export USERPROFILE="$SANDBOX_HOME"
           export CLAUDE_DIR="$SANDBOX_HOME/.claude"
           export CLAUDE_HARNESS_SHARE_DIR="$SANDBOX_HOME/.local/share/claude-harness"
           export CLAUDE_HARNESS_BIN_DIR="$SANDBOX_HOME/.local/bin"
@@ -295,7 +404,7 @@ jobs:
           # Non-TTY piped install.sh must never block or mutate ~/.claude
           cat install.sh | bash
 
-          python3 - "$SANDBOX_HOME" <<'EOF'
+          "$CI_PY" - "$SANDBOX_HOME" <<'EOF'
           import json, pathlib, sys
           cdir = pathlib.Path(sys.argv[1]) / ".claude"
           assert not (cdir / "verify-state" / "hmac.key").exists()
@@ -307,7 +416,7 @@ jobs:
           CLI="$SANDBOX_HOME/.local/bin/claude-harness"
           "$CLI" harden
           "$CLI" check
-          "$CLI" status --json | python3 -c '
+          "$CLI" status --json | "$CI_PY" -c '
           import json, os, pathlib, stat, sys
           data = json.load(sys.stdin)
           assert data["hardened"] is True, data
@@ -319,7 +428,7 @@ jobs:
           ' "$SANDBOX_HOME"
 
           # Seed active sealed plan, check cache, and stop cache, then induce drift
-          python3 - "$REPO_ROOT" "$SANDBOX_HOME" <<'EOF'
+          "$CI_PY" - "$REPO_ROOT" "$SANDBOX_HOME" <<'EOF'
           import json, pathlib, sys
           repo_root, home = sys.argv[1:3]
           sys.path.insert(0, f"{repo_root}/core/runtime")
@@ -349,7 +458,7 @@ jobs:
           settings_p.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
           EOF
 
-          "$CLI" status --json | python3 -c '
+          "$CLI" status --json | "$CI_PY" -c '
           import json, sys
           data = json.load(sys.stdin)
           assert data["hardened"] is False, data
@@ -363,8 +472,8 @@ jobs:
           fi
 
           # --rotate-key must purge caches/stops, rotate hmac.key, and lock needs_reseal
-          OLD_KEY_HEX=$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).read_bytes().hex())' "$SANDBOX_HOME/.claude/verify-state/hmac.key")
-          "$CLI" harden --rotate-key --json | python3 -c '
+          OLD_KEY_HEX=$("$CI_PY" -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).read_bytes().hex())' "$SANDBOX_HOME/.claude/verify-state/hmac.key")
+          "$CLI" harden --rotate-key --json | "$CI_PY" -c '
           import json, os, pathlib, stat, sys
           home, old_hex = sys.argv[1:3]
           data = json.load(sys.stdin)
@@ -379,7 +488,7 @@ jobs:
           ' "$SANDBOX_HOME" "$OLD_KEY_HEX"
 
           # --reseal-plans restores sealed state after inspection
-          "$CLI" harden --reseal-plans --json | python3 -c '
+          "$CLI" harden --reseal-plans --json | "$CI_PY" -c '
           import json, sys
           data = json.load(sys.stdin)
           assert len(data["resealed_plans"]) == 1, data
@@ -390,7 +499,216 @@ jobs:
           "$CLI" unharden
           "$CLI" uninstall
 
-          python3 - "$SANDBOX_HOME" <<'EOF'
+          "$CI_PY" - "$SANDBOX_HOME" <<'EOF'
+          import json, pathlib, sys
+          home = pathlib.Path(sys.argv[1])
+          cdir = home / ".claude"
+          assert not (home / ".local" / "bin" / "claude-harness").exists()
+          assert not (home / ".local" / "share" / "claude-harness").exists()
+          assert not (cdir / ".claude-harness-hardening.json").exists()
+          settings = json.loads((cdir / "settings.json").read_text(encoding="utf-8"))
+          assert settings["theme"] == "solarized"
+          assert settings["customKey"] == {"keep": True}
+          assert "sandbox" not in settings
+          assert (cdir / "CLAUDE.md").read_text(encoding="utf-8") == "# My Personal Notes\nKeep this line.\n"
+          EOF
+
+      - name: Hermetic piped install.sh -> harden -> drift -> stray hmac.key -> rotate-key -> reseal-plans -> unharden -> uninstall round-trip (Windows)
+        if: runner.os == 'Windows'
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -euo pipefail
+          REPO_ROOT="$PWD"
+          CI_TMP="$(cygpath -u "${RUNNER_TEMP:-/tmp}")"
+          SANDBOX_HOME="$(mktemp -d "$CI_TMP/harness-ci-win-home.XXXXXX")"
+          MOCK_BIN="$(mktemp -d "$CI_TMP/harness-ci-win-bin.XXXXXX")"
+          TAR_DIR="$(mktemp -d "$CI_TMP/harness-ci-win-tar.XXXXXX")"
+          trap 'rm -rf "$SANDBOX_HOME" "$MOCK_BIN" "$TAR_DIR"' EXIT
+
+          cat >"$MOCK_BIN/claude" <<'EOF'
+          #!/usr/bin/env bash
+          if [ "${1:-}" = "--version" ]; then
+            echo "2.1.337 (Claude Code)"
+            exit 0
+          fi
+          exit 0
+          EOF
+          chmod 0755 "$MOCK_BIN/claude"
+
+          mkdir -p "$SANDBOX_HOME/.claude"
+          cat >"$SANDBOX_HOME/.claude/settings.json" <<'EOF'
+          {
+            "theme": "solarized",
+            "customKey": {
+              "keep": true
+            }
+          }
+          EOF
+          printf '# My Personal Notes\nKeep this line.\n' >"$SANDBOX_HOME/.claude/CLAUDE.md"
+
+          TGZ_PATH="$TAR_DIR/claude-harness.tar.gz"
+          "$CI_PY" - "$REPO_ROOT" "$TGZ_PATH" <<'EOF'
+          import pathlib, sys, tarfile
+          src = pathlib.Path(sys.argv[1])
+          dst = pathlib.Path(sys.argv[2])
+          bad = {".git", "__pycache__", ".DS_Store", ".venv", ".ruff_cache", ".pytest_cache", ".verify-tmp"}
+          def _flt(ti):
+              parts = pathlib.Path(ti.name).parts
+              return None if any(p in bad or p.endswith(".pyc") for p in parts) else ti
+          with tarfile.open(dst, "w:gz") as tf:
+              for item in ("core", "bin", "plugins", "LICENSE", "pyproject.toml", "install.sh", "VERSION", "README.md", "SECURITY.md", "CHANGELOG.md"):
+                  p = src / item
+                  if p.exists():
+                      tf.add(p, arcname=f"claude-harness-ci/{item}", filter=_flt)
+          EOF
+
+          unset CLAUDE_CONFIG_DIR
+          export HOME="$SANDBOX_HOME"
+          export USERPROFILE="$(cygpath -w "$SANDBOX_HOME")"
+          export CLAUDE_DIR="$SANDBOX_HOME/.claude"
+          export CLAUDE_HARNESS_SHARE_DIR="$SANDBOX_HOME/.local/share/claude-harness"
+          export CLAUDE_HARNESS_BIN_DIR="$SANDBOX_HOME/.local/bin"
+          export CLAUDE_HARNESS_TMP="$CI_TMP"
+          export CLAUDE_HARNESS_TARBALL_URL="file:///$(cygpath -m "$TGZ_PATH" | sed 's|^/||')"
+          export PATH="$MOCK_BIN:$PATH"
+
+          # Non-TTY piped install.sh must never block or mutate ~/.claude
+          cat install.sh | bash
+
+          "$CI_PY" - "$SANDBOX_HOME" <<'EOF'
+          import json, pathlib, sys
+          cdir = pathlib.Path(sys.argv[1]) / ".claude"
+          assert not (cdir / "verify-state" / "hmac.key").exists()
+          assert not (cdir / ".claude-harness-hardening.json").exists()
+          settings = json.loads((cdir / "settings.json").read_text(encoding="utf-8"))
+          assert list(settings.keys()) == ["theme", "customKey"]
+          EOF
+
+          CLI="$SANDBOX_HOME/.local/bin/claude-harness"
+
+          # Plain harden without --allow-uncontained-windows must refuse on native Windows
+          if "$CLI" harden; then
+            echo "ERROR: harden unexpectedly succeeded on Windows without --allow-uncontained-windows" >&2
+            exit 1
+          fi
+
+          "$CLI" harden --allow-uncontained-windows
+          "$CLI" status --json | "$CI_PY" -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          assert data["hardened"] is False, data
+          assert data["hardening_state"] == "hardened_no_sandbox", data
+          assert data["os_sandbox"] is False, data
+          assert data["hmac_key"]["expected"] is False, data
+          assert data["hmac_key"]["present"] is False, data
+          '
+          "$CLI" check
+
+          # Induce settings drift -> check fails -> harden --allow-uncontained-windows repairs -> check passes
+          "$CI_PY" - "$SANDBOX_HOME" <<'EOF'
+          import json, pathlib, sys
+          settings_p = pathlib.Path(sys.argv[1]) / ".claude" / "settings.json"
+          settings = json.loads(settings_p.read_text(encoding="utf-8"))
+          settings["permissions"]["deny"] = [
+              x for x in settings["permissions"]["deny"] if "verify-state" not in x
+          ]
+          settings_p.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+          EOF
+
+          if "$CLI" check; then
+            echo "ERROR: check unexpectedly passed after settings drift" >&2
+            exit 1
+          fi
+          "$CLI" harden --allow-uncontained-windows
+          "$CLI" check
+
+          # Seed active plan, check cache, stop cache, and inject stray hmac.key -> degraded_drift
+          "$CI_PY" - "$REPO_ROOT" "$SANDBOX_HOME" <<'EOF'
+          import json, os, pathlib, sys
+          repo_root, home = sys.argv[1:3]
+          sys.path.insert(0, f"{repo_root}/core/runtime")
+          import _harness_state as hs
+          import _verify_state as vs
+
+          home_p = pathlib.Path(home)
+          cdir = home_p / ".claude"
+          proj = home_p / "proj"
+          proj.mkdir(parents=True, exist_ok=True)
+          sdir = cdir / "plan-state" / "projects" / "ci-proj"
+          sdir.mkdir(parents=True, exist_ok=True)
+          ledger = {"plan_id": "ci-plan", "project_root": str(proj), "active_phase_id": "P1", "phases": []}
+          ledger_bytes = (json.dumps(ledger, indent=2) + "\n").encode("utf-8")
+          (sdir / "plan-ledger.json").write_bytes(ledger_bytes)
+
+          pstate_path = hs._plan_state_path(home, str(sdir), claude_dir=cdir)
+          hs._atomic_write_json(
+              pstate_path,
+              {
+                  "version": 1,
+                  "state_dir": hs._canonical_path(str(sdir)),
+                  "project_root": hs._canonical_path(str(proj)),
+                  "sealed": True,
+                  "needs_reseal": False,
+                  "ledger_hmac": "deadbeef" * 8,
+              },
+          )
+          cpath = hs._checks_state_path(home, str(proj), claude_dir=cdir)
+          hs._atomic_write_json(cpath, {"version": 1, "checks": {"k": {"cmd": "ruff"}}})
+          assert pstate_path.is_file() and cpath.is_file()
+          vs.write_state(str(proj), home, {"start_head": "abc", "verified": ["fp1:cfh1"]})
+          (cdir / "verify-state" / "hmac.key").write_bytes(os.urandom(32))
+          EOF
+
+          "$CLI" status --json | "$CI_PY" -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          assert data["hardened"] is False, data
+          assert data["hardening_state"] == "degraded_drift", data
+          assert data["os_sandbox"] is False, data
+          assert data["hmac_key"]["expected"] is False, data
+          assert data["hmac_key"]["present"] is True, data
+          assert data["hmac_key"]["mode"] == "ntfs-default", data
+          '
+          if "$CLI" check; then
+            echo "ERROR: check unexpectedly passed with stray hmac.key" >&2
+            exit 1
+          fi
+          if "$CLI" harden --allow-uncontained-windows; then
+            echo "ERROR: harden unexpectedly succeeded during degraded_drift" >&2
+            exit 1
+          fi
+
+          # --rotate-key removes stray hmac.key, purges caches/stops, and marks sealed plan needs_reseal
+          "$CLI" harden --rotate-key --json | "$CI_PY" -c '
+          import json, pathlib, sys
+          home = sys.argv[1]
+          data = json.load(sys.stdin)
+          assert data["hardening_state"] == "hardened_no_sandbox", data
+          assert data["rotated_key"] is True, data
+          assert len(data["deleted_checks"]) >= 1, data
+          assert len(data["cleared_stops"]) >= 1, data
+          assert len(data["unresealed_plans"]) == 1, data
+          assert not (pathlib.Path(home) / ".claude" / "verify-state" / "hmac.key").exists()
+          ' "$SANDBOX_HOME"
+
+          # --reseal-plans clears needs_reseal and writes .ledger-digest without hmac.key
+          "$CLI" harden --reseal-plans --json | "$CI_PY" -c '
+          import json, pathlib, sys
+          home = sys.argv[1]
+          data = json.load(sys.stdin)
+          assert len(data["resealed_plans"]) == 1, data
+          assert data["unresealed_plans"] == [], data
+          cdir = pathlib.Path(home) / ".claude"
+          assert (cdir / "plan-state" / "projects" / "ci-proj" / ".ledger-digest").is_file()
+          assert not (cdir / "verify-state" / "hmac.key").exists()
+          ' "$SANDBOX_HOME"
+
+          "$CLI" check
+          "$CLI" unharden
+          "$CLI" uninstall
+
+          "$CI_PY" - "$SANDBOX_HOME" <<'EOF'
           import json, pathlib, sys
           home = pathlib.Path(sys.argv[1])
           cdir = home / ".claude"
