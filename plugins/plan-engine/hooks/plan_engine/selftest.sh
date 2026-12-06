@@ -330,8 +330,11 @@ PY
 done
 [ ! -e "$PLAN_HOME/projects/$KEY_B" ]; check 1.1.x "no state created for repo B" $?
 LAT=$(run_py - "$H" "$B" "$EMPTY_HOME" "${CLAUDE_PLAN_STATE_HOME:-}" <<'EOF'
-import json, os, statistics, subprocess, sys, time
+import json, os, shutil, statistics, subprocess, sys, time
 h, b, empty, home = sys.argv[1:5]
+sys.path.insert(0, os.path.join(h, "_shared"))
+import _harness_platform
+bash_bin = _harness_platform.resolve_git_bash() or shutil.which("bash") or "bash"
 payload = json.dumps({"cwd": b, "tool_name": "Edit", "tool_input": {"file_path": b + "/README.md"}}).encode()
 res = []
 for label, state_home in (("empty-registry", empty), ("A-registered", home)):
@@ -343,8 +346,10 @@ for label, state_home in (("empty-registry", empty), ("A-registered", home)):
     ts = []
     for _ in range(20):
         t = time.perf_counter()
-        subprocess.run(["bash", h + "/pre-tool-scope-and-integrity.sh"], input=payload,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+        proc = subprocess.run([bash_bin, h + "/pre-tool-scope-and-integrity.sh"], input=payload,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+        if proc.returncode != 0:
+            raise SystemExit(f"fast-path hook exited {proc.returncode}")
         ts.append((time.perf_counter() - t) * 1000)
     res.append(f"{label}={statistics.median(ts):.1f}")
 print(" ".join(res))

@@ -647,15 +647,18 @@ run_p0_w5() {
   local payload='{"session_id":"p0w5","cwd":"/tmp/demo","hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":"README.md"}}'
   local fastpath_sh="$REPO_ROOT/plugins/plan-engine/hooks/lib/fastpath.sh"
 
-  eval "$(py_exec - "$ITERS" "$payload" "$fastpath_sh" "$bench_dir/claude-home" "${PYTHON_CMD[@]}" <<'PY'
-import math, os, statistics, subprocess, sys, time
+  eval "$(py_exec - "$ITERS" "$payload" "$fastpath_sh" "$bench_dir/claude-home" "$REPO_ROOT/core/runtime" "${PYTHON_CMD[@]}" <<'PY'
+import math, os, shutil, statistics, subprocess, sys, time
 
 iters = int(sys.argv[1])
 payload = sys.argv[2]
 fastpath_sh = sys.argv[3]
 claude_home = sys.argv[4]
-py_cmd = sys.argv[5:]
-bash_bin = os.environ.get("BASH") or "bash"
+runtime_dir = sys.argv[5]
+py_cmd = sys.argv[6:]
+sys.path.insert(0, runtime_dir)
+import _harness_platform
+bash_bin = _harness_platform.resolve_git_bash() or shutil.which("bash") or "bash"
 
 def measure(label, cmd, env=None):
     times_ms = []
