@@ -9,18 +9,62 @@ set -uo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 hooks=${1:-$here/hooks}
-py=${2:-python3}
+py_arg=${2:-}
 command -v jq >/dev/null 2>&1 || { echo "selftest needs jq" >&2; exit 1; }
+
+_norm_path() {
+  local p=${1//\\//}
+  p=${p%$'\r'}
+  if command -v cygpath >/dev/null 2>&1; then
+    case "$p" in
+      [A-Za-z]:/*) p=$(cygpath -u "$p" 2>/dev/null || printf '%s' "$p") ;;
+    esac
+  fi
+  printf '%s' "$p"
+}
+
+resolve_selftest_py() {
+  local cand
+  if [ -n "$py_arg" ]; then
+    cand=$(command -v "$py_arg" 2>/dev/null || printf '%s' "$py_arg")
+    pyabs=$("$cand" -c 'import sys; print(sys.executable)' 2>/dev/null | tr -d '\r' || true)
+    pyabs=$(_norm_path "${pyabs:-$cand}")
+    return 0
+  fi
+  for cand in python3 python; do
+    local p
+    p=$(command -v "$cand" 2>/dev/null || true)
+    case "${p:-}" in ""|*WindowsApps*|*windowsapps*) continue ;; esac
+    if "$p" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' >/dev/null 2>&1; then
+      pyabs=$("$p" -c 'import sys; print(sys.executable)' 2>/dev/null | tr -d '\r' || true)
+      pyabs=$(_norm_path "${pyabs:-$p}")
+      return 0
+    fi
+  done
+  cand=$(command -v py 2>/dev/null || true)
+  if [ -n "$cand" ] && "$cand" -3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' >/dev/null 2>&1; then
+    pyabs=$("$cand" -3 -c 'import sys; print(sys.executable)' 2>/dev/null | tr -d '\r' || true)
+    pyabs=$(_norm_path "${pyabs:-$cand}")
+    return 0
+  fi
+  echo "selftest needs python3 >= 3.9" >&2
+  exit 1
+}
+resolve_selftest_py
+py=$pyabs
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/verify-plugin-selftest.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 work=$(cd "$work" && pwd -P)
 work_parent=$(dirname "$work")
 export GIT_CEILING_DIRECTORIES=$(cd "$work_parent" && pwd -P)
+empty_gitconfig=$work/empty.gitconfig
+: >"$empty_gitconfig"
 
 selftest_home=$work/selftest-home
 mkdir -p "$selftest_home/.claude"
 export HOME=$selftest_home
+export USERPROFILE=$selftest_home
 unset CLAUDE_DIR CLAUDE_CONFIG_DIR CLAUDE_PLUGIN_ROOT
 
 scratch_repo() { # DIR
@@ -28,7 +72,10 @@ scratch_repo() { # DIR
   mkdir -p "$d" || exit 1
   real=$(cd "$d" && pwd -P)
   git -C "$real" init -q # scratch-safe
-  top=$(git -C "$real" rev-parse --show-toplevel 2>/dev/null) # scratch-safe
+  top=$(git -C "$real" rev-parse --show-toplevel 2>/dev/null || true) # scratch-safe
+  if [ -n "$top" ]; then
+    top=$(cd "$top" 2>/dev/null && pwd -P || _norm_path "$top")
+  fi
   if [ "$top" != "$real" ]; then
     printf 'selftest: scratch repo %s is not its own git root (%s); refusing to run git in it\n' "$d" "${top:-none}" >&2
     exit 1
@@ -38,7 +85,10 @@ sgit() { # DIR ARGS...
   local d=$1 real top
   shift
   real=$(cd "$d" && pwd -P)
-  top=$(git -C "$real" rev-parse --show-toplevel 2>/dev/null) # scratch-safe
+  top=$(git -C "$real" rev-parse --show-toplevel 2>/dev/null || true) # scratch-safe
+  if [ -n "$top" ]; then
+    top=$(cd "$top" 2>/dev/null && pwd -P || _norm_path "$top")
+  fi
   if [ "$top" != "$real" ]; then
     printf 'selftest: scratch repo %s is not its own git root (%s); refusing to run git in it\n' "$d" "${top:-none}" >&2
     exit 1
@@ -114,7 +164,7 @@ jq -e '(keys == ["hooks"]) and (.hooks.PreToolUse | length == 3) and (.hooks.Sto
 record "hooks.json [top-level hooks wrapper and 6 hooks]" 0 "$?"
 jq -e 'all(.hooks.PreToolUse[].hooks[]; .onFailure == "block" and (.command | contains("exec ") | not) and (.command | contains("[ ! -f ") | not))' "$hjson" >/dev/null 2>&1
 record "hooks.json [PreToolUse fail-closed without exec]" 0 "$?"
-jq -e 'all(.hooks.Stop[].hooks[], .hooks.SessionStart[].hooks[], .hooks.UserPromptSubmit[].hooks[]; (.command | contains("[ ! -f ")) and (.command | contains("exec python3 -I")))' "$hjson" >/dev/null 2>&1
+jq -e 'all(.hooks.Stop[].hooks[], .hooks.SessionStart[].hooks[], .hooks.UserPromptSubmit[].hooks[]; (.command | contains("[ ! -f ")) and (.command | contains("command -v python3")) and (.command | contains("WindowsApps")) and (.command | contains("-I -X utf8")) and (.command | contains("exec ")))' "$hjson" >/dev/null 2>&1
 record "hooks.json [Stop/SessionStart/UserPromptSubmit fail-open]" 0 "$?"
 
 prot=$here/../../core/protected-paths.json
@@ -128,7 +178,7 @@ if [ -f "$prot" ]; then
 fi
 
 hook() { # SCRIPT PROJECT_DIR JSON
-  printf '%s' "$3" | CLAUDE_PROJECT_DIR=$2 "$py" -I "$hooks/$1" >/dev/null 2>&1
+  printf '%s' "$3" | CLAUDE_PROJECT_DIR=$2 "$py" -I -X utf8 "$hooks/$1" >/dev/null 2>&1
 }
 bp() { # WANT PROJECT COMMAND
   hook guard_bash.py "$2" "$(jq -cn --arg c "$3" '{tool_input:{command:$c}}')"
@@ -244,8 +294,11 @@ fp 2 "$optin" "rules/anti-hack.yml"
 fp 2 "$optin" ".claude/verification.lock"
 fp 2 "$optin" ".basedpyright/baseline.json"
 fp 2 "$optin" 'scripts\verify-selftest.sh'
-ln -s ../justfile "$optin/tests/link_to_justfile"
-fp 2 "$optin" "tests/link_to_justfile"
+if ln -s ../justfile "$optin/tests/link_to_justfile" 2>/dev/null && [ -L "$optin/tests/link_to_justfile" ]; then
+  fp 2 "$optin" "tests/link_to_justfile"
+else
+  echo "skip symlink guard_files probe (symlinks unavailable)"
+fi
 export PROTECTED_TEST_GLOBS='tests/*'
 fp 2 "$plain" "tests/test_app.py"
 fp 2 "$plain" "$plain/tests/test_app.py"
@@ -253,7 +306,7 @@ fp 0 "$plain" "src/app.py"
 unset PROTECTED_TEST_GLOBS
 hook guard_files.py "$plain" 'not json'; record "guard_files [malformed JSON fails closed]" 2 "$?"
 
-pyabs=$(command -v "$py")
+# pyabs already resolved to real interpreter path by resolve_selftest_py
 has() { # LABEL HAYSTACK NEEDLE
   case $2 in *"$3"*) record "stop-fb $1" yes yes ;; *) record "stop-fb $1" yes no ;; esac
 }
@@ -342,9 +395,9 @@ fb() { # WANT REPO LABEL [VAR=VALUE...]   runs the Stop hook with the fake tools
   shift 3
   : >"$FB_LOG"
   : >"$FB_CWDLOG"
-  fberr=$(printf '%s' "$fbjson" | env PATH="$fbpath" HOME="$selftest_home" GIT_CONFIG_NOSYSTEM=1 \
-    GIT_CONFIG_GLOBAL=/dev/null CLAUDE_PROJECT_DIR="$repo" "$@" \
-    "$pyabs" -I "$hooks/verify_on_stop.py" 2>&1 >/dev/null)
+  fberr=$(printf '%s' "$fbjson" | env PATH="$fbpath" HOME="$selftest_home" USERPROFILE="$selftest_home" GIT_CONFIG_NOSYSTEM=1 \
+    GIT_CONFIG_GLOBAL="$empty_gitconfig" CLAUDE_PROJECT_DIR="$repo" "$@" \
+    "$pyabs" -I -X utf8 "$hooks/verify_on_stop.py" 2>&1 >/dev/null)
   record "stop-fb $label" "$want" "$?"
   fblog=$(cat "$FB_LOG")
   fbcwd=$(cat "$FB_CWDLOG")
@@ -935,7 +988,7 @@ p = pathlib.Path(sys.argv[1]).read_text()
 p = p.replace("SANDBOX_EXEC = \"/usr/bin/sandbox-exec\"", "SANDBOX_EXEC = \"/nonexistent/sandbox-exec\"")
 pathlib.Path(sys.argv[2]).write_text(p)
 ' "$hooks/verify_on_stop.py" "$work/nosb/verify_on_stop.py"
-    for rt in _verify_state.py _harness_contain.py _harness_state.py; do
+    for rt in _harness_platform.py _verify_state.py _harness_contain.py _harness_state.py; do
       if [ -f "$hooks/_shared/$rt" ]; then
         cp "$hooks/_shared/$rt" "$work/nosb/_shared/$rt"
       elif [ -f "$here/../../core/runtime/$rt" ]; then
@@ -1123,34 +1176,34 @@ brrepo=$r
 brhome=$work/brhome
 mkdir -p "$brhome/.claude/plan-state/projects/x"
 printf '{"plan_id":"secret"}\n' >"$brhome/.claude/plan-state/projects/x/plan-ledger.json"
-HOME=$brhome CLAUDE_PROJECT_DIR=$brrepo "$pyabs" -I "$hooks/guard_blind_reviewer.py" \
+HOME=$brhome USERPROFILE=$brhome CLAUDE_PROJECT_DIR=$brrepo "$pyabs" -I -X utf8 "$hooks/guard_blind_reviewer.py" \
   <<<'{"agent_type":"verification:blind-reviewer","tool_name":"Read","tool_input":{"file_path":"~/.claude/plan-state/projects/x/plan-ledger.json"}}' >/dev/null 2>&1
 record "blind-guard [blocks Read ~/.claude/plan-state for verification:blind-reviewer -> 2]" 2 "$?"
-HOME=$brhome CLAUDE_PROJECT_DIR=$brrepo "$pyabs" -I "$hooks/guard_blind_reviewer.py" \
+HOME=$brhome USERPROFILE=$brhome CLAUDE_PROJECT_DIR=$brrepo "$pyabs" -I -X utf8 "$hooks/guard_blind_reviewer.py" \
   <<<'{"agent_type":"verification:blind-reviewer","tool_name":"Grep","tool_input":{"path":"'"$brhome"'/.claude/plan-state","pattern":"secret"}}' >/dev/null 2>&1
 record "blind-guard [blocks Grep ~/.claude/plan-state -> 2]" 2 "$?"
-HOME=$brhome CLAUDE_PROJECT_DIR=$brrepo "$pyabs" -I "$hooks/guard_blind_reviewer.py" \
+HOME=$brhome USERPROFILE=$brhome CLAUDE_PROJECT_DIR=$brrepo "$pyabs" -I -X utf8 "$hooks/guard_blind_reviewer.py" \
   <<<'{"agent_type":"verification:blind-reviewer","tool_name":"Read","tool_input":{"file_path":"CLAUDE.md"}}' >/dev/null 2>&1
 record "blind-guard [blocks Read CLAUDE.md -> 2]" 2 "$?"
-HOME=$brhome CLAUDE_PROJECT_DIR=$brrepo "$pyabs" -I "$hooks/guard_blind_reviewer.py" \
+HOME=$brhome USERPROFILE=$brhome CLAUDE_PROJECT_DIR=$brrepo "$pyabs" -I -X utf8 "$hooks/guard_blind_reviewer.py" \
   <<<'{"agent_type":"verification:blind-reviewer","tool_name":"Read","tool_input":{"file_path":"subdir/CLAUDE.local.md"}}' >/dev/null 2>&1
 record "blind-guard [blocks Read CLAUDE.local.md -> 2]" 2 "$?"
-HOME=$brhome CLAUDE_PROJECT_DIR=$brrepo "$pyabs" -I "$hooks/guard_blind_reviewer.py" \
+HOME=$brhome USERPROFILE=$brhome CLAUDE_PROJECT_DIR=$brrepo "$pyabs" -I -X utf8 "$hooks/guard_blind_reviewer.py" \
   <<<'{"agent_type":"verification:blind-reviewer","tool_name":"Glob","tool_input":{"pattern":"CLAUDE*.md"}}' >/dev/null 2>&1
 record "blind-guard [blocks Glob CLAUDE*.md -> 2]" 2 "$?"
-HOME=$brhome CLAUDE_PROJECT_DIR=$brrepo "$pyabs" -I "$hooks/guard_blind_reviewer.py" \
+HOME=$brhome USERPROFILE=$brhome CLAUDE_PROJECT_DIR=$brrepo "$pyabs" -I -X utf8 "$hooks/guard_blind_reviewer.py" \
   <<<'{"agent_type":"verification:blind-reviewer","tool_name":"Glob","tool_input":{"pattern":"**/*.md"}}' >/dev/null 2>&1
 record "blind-guard [allows Glob **/*.md -> 0]" 0 "$?"
-HOME=$brhome CLAUDE_PROJECT_DIR=$brrepo "$pyabs" -I "$hooks/guard_blind_reviewer.py" \
+HOME=$brhome USERPROFILE=$brhome CLAUDE_PROJECT_DIR=$brrepo "$pyabs" -I -X utf8 "$hooks/guard_blind_reviewer.py" \
   <<<'{"agent_type":"verification:blind-reviewer","tool_name":"Glob","tool_input":{"pattern":"*"}}' >/dev/null 2>&1
 record "blind-guard [allows Glob * -> 0]" 0 "$?"
-HOME=$brhome CLAUDE_PROJECT_DIR=$brrepo "$pyabs" -I "$hooks/guard_blind_reviewer.py" \
+HOME=$brhome USERPROFILE=$brhome CLAUDE_PROJECT_DIR=$brrepo "$pyabs" -I -X utf8 "$hooks/guard_blind_reviewer.py" \
   <<<'{"agent_type":"verification:blind-reviewer","tool_name":"Read","tool_input":{"file_path":"README.md"}}' >/dev/null 2>&1
 record "blind-guard [allows Read README.md -> 0]" 0 "$?"
-HOME=$brhome CLAUDE_PROJECT_DIR=$brrepo "$pyabs" -I "$hooks/guard_blind_reviewer.py" \
+HOME=$brhome USERPROFILE=$brhome CLAUDE_PROJECT_DIR=$brrepo "$pyabs" -I -X utf8 "$hooks/guard_blind_reviewer.py" \
   <<<'{"tool_name":"Read","tool_input":{"file_path":"CLAUDE.md"}}' >/dev/null 2>&1
 record "blind-guard [main session Read CLAUDE.md -> 0]" 0 "$?"
-HOME=$brhome CLAUDE_PROJECT_DIR=$brrepo "$pyabs" -I "$hooks/guard_blind_reviewer.py" \
+HOME=$brhome USERPROFILE=$brhome CLAUDE_PROJECT_DIR=$brrepo "$pyabs" -I -X utf8 "$hooks/guard_blind_reviewer.py" \
   <<<'not json' >/dev/null 2>&1
 record "blind-guard [malformed JSON fails closed -> 2]" 2 "$?"
 
@@ -1166,10 +1219,11 @@ sgit "$brrepo" -c user.name=t -c user.email=t@t commit -qm on-main --no-verify
 if [ -f "$bdr" ]; then
   printf 'untracked\n' >"$brrepo/untracked.py"
   mkdir -p "$work/brstub"
+  br_call_win=$(cygpath -m "$work/br_call.json" 2>/dev/null || printf '%s' "$work/br_call.json")
   cat >"$work/brstub/claude" <<PY
 #!$pyabs
 import json, os, sys
-json.dump({"argv": sys.argv[1:], "cwd": os.getcwd(), "diff": sys.stdin.read()}, open("$work/br_call.json", "w"))
+json.dump({"argv": sys.argv[1:], "cwd": os.getcwd(), "diff": sys.stdin.read()}, open("$br_call_win", "w", encoding="utf-8"))
 print(json.dumps({"is_error": False, "result": "NO_FINDINGS", "permission_denials": []}))
 PY
   chmod +x "$work/brstub/claude"

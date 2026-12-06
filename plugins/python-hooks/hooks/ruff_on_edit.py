@@ -20,10 +20,16 @@ from typing import List, Optional
 
 _HOOK_DIR = os.path.dirname(os.path.abspath(__file__))
 _SHARED_DIR = os.path.join(_HOOK_DIR, "_shared")
-if _SHARED_DIR not in sys.path:
+if os.path.isdir(_SHARED_DIR) and _SHARED_DIR not in sys.path:
     sys.path.insert(0, _SHARED_DIR)
 
 import _harness_contain  # noqa: E402
+import _harness_platform  # noqa: E402
+
+_harness_platform.configure_stdio()
+
+_SUBPROCESS_ERRORS = (OSError, subprocess.SubprocessError)
+_WIN_ABS_RE = re.compile(r"^[A-Za-z]:/")
 
 try:
     import tomllib  # Python 3.11+
@@ -410,7 +416,9 @@ _UVLOCK_CACHE_MAX = 64
 
 
 def _uvlock_cache_path() -> Optional[Path]:
-    tmp = os.environ.get("TMPDIR") or tempfile.gettempdir()
+    tmp = _harness_platform.msys_to_win_path(
+        os.environ.get("TMPDIR") or os.environ.get("TEMP") or os.environ.get("TMP") or tempfile.gettempdir()
+    )
     if not tmp:
         return None
     uid = str(os.getuid()) if hasattr(os, "getuid") else "user"
@@ -438,8 +446,9 @@ def _write_uvlock_cache(cache_path: Path, data: dict) -> None:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 json.dump(trimmed, fh, sort_keys=True)
-            os.chmod(tmp, 0o600)
-            os.replace(tmp, str(cache_path))
+            if not _harness_platform.IS_WINDOWS:
+                os.chmod(tmp, 0o600)
+            _harness_platform.atomic_replace(tmp, str(cache_path))
         except BaseException:
             with suppress(OSError):
                 os.remove(tmp)
@@ -453,7 +462,7 @@ def _uv_lock_ruff_version(uv_lock: Path) -> Optional[str]:
         st = uv_lock.stat()
         if not uv_lock.is_file():
             return None
-        key = os.path.realpath(str(uv_lock))
+        key = _harness_platform.path_key_str(str(uv_lock))
         mtime_ns = int(st.st_mtime_ns)
         size = int(st.st_size)
     except OSError:
@@ -510,12 +519,15 @@ def find_ruff_config(start: Path) -> Optional[Path]:
 
 
 def resolve_ruff(start: Path) -> Optional[List[str]]:
+    win = _harness_platform.is_windows() or _harness_platform.IS_WINDOWS
     for folder in (start, *start.parents):
-        for cand in (
-            folder / ".venv" / "bin" / "ruff",
-            folder / ".venv" / "Scripts" / "ruff.exe",
-        ):
-            if cand.is_file() and (sys.platform == "win32" or os.access(str(cand), os.X_OK)):
+        candidates = (
+            (folder / ".venv" / "Scripts" / "ruff.exe", folder / ".venv" / "bin" / "ruff")
+            if win
+            else (folder / ".venv" / "bin" / "ruff", folder / ".venv" / "Scripts" / "ruff.exe")
+        )
+        for cand in candidates:
+            if cand.is_file() and (win or os.access(str(cand), os.X_OK)):
                 return [str(cand)]
         uv_lock = folder / "uv.lock"
         if _uv_lock_ruff_version(uv_lock) is not None:
@@ -534,24 +546,28 @@ def _find_git_root(start: Path) -> Optional[Path]:
     return None
 
 
+def _is_abs_path(path: str) -> bool:
+    norm = _harness_platform.msys_to_win_path(path).replace("\\", "/")
+    return os.path.isabs(path) or bool(_WIN_ABS_RE.match(norm))
+
+
 def _is_under(path: str, base: str) -> bool:
-    b = base.rstrip("/") or "/"
-    return path == b or path.startswith(b + "/")
+    return _harness_platform.is_under(path, base)
 
 
 def _which_trusted(name: str, root: Path) -> Optional[str]:
     if not name or "/" in name or "\\" in name:
         return None
     try:
-        root_real = os.path.realpath(str(root))
+        root_real = _harness_platform.canonical_path(str(root))
     except OSError:
         return None
     trusted: List[str] = []
     for entry in os.environ.get("PATH", "").split(os.pathsep):
-        if not entry or not os.path.isabs(entry):
+        if not entry or not _is_abs_path(entry):
             continue
         try:
-            entry_real = os.path.realpath(entry)
+            entry_real = _harness_platform.canonical_path(entry)
         except OSError:
             continue
         if _is_under(entry_real, root_real):
@@ -569,18 +585,23 @@ def _expected_ruff_version(start: Path, ruff_cmd: List[str]) -> Optional[str]:
             return ver
         if (folder / ".git").exists():
             break
-    exe = Path(ruff_cmd[0])
-    if exe.name.startswith("ruff") and exe.parent.name in ("bin", "Scripts"):
+    exe = Path(ruff_cmd[0].replace("\\", "/"))
+    if exe.name.lower().startswith("ruff") and exe.parent.name in ("bin", "Scripts"):
         venv_root = exe.parent.parent
-        for meta in venv_root.glob("lib/python*/site-packages/ruff-*.dist-info/METADATA"):
-            try:
-                for line in meta.read_text(encoding="utf-8", errors="ignore").splitlines():
-                    if line.startswith("Version:"):
-                        val = line.split(":", 1)[1].strip()
-                        if val:
-                            return val
-            except OSError:
-                continue
+        for pattern in (
+            "lib/python*/site-packages/ruff-*.dist-info/METADATA",
+            "Lib/site-packages/ruff-*.dist-info/METADATA",
+            "lib/site-packages/ruff-*.dist-info/METADATA",
+        ):
+            for meta in venv_root.glob(pattern):
+                try:
+                    for line in meta.read_text(encoding="utf-8", errors="ignore").splitlines():
+                        if line.startswith("Version:"):
+                            val = line.split(":", 1)[1].strip()
+                            if val:
+                                return val
+                except OSError:
+                    continue
     return None
 
 
@@ -596,10 +617,11 @@ def _trusted_matching_path_ruff(start: Path, root: Path, ruff_cmd: List[str]) ->
             [candidate, "--version"],
             capture_output=True,
             text=True,
+            **_harness_platform.UTF8_SUBPROCESS_KWARGS,
             timeout=3,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
+    except _SUBPROCESS_ERRORS:
         return None
     if out.returncode != 0:
         return None
@@ -610,17 +632,17 @@ def _trusted_matching_path_ruff(start: Path, root: Path, ruff_cmd: List[str]) ->
 
 
 def _needs_containment(ruff_cmd: List[str], root: Path) -> bool:
-    exe_name = Path(ruff_cmd[0]).name.lower()
-    if exe_name in ("uv", "uv.exe") or len(ruff_cmd) > 1:
+    exe_name = _harness_platform.norm_cmd_name(ruff_cmd[0])
+    if exe_name == "uv" or len(ruff_cmd) > 1:
         return True
     try:
-        exe_real = os.path.realpath(ruff_cmd[0])
-        root_real = os.path.realpath(str(root))
+        exe_real = _harness_platform.canonical_path(ruff_cmd[0])
+        root_real = _harness_platform.canonical_path(str(root))
     except OSError:
         return True
     if _is_under(exe_real, root_real):
         return True
-    return ".venv" in Path(ruff_cmd[0]).parts
+    return ".venv" in Path(ruff_cmd[0].replace("\\", "/")).parts
 
 
 def run(ruff_cmd: List[str], *args: str, cwd: Optional[str] = None) -> subprocess.CompletedProcess:
@@ -628,6 +650,7 @@ def run(ruff_cmd: List[str], *args: str, cwd: Optional[str] = None) -> subproces
         [*ruff_cmd, *args],
         capture_output=True,
         text=True,
+        **_harness_platform.UTF8_SUBPROCESS_KWARGS,
         timeout=9,
         cwd=cwd,
     )
@@ -643,10 +666,19 @@ def _run_step(
 ) -> subprocess.CompletedProcess:
     if not contained_flag:
         return run(ruff_cmd, *args, cwd=cwd)
-    home = os.path.expanduser("~")
-    tmp = os.environ.get("TMPDIR") or tempfile.gettempdir()
-    uv_cache = os.environ.get("UV_CACHE_DIR") or os.path.join(home, ".cache", "uv")
-    ruff_cache = os.environ.get("RUFF_CACHE_DIR") or os.path.join(home, ".cache", "ruff")
+    home = _harness_platform.resolve_home()
+    tmp = _harness_platform.msys_to_win_path(
+        os.environ.get("TMPDIR") or os.environ.get("TEMP") or os.environ.get("TMP") or tempfile.gettempdir()
+    )
+    if _harness_platform.is_windows() or _harness_platform.IS_WINDOWS:
+        local_app = _harness_platform.msys_to_win_path(os.environ.get("LOCALAPPDATA") or "") or os.path.join(
+            home, "AppData", "Local"
+        )
+        uv_cache = os.environ.get("UV_CACHE_DIR") or os.path.join(local_app, "uv", "cache")
+        ruff_cache = os.environ.get("RUFF_CACHE_DIR") or os.path.join(local_app, "ruff")
+    else:
+        uv_cache = os.environ.get("UV_CACHE_DIR") or os.path.join(home, ".cache", "uv")
+        ruff_cache = os.environ.get("RUFF_CACHE_DIR") or os.path.join(home, ".cache", "ruff")
     extra_deny = [
         str(Path(cwd) / name)
         for name in ("ruff.toml", ".ruff.toml", "pyproject.toml", "uv.lock", ".venv")
@@ -667,7 +699,7 @@ def _run_step(
 def main() -> None:
     try:
         data = json.load(sys.stdin)
-        file_path = (data.get("tool_input") or {}).get("file_path") or ""
+        file_path = _harness_platform.msys_to_win_path((data.get("tool_input") or {}).get("file_path") or "")
         path = Path(file_path)
         if path.suffix not in (".py", ".pyi") or not path.is_file():
             return

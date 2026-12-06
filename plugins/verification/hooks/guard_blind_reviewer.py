@@ -11,15 +11,21 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from typing import NoReturn
 
 _HOOK_DIR = os.path.dirname(os.path.abspath(__file__))
 _SHARED_DIR = os.path.join(_HOOK_DIR, "_shared")
-if _SHARED_DIR not in sys.path:
+if os.path.isdir(_SHARED_DIR) and _SHARED_DIR not in sys.path:
     sys.path.insert(0, _SHARED_DIR)
 
+import _harness_platform  # noqa: E402
 import _harness_state  # noqa: E402
+
+_harness_platform.configure_stdio()
+
+_WIN_ABS_RE = re.compile(r"^[A-Za-z]:/")
 
 PROTECTED_FILE_NAMES = frozenset(
     {
@@ -43,18 +49,29 @@ def deny(message: str) -> NoReturn:
     sys.exit(2)
 
 
+def _is_abs_norm(path: str) -> bool:
+    return path.startswith("/") or bool(_WIN_ABS_RE.match(path))
+
+
 def _expand(raw: str, home: str, cwd: str) -> list[str]:
-    norm = raw.replace("\\", "/")
+    norm_home = _harness_platform.msys_to_win_path(home).replace("\\", "/").rstrip("/")
+    norm_cwd = _harness_platform.msys_to_win_path(cwd).replace("\\", "/").rstrip("/")
+    norm = _harness_platform.msys_to_win_path(raw).replace("\\", "/")
     if norm == "~":
-        expanded = home
+        expanded = norm_home or "/"
     elif norm.startswith("~/"):
-        expanded = os.path.join(home, norm[2:])
-    elif os.path.isabs(norm):
+        expanded = f"{norm_home}/{norm[2:]}" if norm_home else f"/{norm[2:]}"
+    elif _is_abs_norm(norm):
         expanded = norm
     else:
-        expanded = os.path.join(cwd, norm)
-    cands = [norm, os.path.normpath(expanded), os.path.realpath(expanded)]
-    return [c.replace("\\", "/").casefold() for c in cands]
+        expanded = f"{norm_cwd}/{norm}" if norm_cwd else norm
+    cands = [norm]
+    if _WIN_ABS_RE.match(expanded) and not _harness_platform.IS_WINDOWS:
+        cands.append(expanded)
+    else:
+        cands.append(os.path.normpath(expanded))
+        cands.append(_harness_platform.canonical_path(expanded))
+    return [_harness_platform.msys_to_win_path(c).replace("\\", "/").casefold() for c in cands]
 
 
 def _forbidden_bases(home: str) -> list[str]:
@@ -67,10 +84,15 @@ def _forbidden_bases(home: str) -> list[str]:
     ]
     env_home = os.environ.get("CLAUDE_PLAN_STATE_HOME", "").strip()
     if env_home:
-        bases.append(env_home)
+        bases.append(_harness_platform.msys_to_win_path(env_home))
     out: list[str] = []
     for base in bases:
-        for form in (os.path.normpath(base), os.path.realpath(base)):
+        norm_base = _harness_platform.msys_to_win_path(base).replace("\\", "/")
+        forms = [norm_base]
+        if not (_WIN_ABS_RE.match(norm_base) and not _harness_platform.IS_WINDOWS):
+            forms.append(os.path.normpath(norm_base))
+            forms.append(_harness_platform.canonical_path(norm_base))
+        for form in forms:
             cf = form.replace("\\", "/").rstrip("/").casefold()
             if cf and cf not in out:
                 out.append(cf)
@@ -102,7 +124,7 @@ def check_target(
         if "/.claude/verify-state" in var or var.endswith("/.claude/verify-state"):
             deny("blind-reviewer may not read verify-state files.")
         for base in bases:
-            if var == base or var.startswith(base + "/"):
+            if _harness_platform.is_under(var, base) or var == base or var.startswith(base + "/"):
                 deny("blind-reviewer may not read plan-state or verify-state files.")
         segments = [seg for seg in var.split("/") if seg]
         if segments:
@@ -135,9 +157,13 @@ def main() -> int:
         deny("tool_input is not a JSON object.")
 
     tool_name = data.get("tool_name")
-    home = os.path.expanduser("~")
+    home = _harness_platform.resolve_home()
     cwd_raw = data.get("cwd")
-    cwd = cwd_raw if isinstance(cwd_raw, str) and cwd_raw else os.getcwd()
+    cwd = (
+        _harness_platform.msys_to_win_path(cwd_raw)
+        if isinstance(cwd_raw, str) and cwd_raw
+        else os.getcwd()
+    )
     bases = _forbidden_bases(home)
     for field in TARGET_FIELDS:
         val = tool_input.get(field)

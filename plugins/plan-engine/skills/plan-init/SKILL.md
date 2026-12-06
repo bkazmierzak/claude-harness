@@ -7,9 +7,10 @@ argument-hint: "[path-to-approved-plan.md]"
 
 # /plan-init
 
-CLI: `python3 "$PLAN_ENGINE_CLI"` (written as `ledger-cli` below; always invoke
-`python3 "$PLAN_ENGINE_CLI" ...` directly and never alias it in a shell variable like `C=...`).
+CLI: `python3 "$PLAN_ENGINE_CLI"` on POSIX or `"$PLAN_ENGINE_PY" "$PLAN_ENGINE_CLI"` on Windows Git Bash (written as `ledger-cli` below; always invoke
+`python3 "$PLAN_ENGINE_CLI" ...` / `"$PLAN_ENGINE_PY" "$PLAN_ENGINE_CLI" ...` directly and never alias it in a shell variable like `C=...`).
 Schema with examples: `${CLAUDE_PLUGIN_ROOT}/schema/plan-ledger.schema.json`.
+*(Note: SessionStart exports `PLAN_ENGINE_PY`, `PLAN_ENGINE_CLI`, `PLAN_ENGINE_ACK`, and a `TMPDIR` fallback from `TEMP`/`TMP` on Windows Git Bash.)*
 
 ## A. Before activation (this session)
 

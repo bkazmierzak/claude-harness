@@ -2,20 +2,25 @@
 
 ---
 
-## 1. Windows Git Bash: `WindowsApps` `python3` Store Shim
+## 1. Native Windows (Git Bash): `WindowsApps` Stub Avoidance & `PATH` Hygiene
 
 **Symptom:**
 
 ```text
-claude-harness: warning: python3 resolves to the Microsoft Store WindowsApps stub (...); hooks run 'python3 ...' and will fail. Install Python 3 from python.org and put a real python3 shim earlier on PATH.
+claude-harness: error: python3/python resolved only to the Microsoft Store WindowsApps stub and no Python >= 3.9 fallback (python or py -3) was found on PATH
 ```
 
-or `install.sh` / `claude-harness` exits `2` with `python3 >= 3.9 is required`.
+or `BLOCKED: python3 >= 3.9 not found` from a hook, or `bash` / `timeout` resolving to `C:\Windows\System32\...` (WSL `bash.exe` or Windows `timeout.exe`).
+
+**Why:**
+- `install.sh`, `bin/claude-harness`, plugin `hooks.json`, `fastpath.sh`, and `verify-selftest.sh` automatically skip Microsoft Store `WindowsApps` stubs (`python3` skipping `*WindowsApps*` → `python >= 3.9` → `py -3`, invoking with `-I -X utf8`). You do **not** need to create a manual `python3` shim.
+- If no real Python `>= 3.9` exists on `PATH`, or if `C:\Windows\System32` precedes Git for Windows' `usr/bin` on `PATH`, Windows tools (`System32\bash.exe`, `System32\timeout.exe`) can shadow Git Bash / GNU utilities.
+- Note: `claude-harness` CLI is Git Bash-only in Phase 1 (run from Git Bash, not `cmd.exe` or PowerShell directly).
 
 **Fix:**
-1. Install Python 3.9+ from [python.org](https://www.python.org/downloads/windows/) (check "Add python.exe to PATH").
-2. Disable the Microsoft Store app execution aliases (`python.exe` / `python3.exe`) in Windows Settings → *Apps* → *Advanced app settings* → *App execution aliases*, or place a real `python3` shim earlier in your Git Bash `PATH` than `$LOCALAPPDATA/Microsoft/WindowsApps`.
-3. Confirm in Git Bash: `which python3 && python3 --version`.
+1. Install Python 3.9+ from [python.org](https://www.python.org/downloads/windows/) (check "Add python.exe to PATH" or include the `py` launcher) or via `uv python install`, and optionally disable the Store aliases (`python.exe` / `python3.exe`) under Windows Settings → *Apps* → *Advanced app settings* → *App execution aliases*.
+2. Keep Git for Windows' `usr/bin` ahead of `C:\Windows\System32` on your Git Bash `PATH` (and/or set `CLAUDE_CODE_GIT_BASH_PATH` to your Git `bash.exe`). `_harness_platform.resolve_git_bash()` and `scripts/blind-diff-review.sh` also explicitly skip `System32\bash.exe` and `System32\timeout.exe`, and `justfile` configures `set windows-shell := ["bash", "-euo", "pipefail", "-c"]`.
+3. Confirm in Git Bash: `which bash && python --version` (or `py -3 --version`).
 
 ---
 
@@ -107,18 +112,22 @@ claude-harness check
 - `SessionStart` prints `CRITICAL [claude-harness]: Host hardening drifted while hmac.key exists...`
 - `claude-harness status` shows `hardening_state: degraded_drift` or `unresealed_plans`, plain `claude-harness harden` exits `1`, or `plan-engine` blocks edits/completions on a sealed plan.
 
-**Why:** Mandatory hardening controls in `~/.claude/settings.json` (such as `sandbox.enabled`, `verify-state` `denyRead`/`denyWrite`, `Read(verify-state*)`, or `plugins/cache` protection) were removed while `~/.claude/verify-state/hmac.key` existed, potentially exposing `hmac.key`.
+**Why:**
+- On POSIX hosts, mandatory hardening controls in `~/.claude/settings.json` (such as `sandbox.enabled`, `verify-state` `denyRead`/`denyWrite`, `Read(verify-state*)`, or `plugins/cache` protection) were removed while `~/.claude/verify-state/hmac.key` existed, potentially exposing `hmac.key`.
+- On native Windows (`win32`), `hmac.key` is never minted and any unexpected `~/.claude/verify-state/hmac.key` on disk (for example, after copying `~/.claude/` from macOS/Linux) triggers `degraded_drift` (`unexpected verify-state/hmac.key on native Windows`).
 
 **Fix:**
 
 ```bash
-# 1. Re-harden, purge untrusted caches/stops, lock active plans needs_reseal, and rotate hmac.key
-claude-harness harden --rotate-key
+# 1. Re-harden, purge untrusted caches/stops, lock active plans needs_reseal,
+#    and rotate hmac.key on POSIX (or unlink stray hmac.key on native Windows)
+claude-harness harden --rotate-key   # add --allow-uncontained-windows on native Windows if not yet opted in
 
 # 2. Inspect every listed plan-ledger.json to confirm no untrusted edits occurred during drift
 claude-harness status
 
-# 3. Explicitly re-sign inspected plans with the rotated hmac.key
+# 3. Explicitly re-sign inspected plans with the rotated hmac.key (POSIX)
+#    or refresh .ledger-digest and clear needs_reseal without hmac.key (native Windows)
 claude-harness harden --reseal-plans
 ```
 
@@ -139,12 +148,18 @@ claude-harness harden --reseal-plans
 
 ## 9. `verify_on_stop.py` Fails Closed (`ContainmentUnavailable`)
 
-**Symptom:** On Linux without Bubblewrap (`bwrap`) or an outer sandbox (or another host without `/usr/bin/sandbox-exec`), the `Stop` hook (or `plan-engine` `TaskCompleted` gate) blocks (`exit 2`) with `ContainmentUnavailable` when uncommitted git changes exist.
+**Symptom:** On Linux without Bubblewrap (`bwrap`), on native Windows without `--allow-uncontained-windows` opt-in, or on another host without `/usr/bin/sandbox-exec`, the `Stop` hook (or `plan-engine` `TaskCompleted` gate) blocks (`exit 2`) with `ContainmentUnavailable` when uncommitted git changes exist.
 
-**Why:** `_harness_contain.py` executes `just check-fast`, `plan-engine` gate checks, and repo-local `ruff` inside macOS `/usr/bin/sandbox-exec`, Linux `bwrap`, or an inherited outer sandbox, and refuses to execute untrusted repository commands uncontained (`F-043`).
+**Why:** `_harness_contain.py` executes `just check-fast`, `plan-engine` gate checks, and repo-local `ruff` inside macOS `/usr/bin/sandbox-exec`, Linux `bwrap`, or an inherited outer sandbox, and refuses to execute untrusted repository commands uncontained (`F-043`) unless explicitly opted in on native Windows.
 
 **Fix:**
 - On Linux, install Bubblewrap (`apt install bubblewrap` / `dnf install bubblewrap` / `pacman -S bubblewrap`), or run Claude Code inside an outer sandbox / container.
+- On native Windows (`win32`), either run inside **WSL2 + `bwrap`** for adversarial OS containment, or explicitly opt in to `hardened_no_sandbox` (using `sanitized_env()` + Win32 Job Object `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` tree-kill):
+  ```bash
+  claude-harness harden --allow-uncontained-windows
+  # or per-session override:
+  export CLAUDE_HARNESS_ALLOW_UNCONTAINED_WINDOWS=1
+  ```
 - Alternatively, run your verification checks explicitly inside Claude Code's sandboxed Bash tool.
 - For repositories without `just check-fast`, fallback auto-verification can be opted out per repo (`git config claude.autoVerify false`) or per session (`CLAUDE_AUTO_VERIFY=0`).
 
@@ -155,10 +170,10 @@ claude-harness harden --reseal-plans
 **Symptom:** A stuck or broken `plan-engine` state prevents normal work and you need to inspect or recover without hooks firing.
 
 **Fix:**
-- Inside an active Claude Code session, `$PLAN_ENGINE_CLI` points to the installed plugin's `ledger-cli.py`:
+- Inside an active Claude Code session, `$PLAN_ENGINE_CLI` points to the installed plugin's `ledger-cli.py` (and `$PLAN_ENGINE_PY` names the resolved Python interpreter on Windows Git Bash):
   ```bash
-  python3 "$PLAN_ENGINE_CLI" status
-  python3 "$PLAN_ENGINE_CLI" restore-ledger
+  python3 "$PLAN_ENGINE_CLI" status          # or "$PLAN_ENGINE_PY" "$PLAN_ENGINE_CLI" status on Windows
+  python3 "$PLAN_ENGINE_CLI" restore-ledger  # or "$PLAN_ENGINE_PY" "$PLAN_ENGINE_CLI" restore-ledger
   ```
 - From your terminal, locate `ledger-cli.py` under `~/.claude/plugins/cache/` (or run with `CLAUDE_PLAN_HOOKS=off`):
   ```bash
@@ -182,7 +197,7 @@ claude-harness harden --reseal-plans
 - Inside a git repository (`git rev-parse --show-toplevel`)
 - `pyproject.toml` exists at the repo root
 - `uv.lock` exists (`uv lock` to generate)
-- `uv`, `just`, `ast-grep`, and `jq` are installed on `PATH` (plus `lefthook` recommended for git hook installation)
+- `uv`, `just`, `ast-grep`, and `jq` are installed on `PATH` (via `brew` on macOS/Linux or `winget`/`scoop` on Windows; plus `lefthook` recommended for git hook installation)
 - `kit/` is present in `installed_plugins.json` (`verification@claude-harness`), a local checkout's `plugins/verification/kit/`, or `$CLAUDE_HARNESS_SHARE_DIR/kit/` (installed by `install.sh`)
 
 Run `claude-harness init-repo --dry-run` first to preview what will be added, kept, or merged.

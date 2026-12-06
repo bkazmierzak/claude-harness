@@ -12,18 +12,28 @@ from typing import Dict, List, Optional, Sequence, Tuple
 from .guards import path_allowed
 
 _HOOKS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_RUNTIME_HOOKS_DIR = os.path.normpath(
-    os.path.join(_HOOKS_DIR, "..", "..", "..", "..", "core", "runtime", "hooks")
-)
-if os.path.isdir(_RUNTIME_HOOKS_DIR) and _RUNTIME_HOOKS_DIR not in sys.path:
-    sys.path.append(_RUNTIME_HOOKS_DIR)
+_SHARED_DIR = os.path.join(_HOOKS_DIR, "_shared")
+if os.path.isdir(_SHARED_DIR) and _SHARED_DIR not in sys.path:
+    sys.path.insert(0, _SHARED_DIR)
 if _HOOKS_DIR not in sys.path:
     sys.path.insert(0, _HOOKS_DIR)
+
+try:
+    import _harness_platform  # noqa: E402
+except ImportError:
+    _harness_platform = None  # type: ignore[assignment]
 
 try:
     from _harness_contain import SAFE_GIT_ARGS  # noqa: E402
 except ImportError:
     SAFE_GIT_ARGS = ("-c", "core.fsmonitor=false", "-c", "core.quotepath=false")
+
+_GIT_ERRORS = (OSError, subprocess.TimeoutExpired)
+_UTF8_KWARGS = (
+    _harness_platform.UTF8_SUBPROCESS_KWARGS
+    if _harness_platform is not None
+    else {"encoding": "utf-8", "errors": "replace"}
+)
 
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", "target",
              ".tox", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".next", ".gradle"}
@@ -49,6 +59,7 @@ def git(root: str, *args: str, input_text: Optional[str] = None,
     return subprocess.run(
         ["git", "-C", root, *SAFE_GIT_ARGS, *args],
         input=input_text, capture_output=True, text=True, timeout=timeout, check=False,
+        **_UTF8_KWARGS,
     )
 
 
@@ -82,7 +93,7 @@ def status(root: str, is_git: bool) -> Dict[str, object]:
         return {"git": False, "branch": None, "head": None, "dirty": []}
     try:
         out = git(root, "status", "--porcelain=v2", "--branch", "-z", "-uall")
-    except (OSError, subprocess.TimeoutExpired):
+    except _GIT_ERRORS:
         return {"git": True, "branch": "?", "head": None, "dirty": [], "error": "git status failed"}
     branch, head, dirty = "?", None, []
     tokens = out.stdout.split("\0")
@@ -203,11 +214,16 @@ def tree_blobs(root: str, ignored_scope: Optional[Sequence[str]] = None) -> Dict
                 if count >= IGNORED_CAP:
                     break
     if to_hash:
-        out = git(root, "hash-object", "--no-filters", "--stdin-paths",
-                  input_text="\n".join(to_hash) + "\n")
-        shas = out.stdout.split()
-        if out.returncode != 0 or len(shas) != len(to_hash):
-            raise RuntimeError("git hash-object failed: " + out.stderr.strip()[:300])
+        if _harness_platform is not None:
+            shas = _harness_platform.git_hash_object_stdin(root, SAFE_GIT_ARGS, to_hash)
+            if shas is None:
+                raise RuntimeError("git hash-object failed")
+        else:
+            out = git(root, "hash-object", "--no-filters", "--stdin-paths",
+                      input_text="\n".join(to_hash) + "\n")
+            shas = out.stdout.split()
+            if out.returncode != 0 or len(shas) != len(to_hash):
+                raise RuntimeError("git hash-object failed: " + out.stderr.strip()[:300])
         blobs.update(zip(to_hash, shas))
     return blobs
 

@@ -28,7 +28,7 @@ def _is_str(v: Any) -> bool:
 def validate_rel_path(p: Any) -> Optional[str]:
     if not _is_str(p):
         return "must be a non-empty string"
-    if p.startswith("/") or p.startswith("~"):
+    if p.startswith("/") or p.startswith("~") or p.startswith("\\") or re.match(r"^[A-Za-z]:", p):
         return "must be relative to the project root"
     if ".." in p.replace("\\", "/").split("/"):
         return "must not contain '..'"

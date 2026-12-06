@@ -22,6 +22,43 @@ PYTHON_HOOKS_PLUGIN = REPO_ROOT / "plugins" / "python-hooks"
 BLIND_REVIEWER_MD = VERIFICATION_PLUGIN / "agents" / "blind-reviewer.md"
 PHASE_VERIFIER_MD = PLAN_ENGINE_PLUGIN / "agents" / "phase-verifier.md"
 BLIND_DIFF_REVIEW_SH = VERIFICATION_PLUGIN / "kit" / "scripts" / "blind-diff-review.sh"
+if str(CORE_RUNTIME_DIR) not in sys.path:
+    sys.path.insert(0, str(CORE_RUNTIME_DIR))
+import _harness_platform  # noqa: E402
+
+SHELL_BIN = _harness_platform.resolve_git_bash() or shutil.which("bash") or shutil.which("sh") or "/bin/sh"
+_WIN_GIT_USR_BIN = str(Path(SHELL_BIN).parent) if sys.platform == "win32" else ""
+
+
+def _empty_gitconfig(parent: Path) -> str:
+    cfg = parent / ".empty-gitconfig"
+    cfg.touch(exist_ok=True)
+    return str(cfg)
+
+
+def _portable_env(
+    home: Path,
+    tmp_root: Path,
+    *,
+    path: str | None = None,
+    extra: dict[str, str] | None = None,
+) -> dict[str, str]:
+    env = {
+        "PATH": path if path is not None else os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(home),
+        "USERPROFILE": str(home),
+        "TMPDIR": str(tmp_root),
+        "TEMP": str(tmp_root),
+        "TMP": str(tmp_root),
+        "GIT_CONFIG_GLOBAL": _empty_gitconfig(tmp_root),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "LC_ALL": "C",
+        "LANG": "C",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    if extra:
+        env.update(extra)
+    return env
 
 
 def _has_frontmatter_hooks(md_path: Path) -> bool:
@@ -53,7 +90,7 @@ def _load_plugin_hooks(plugin_root: Path) -> dict[str, list[dict[str, Any]]]:
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_GLOBAL": _empty_gitconfig(repo.parent),
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CEILING_DIRECTORIES": str(repo.parent),
         "LC_ALL": "C",
@@ -97,7 +134,9 @@ class TestAgentFrontmatterAndPhaseVerifierContract(unittest.TestCase):
         self.assertEqual(br_hk.get("timeout"), 15)
         self.assertEqual(br_hk.get("onFailure"), "block")
         self.assertIn("*blind-reviewer*", br_hk["command"])
-        self.assertIn("python3 -I", br_hk["command"])
+        self.assertIn("command -v python3", br_hk["command"])
+        self.assertIn("WindowsApps", br_hk["command"])
+        self.assertIn("-I -X utf8", br_hk["command"])
         self.assertIn("guard_blind_reviewer.py", br_hk["command"])
         self.assertNotIn("exec ", br_hk["command"])
 
@@ -150,25 +189,17 @@ class TestBlindDiffReviewHardening(unittest.TestCase):
         self._tmp.cleanup()
 
     def _base_env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
-        env = {
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            "HOME": str(self.home_dir),
-            "GIT_CONFIG_GLOBAL": "/dev/null",
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_CEILING_DIRECTORIES": str(self.tmp_root),
-            "LC_ALL": "C",
-            "LANG": "C",
-            "PYTHONDONTWRITEBYTECODE": "1",
-        }
-        if extra:
-            env.update(extra)
-        return env
+        return _portable_env(
+            self.home_dir,
+            self.tmp_root,
+            extra={"GIT_CEILING_DIRECTORIES": str(self.tmp_root), **(extra or {})},
+        )
 
     def test_codex_runs_in_isolated_empty_work_cwd_with_readonly_sandbox(self) -> None:
         log_path = self.tmp_root / "codex_call.json"
         stub = self.tmp_root / "codex-stub"
         stub.write_text(
-            f"""#!{sys.executable}
+            f"""#!{Path(sys.executable).as_posix()}
 import json, os, sys
 argv = sys.argv[1:]
 out_path = argv[argv.index("-o") + 1]
@@ -183,15 +214,18 @@ json.dump({{
 print(json.dumps({{"type": "turn.completed"}}))
 """,
             encoding="utf-8",
+            newline="\n",
         )
         stub.chmod(0o755)
 
         res = subprocess.run(
-            ["bash", str(BLIND_DIFF_REVIEW_SH), "--base", "main", "--reviewer", "codex"],
+            [SHELL_BIN, str(BLIND_DIFF_REVIEW_SH), "--base", "main", "--reviewer", "codex"],
             cwd=str(self.repo),
-            env=self._base_env({"REVIEW_CODEX_BIN": str(stub)}),
+            env=self._base_env({"REVIEW_CODEX_BIN": stub.as_posix()}),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=30,
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
@@ -212,7 +246,7 @@ print(json.dumps({{"type": "turn.completed"}}))
         log_path = self.tmp_root / "claude_calls.jsonl"
         stub = self.tmp_root / "claude-stub"
         stub.write_text(
-            f"""#!{sys.executable}
+            f"""#!{Path(sys.executable).as_posix()}
 import json, os, sys
 with open({str(log_path)!r}, "a", encoding="utf-8") as fh:
     fh.write(json.dumps({{
@@ -223,15 +257,18 @@ with open({str(log_path)!r}, "a", encoding="utf-8") as fh:
 print(json.dumps({{"is_error": False, "result": "NO_FINDINGS", "permission_denials": []}}))
 """,
             encoding="utf-8",
+            newline="\n",
         )
         stub.chmod(0o755)
 
         res = subprocess.run(
-            ["bash", str(BLIND_DIFF_REVIEW_SH), "--base", "main", "--reviewer", "claude"],
+            [SHELL_BIN, str(BLIND_DIFF_REVIEW_SH), "--base", "main", "--reviewer", "claude"],
             cwd=str(self.repo),
-            env=self._base_env({"REVIEW_CLAUDE_BIN": str(stub)}),
+            env=self._base_env({"REVIEW_CLAUDE_BIN": stub.as_posix()}),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=30,
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
@@ -246,7 +283,7 @@ print(json.dumps({{"is_error": False, "result": "NO_FINDINGS", "permission_denia
         log_path = self.tmp_root / "claude_retry_calls.jsonl"
         stub = self.tmp_root / "claude-retry-stub"
         stub.write_text(
-            f"""#!{sys.executable}
+            f"""#!{Path(sys.executable).as_posix()}
 import json, os, pathlib, sys
 argv = sys.argv[1:]
 home = os.environ.get("HOME", "")
@@ -267,15 +304,18 @@ if "--bare" in argv:
 print(json.dumps({{"is_error": False, "result": "NO_FINDINGS", "permission_denials": []}}))
 """,
             encoding="utf-8",
+            newline="\n",
         )
         stub.chmod(0o755)
 
         res = subprocess.run(
-            ["bash", str(BLIND_DIFF_REVIEW_SH), "--base", "main", "--reviewer", "claude"],
+            [SHELL_BIN, str(BLIND_DIFF_REVIEW_SH), "--base", "main", "--reviewer", "claude"],
             cwd=str(self.repo),
-            env=self._base_env({"REVIEW_CLAUDE_BIN": str(stub)}),
+            env=self._base_env({"REVIEW_CLAUDE_BIN": stub.as_posix()}),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=30,
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
@@ -298,7 +338,7 @@ print(json.dumps({{"is_error": False, "result": "NO_FINDINGS", "permission_denia
         log_path = self.tmp_root / "claude_json_err_calls.jsonl"
         stub = self.tmp_root / "claude-json-err-stub"
         stub.write_text(
-            f"""#!{sys.executable}
+            f"""#!{Path(sys.executable).as_posix()}
 import json, os, sys
 argv = sys.argv[1:]
 with open({str(log_path)!r}, "a", encoding="utf-8") as fh:
@@ -309,15 +349,18 @@ if "--bare" in argv:
 print(json.dumps({{"is_error": False, "result": "NO_FINDINGS", "permission_denials": []}}))
 """,
             encoding="utf-8",
+            newline="\n",
         )
         stub.chmod(0o755)
 
         res = subprocess.run(
-            ["bash", str(BLIND_DIFF_REVIEW_SH), "--base", "main", "--reviewer", "claude"],
+            [SHELL_BIN, str(BLIND_DIFF_REVIEW_SH), "--base", "main", "--reviewer", "claude"],
             cwd=str(self.repo),
-            env=self._base_env({"REVIEW_CLAUDE_BIN": str(stub)}),
+            env=self._base_env({"REVIEW_CLAUDE_BIN": stub.as_posix()}),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=30,
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
@@ -328,11 +371,13 @@ print(json.dumps({{"is_error": False, "result": "NO_FINDINGS", "permission_denia
         # With ANTHROPIC_API_KEY set, must NOT retry even on auth error
         log_path.unlink()
         res_key = subprocess.run(
-            ["bash", str(BLIND_DIFF_REVIEW_SH), "--base", "main", "--reviewer", "claude"],
+            [SHELL_BIN, str(BLIND_DIFF_REVIEW_SH), "--base", "main", "--reviewer", "claude"],
             cwd=str(self.repo),
-            env=self._base_env({"REVIEW_CLAUDE_BIN": str(stub), "ANTHROPIC_API_KEY": "sk-ant-test"}),
+            env=self._base_env({"REVIEW_CLAUDE_BIN": stub.as_posix(), "ANTHROPIC_API_KEY": "sk-ant-test"}),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=30,
         )
         self.assertEqual(res_key.returncode, 3)
@@ -368,21 +413,19 @@ class TestMissingHookFileAndPythonIsolatedMode(unittest.TestCase):
         extra_env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         py_dir = str(Path(sys.executable).resolve().parent)
-        env = {
-            "PATH": f"{py_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
-            "HOME": str(self.home_dir),
-            "CLAUDE_DIR": str(self.claude_dir),
-            "CLAUDE_PLUGIN_ROOT": str(plugin_root),
-            "TMPDIR": str(self.tmp_root),
-            "PYTHONPATH": str(self.poison_dir),
-            "LC_ALL": "C",
-            "LANG": "C",
-            "PYTHONDONTWRITEBYTECODE": "1",
-        }
-        if extra_env:
-            env.update(extra_env)
+        env = _portable_env(
+            self.home_dir,
+            self.tmp_root,
+            path=f"{py_dir}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}",
+            extra={
+                "CLAUDE_DIR": str(self.claude_dir),
+                "CLAUDE_PLUGIN_ROOT": str(plugin_root),
+                "PYTHONPATH": str(self.poison_dir),
+                **(extra_env or {}),
+            },
+        )
         return subprocess.run(
-            ["/bin/sh", "-c", cmd],
+            [SHELL_BIN, "-c", cmd],
             cwd=str(cwd or self.tmp_root),
             env=env,
             input=payload,
@@ -441,7 +484,9 @@ class TestMissingHookFileAndPythonIsolatedMode(unittest.TestCase):
             self.assertIn(script, cmd_map, f"Missing {script} in {pname}")
             for _ev, _matcher, h in cmd_map[script]:
                 self.assertIn("[ ! -f ", h["command"], script)
-                self.assertIn("python3 -I ", h["command"], script)
+                self.assertIn("command -v python3", h["command"], script)
+                self.assertIn("WindowsApps", h["command"], script)
+                self.assertIn("-I -X utf8", h["command"], script)
 
         # Present hooks run cleanly under python3 -I even with poisoned PYTHONPATH
         non_git_dir = self.tmp_root / "nongit"
@@ -531,8 +576,6 @@ class TestMissingHookFileAndPythonIsolatedMode(unittest.TestCase):
                 cwd=non_git_dir,
                 extra_env={
                     "CLAUDE_PROJECT_DIR": str(non_git_dir),
-                    "GIT_CONFIG_NOSYSTEM": "1",
-                    "GIT_CONFIG_GLOBAL": "/dev/null",
                 },
             )
             self.assertEqual(res.returncode, want_rc, f"cmd={cmd!r} payload={payload!r} stderr={res.stderr!r}")
@@ -622,25 +665,31 @@ class TestMissingHookFileAndPythonIsolatedMode(unittest.TestCase):
     def test_inline_bash_fastpaths_and_verify_on_stop_porcelain_v2_cache(self) -> None:
         py_cmds = self._collect_plugin_commands(PYTHON_HOOKS_PLUGIN)
 
-        # Put a failing python3 stub first on PATH to prove skipped payloads start ZERO Python interpreters
+        # Put a failing python3/python stub first on PATH to prove skipped payloads start ZERO Python interpreters
         stub_dir = self.tmp_root / "fail-py-bin"
         stub_dir.mkdir(exist_ok=True)
         py_hit = self.tmp_root / "py_called.log"
-        fail_py = stub_dir / "python3"
-        fail_py.write_text(
-            f"#!/bin/sh\necho called >> '{py_hit}'\nexit 99\n",
-            encoding="utf-8",
+        for stub_name in ("python3", "python"):
+            fail_py = stub_dir / stub_name
+            fail_py.write_text(
+                f"#!/bin/sh\necho called >> '{py_hit.as_posix()}'\nexit 99\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            fail_py.chmod(0o755)
+        fast_path_parts = [str(stub_dir)]
+        if _WIN_GIT_USR_BIN:
+            fast_path_parts.append(_WIN_GIT_USR_BIN)
+        fast_path_parts.extend(["/usr/bin", "/bin"])
+        fast_env = _portable_env(
+            self.home_dir,
+            self.tmp_root,
+            path=os.pathsep.join(fast_path_parts),
+            extra={
+                "CLAUDE_DIR": str(self.claude_dir),
+                "CLAUDE_PLUGIN_ROOT": str(PYTHON_HOOKS_PLUGIN),
+            },
         )
-        fail_py.chmod(0o755)
-        fast_env = {
-            "PATH": f"{stub_dir}:/usr/bin:/bin",
-            "HOME": str(self.home_dir),
-            "CLAUDE_DIR": str(self.claude_dir),
-            "CLAUDE_PLUGIN_ROOT": str(PYTHON_HOOKS_PLUGIN),
-            "TMPDIR": str(self.tmp_root),
-            "LC_ALL": "C",
-            "LANG": "C",
-        }
 
         ruff_cmd = py_cmds["ruff_on_edit.py"][0][2]["command"]
         pip_cmd = py_cmds["pip_guard.py"][0][2]["command"]
@@ -650,7 +699,7 @@ class TestMissingHookFileAndPythonIsolatedMode(unittest.TestCase):
             '{"tool_input":{"file_path":"src/app.py.bak"}}',
         ):
             r_ruff_skip = subprocess.run(
-                ["/bin/sh", "-c", ruff_cmd],
+                [SHELL_BIN, "-c", ruff_cmd],
                 cwd=str(self.tmp_root),
                 env=fast_env,
                 input=non_py,
@@ -664,9 +713,10 @@ class TestMissingHookFileAndPythonIsolatedMode(unittest.TestCase):
             '{"tool_input":{"command":"git status"}}',
             '{"tool_input":{"command":"ls -la"}}',
             '{"tool_input":{"command":"just check-fast"}}',
+            r'{"tool_input":{"command":"echo C:\\Users\\alice\\file.txt"}}',
         ):
             r_pip_skip = subprocess.run(
-                ["/bin/sh", "-c", pip_cmd],
+                [SHELL_BIN, "-c", pip_cmd],
                 cwd=str(self.tmp_root),
                 env=fast_env,
                 input=benign_bash,
@@ -683,6 +733,8 @@ class TestMissingHookFileAndPythonIsolatedMode(unittest.TestCase):
             json.dumps({"tool_input": {"command": "pip install requests"}}),
             json.dumps({"tool_input": {"command": "uv pip install --system x"}}),
             '{"tool_input":{"command":"\\u0070ip install x"}}',
+            r'{"tool_input":{"command":"p\\ip install x"}}',
+            r'{"tool_input":{"command":"p\\i\\p install evil"}}',
         ):
             res = self._run_shell_cmd(pip_cmd, payload, plugin_root=PYTHON_HOOKS_PLUGIN)
             self.assertEqual(res.returncode, 0, res.stderr)
@@ -701,33 +753,34 @@ class TestMissingHookFileAndPythonIsolatedMode(unittest.TestCase):
         import _verify_state
         import verify_on_stop
 
-        # Harden temp home so record_check_pass / lookup_check_pass uses trusted HMAC key
-        (self.claude_dir / "settings.json").write_text(
-            json.dumps(
-                {
-                    "permissions": {
-                        "deny": [
-                            "Read(~/.claude/verify-state)",
-                            "Read(~/.claude/verify-state/**)",
-                            "Edit(~/.claude/plugins/cache/**)",
-                        ]
-                    },
-                    "sandbox": {
-                        "enabled": True,
-                        "allowUnsandboxedCommands": False,
-                        "filesystem": {
-                            "denyRead": ["~/.claude/verify-state"],
-                            "denyWrite": [
-                                "~/.claude/verify-state",
-                                "~/.claude/plugins/cache",
-                            ],
+        if sys.platform != "win32":
+            # Harden temp home so record_check_pass / lookup_check_pass uses trusted HMAC key
+            (self.claude_dir / "settings.json").write_text(
+                json.dumps(
+                    {
+                        "permissions": {
+                            "deny": [
+                                "Read(~/.claude/verify-state)",
+                                "Read(~/.claude/verify-state/**)",
+                                "Edit(~/.claude/plugins/cache/**)",
+                            ]
                         },
-                    },
-                }
-            ),
-            encoding="utf-8",
-        )
-        _harness_state.mint_hmac_key(str(self.home_dir))
+                        "sandbox": {
+                            "enabled": True,
+                            "allowUnsandboxedCommands": False,
+                            "filesystem": {
+                                "denyRead": ["~/.claude/verify-state"],
+                                "denyWrite": [
+                                    "~/.claude/verify-state",
+                                    "~/.claude/plugins/cache",
+                                ],
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            _harness_state.mint_hmac_key(str(self.home_dir))
 
         self.assertTrue(hasattr(_verify_state, "git_status_and_meta"))
         repo = self.tmp_root / "v2-repo"
@@ -737,7 +790,7 @@ class TestMissingHookFileAndPythonIsolatedMode(unittest.TestCase):
         _git(repo, "config", "user.email", "t@t.dev")
         (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
         counter = self.tmp_root / "cf.count"
-        (repo / "justfile").write_text(f"check-fast:\n\techo run >> '{counter}'\n", encoding="utf-8")
+        (repo / "justfile").write_text(f"check-fast:\n\techo run >> '{counter.as_posix()}'\n", encoding="utf-8")
         _git(repo, "add", "-A")
         _git(repo, "commit", "-qm", "init", "--no-verify")
 
@@ -765,35 +818,35 @@ class TestMissingHookFileAndPythonIsolatedMode(unittest.TestCase):
         self.assertFalse(dirty2)
         _git(repo, "stash", "pop", "-q")
 
-        # Host _harness_state cache hit skips running `just check-fast` on Stop
-        tree_fp = _verify_state.compute_tree_fingerprint(str(repo))
-        cf_hash = _verify_state.compute_check_fast_hash(str(repo))
-        _harness_state.record_check_pass(str(self.home_dir), str(repo), "just check-fast", tree_fp, cf_hash, "sha-pre")
-        orig_cwd = os.getcwd()
-        try:
-            os.chdir(str(repo))
-            rc = subprocess.run(
-                [sys.executable, "-I", str(ver_hooks / "verify_on_stop.py")],
-                cwd=str(repo),
-                env={
-                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-                    "HOME": str(self.home_dir),
-                    "CLAUDE_DIR": str(self.claude_dir),
-                    "TMPDIR": str(self.tmp_root),
-                    "CLAUDE_PROJECT_DIR": str(repo),
-                    "LC_ALL": "C",
-                    "LANG": "C",
-                },
-                input='{"session_id":"v2s1","stop_hook_active":false}',
-                capture_output=True,
-                text=True,
-                timeout=30,
-            ).returncode
-            self.assertEqual(rc, 0)
-            self.assertFalse(counter.exists(), "verify_on_stop should reuse _harness_state cache hit")
-        finally:
-            os.chdir(orig_cwd)
-            _ = verify_on_stop
+        # Host _harness_state cache hit skips running `just check-fast` on Stop (POSIX HMAC-hardened host)
+        if sys.platform != "win32":
+            tree_fp = _verify_state.compute_tree_fingerprint(str(repo))
+            cf_hash = _verify_state.compute_check_fast_hash(str(repo))
+            _harness_state.record_check_pass(str(self.home_dir), str(repo), "just check-fast", tree_fp, cf_hash, "sha-pre")
+            orig_cwd = os.getcwd()
+            try:
+                os.chdir(str(repo))
+                rc = subprocess.run(
+                    [sys.executable, "-I", str(ver_hooks / "verify_on_stop.py")],
+                    cwd=str(repo),
+                    env=_portable_env(
+                        self.home_dir,
+                        self.tmp_root,
+                        extra={
+                            "CLAUDE_DIR": str(self.claude_dir),
+                            "CLAUDE_PROJECT_DIR": str(repo),
+                        },
+                    ),
+                    input='{"session_id":"v2s1","stop_hook_active":false}',
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                ).returncode
+                self.assertEqual(rc, 0)
+                self.assertFalse(counter.exists(), "verify_on_stop should reuse _harness_state cache hit")
+            finally:
+                os.chdir(orig_cwd)
+                _ = verify_on_stop
 
     def test_plan_engine_hooks_json_registers_post_tool_use_failure(self) -> None:
         pe_hooks = _load_plugin_hooks(PLAN_ENGINE_PLUGIN)
@@ -807,7 +860,7 @@ class TestMissingHookFileAndPythonIsolatedMode(unittest.TestCase):
             [
                 {
                     "type": "command",
-                    "command": 'bash "${CLAUDE_PLUGIN_ROOT}/hooks/post-bash-scope-audit.sh"',
+                    "command": '"${BASH:-bash}" "${CLAUDE_PLUGIN_ROOT}/hooks/post-bash-scope-audit.sh"',
                     "timeout": 15,
                 }
             ],
@@ -817,6 +870,46 @@ class TestMissingHookFileAndPythonIsolatedMode(unittest.TestCase):
         self.assertNotIn("PostToolUseFailure", _load_plugin_hooks(VERIFICATION_PLUGIN))
         self.assertNotIn("PostToolUseFailure", _load_plugin_hooks(PYTHON_HOOKS_PLUGIN))
         self.assertNotIn("hooks", json.loads(HARDENING_PROFILE.read_text(encoding="utf-8")))
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX closed fd 0 (os.close(0)) test")
+    def test_closed_stdin_fd0_fails_closed_immediately_for_blind_reviewer_and_verifier_bash(self) -> None:
+        ver_cmds = self._collect_plugin_commands(VERIFICATION_PLUGIN)
+        pe_cmds = self._collect_plugin_commands(PLAN_ENGINE_PLUGIN)
+        py_dir = str(Path(sys.executable).resolve().parent)
+
+        for proot, cmd, label in (
+            (
+                VERIFICATION_PLUGIN,
+                ver_cmds["guard_blind_reviewer.py"][0][2]["command"],
+                "guard_blind_reviewer",
+            ),
+            (
+                PLAN_ENGINE_PLUGIN,
+                pe_cmds["verifier-readonly-bash.sh"][0][2]["command"],
+                "verifier-readonly-bash",
+            ),
+        ):
+            env = _portable_env(
+                self.home_dir,
+                self.tmp_root,
+                path=f"{py_dir}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}",
+                extra={
+                    "CLAUDE_DIR": str(self.claude_dir),
+                    "CLAUDE_PLUGIN_ROOT": str(proot),
+                },
+            )
+            res = subprocess.run(
+                [SHELL_BIN, "-c", cmd],
+                cwd=str(self.tmp_root),
+                env=env,
+                stdin=None,
+                capture_output=True,
+                text=True,
+                timeout=5,
+                preexec_fn=lambda: os.close(0),
+            )
+            self.assertEqual(res.returncode, 2, f"{label}: rc={res.returncode} stderr={res.stderr!r}")
+            self.assertIn("BLOCKED", res.stderr, label)
 
 
 if __name__ == "__main__":

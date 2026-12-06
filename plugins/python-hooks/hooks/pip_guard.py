@@ -13,8 +13,19 @@ import shlex
 import sys
 from typing import Dict, List, Optional, Tuple
 
+_HOOK_DIR = os.path.dirname(os.path.abspath(__file__))
+_SHARED_DIR = os.path.join(_HOOK_DIR, "_shared")
+if os.path.isdir(_SHARED_DIR) and _SHARED_DIR not in sys.path:
+    sys.path.insert(0, _SHARED_DIR)
+
+import _harness_platform  # noqa: E402
+
+_harness_platform.configure_stdio()
+
 PIP_EXE_RE = re.compile(r"^pip(?:\d+(?:\.\d+)*)?$", re.IGNORECASE)
 PYTHON_EXE_RE = re.compile(r"^(?:python|pypy)(?:\d+(?:\.\d+)*)?$", re.IGNORECASE)
+_PY_VERSION_FLAG_RE = re.compile(r"^-[23](?:\.\d+)*(?:-(?:32|64))?$")
+_WIN_ABS_RE = re.compile(r"^[A-Za-z]:/")
 VENV_DIR_RE = re.compile(r"^\.?venv(?:[-_.].*)?$", re.IGNORECASE)
 ENV_ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
 
@@ -350,14 +361,11 @@ def _split_segments(command: str) -> List[Tuple[str, List[str]]]:
 
 
 def _exe_basename(exe: str) -> str:
-    base = os.path.basename(exe.replace("\\", "/")).lower()
-    if base.endswith(".exe"):
-        base = base[:-4]
-    return base
+    return _harness_platform.norm_cmd_name(exe)
 
 
 def _is_nonbase_exe_path(exe: str) -> bool:
-    norm = exe.replace("\\", "/")
+    norm = _harness_platform.msys_to_win_path(exe).replace("\\", "/")
     parts = [p for p in norm.split("/") if p]
     lowered = [p.lower() for p in parts]
 
@@ -372,7 +380,15 @@ def _is_nonbase_exe_path(exe: str) -> bool:
                 return True
 
     if "/" in norm:
-        expanded = os.path.abspath(os.path.expanduser(exe))
+        home = _harness_platform.resolve_home()
+        if norm == "~":
+            expanded = home
+        elif norm.startswith("~/"):
+            expanded = os.path.join(home, norm[2:])
+        elif os.path.isabs(norm) or _WIN_ABS_RE.match(norm):
+            expanded = norm
+        else:
+            expanded = os.path.abspath(norm)
         env_root = os.path.dirname(os.path.dirname(expanded))
         if os.path.isfile(os.path.join(env_root, "pyvenv.cfg")):
             return True
@@ -649,6 +665,31 @@ def _check_python_argv(args: List[str], env_nonbase: bool, exe_nonbase: bool) ->
     return True
 
 
+def _check_py_launcher_argv(args: List[str], env_nonbase: bool, exe_nonbase: bool) -> bool:
+    i = 0
+    explicit_version = False
+    while i < len(args):
+        tok = args[i]
+        if _PY_VERSION_FLAG_RE.match(tok):
+            explicit_version = True
+            i += 1
+            continue
+        if tok == "-V" and i + 1 < len(args):
+            explicit_version = True
+            i += 2
+            continue
+        if tok.startswith("-V:") and len(tok) > 3:
+            explicit_version = True
+            i += 1
+            continue
+        if tok in ("--list", "--list-paths", "-0", "-0p"):
+            return True
+        break
+    # On Windows, `py -3` with an explicit version selector ignores VIRTUAL_ENV and targets base Python.
+    py_env_nonbase = False if explicit_version else env_nonbase
+    return _check_python_argv(args[i:], py_env_nonbase, exe_nonbase)
+
+
 def _check_uv_argv(args: List[str], inline_env: Dict[str, str]) -> bool:
     i = 0
     subcmd: Optional[str] = None
@@ -822,6 +863,9 @@ def _eval_single(
     if PYTHON_EXE_RE.match(base):
         return _check_python_argv(stripped[1:], env_nonbase, exe_nonbase)
 
+    if base == "py":
+        return _check_py_launcher_argv(stripped[1:], env_nonbase, exe_nonbase)
+
     return True
 
 
@@ -897,7 +941,8 @@ def _is_allowed(command: str, env_nonbase: Optional[bool] = None, depth: int = 0
 
         if stripped[0] in ("source", ".") and len(stripped) >= 2:
             act_norm = stripped[1].replace("\\", "/")
-            if act_norm.endswith("/bin/activate") or act_norm.endswith("/Scripts/activate"):
+            act_low = act_norm.lower()
+            if act_low.endswith("/bin/activate") or act_low.endswith("/scripts/activate"):
                 pos_args = [tok for tok in stripped[2:] if not tok.startswith("-")]
                 if pos_args:
                     env_stack[-1] = "base" if pos_args[0].lower() == "base" else pos_args[0]

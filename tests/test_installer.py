@@ -18,8 +18,69 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+CORE_RUNTIME_DIR = REPO_ROOT / "core" / "runtime"
+if str(CORE_RUNTIME_DIR) not in sys.path:
+    sys.path.insert(0, str(CORE_RUNTIME_DIR))
+import _harness_platform  # noqa: E402
+
 INSTALL_SH = REPO_ROOT / "install.sh"
 CLI_BIN = REPO_ROOT / "bin" / "claude-harness"
+GIT_BASH = _harness_platform.resolve_git_bash() or shutil.which("bash") or "bash"
+_WIN_GIT_USR_BIN = str(Path(GIT_BASH).parent) if sys.platform == "win32" else ""
+
+_MINIMAL_POSIX_TOOLS: tuple[str, ...] = (
+    "sh",
+    "bash",
+    "cat",
+    "mkdir",
+    "rm",
+    "cp",
+    "mv",
+    "chmod",
+    "grep",
+    "sed",
+    "tr",
+    "dirname",
+    "basename",
+    "mktemp",
+    "date",
+    "printf",
+    "uname",
+    "env",
+    "head",
+    "tail",
+    "wc",
+    "sort",
+    "uniq",
+    "touch",
+    "ln",
+    "awk",
+    "tar",
+    "gzip",
+    "curl",
+)
+
+
+def _link_or_shim_tools(dst_dir: Path, names: tuple[str, ...]) -> None:
+    """Populate an isolated bin dir with selected real POSIX tools (never python/python3/py)."""
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        if name == "bash":
+            found = GIT_BASH
+        else:
+            found = shutil.which(name) or (shutil.which(name, path=_WIN_GIT_USR_BIN) if _WIN_GIT_USR_BIN else None)
+        if not found:
+            continue
+        dst = dst_dir / name
+        if dst.exists():
+            continue
+        if sys.platform == "win32":
+            _make_executable(dst, f'#!/bin/sh\nexec "{Path(found).as_posix()}" "$@"\n')
+        else:
+            try:
+                os.symlink(found, dst)
+            except OSError:
+                _make_executable(dst, f'#!/bin/sh\nexec "{found}" "$@"\n')
 
 
 def _make_executable(path: Path, content: str) -> None:
@@ -129,15 +190,22 @@ class BaseInstallerTest(unittest.TestCase):
             path_parts.insert(0, str(self.bin_dir))
         py_dir = str(Path(sys.executable).resolve().parent)
         path_parts.append(py_dir)
+        if _WIN_GIT_USR_BIN:
+            path_parts.append(_WIN_GIT_USR_BIN)
         path_parts.append(sys_path)
 
+        empty_cfg = self.tmp_root / ".empty-gitconfig"
+        empty_cfg.touch(exist_ok=True)
         env = {
-            "PATH": ":".join(path_parts),
+            "PATH": os.pathsep.join(path_parts),
             "HOME": str(self.home_dir),
+            "USERPROFILE": str(self.home_dir),
             "CLAUDE_DIR": str(self.claude_dir),
             "CLAUDE_HARNESS_TMP": str(self.tmp_work),
             "TMPDIR": str(self.tmp_work),
-            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "TEMP": str(self.tmp_work),
+            "TMP": str(self.tmp_work),
+            "GIT_CONFIG_GLOBAL": str(empty_cfg),
             "GIT_CONFIG_NOSYSTEM": "1",
             "LC_ALL": "C",
             "LANG": "C",
@@ -155,13 +223,20 @@ class BaseInstallerTest(unittest.TestCase):
         stdin_text: str | None = None,
         cwd: Path | None = None,
     ) -> subprocess.CompletedProcess[str]:
+        actual_cmd = list(cmd)
+        if actual_cmd and actual_cmd[0] == "bash":
+            actual_cmd[0] = GIT_BASH
+        elif sys.platform == "win32" and actual_cmd and Path(actual_cmd[0]).name == "claude-harness":
+            actual_cmd = [GIT_BASH, *actual_cmd]
         return subprocess.run(
-            cmd,
+            actual_cmd,
             cwd=str(cwd or REPO_ROOT),
             env=env or self.base_env(),
             input=stdin_text,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=90,
         )
 
@@ -187,25 +262,106 @@ class TestPrereqsAndGuards(BaseInstallerTest):
             fake_bin / "python3",
             "#!/bin/sh\nif [ \"${1:-}\" = \"--version\" ]; then echo \"Python 3.8.10\"; exit 0; fi\nexit 1\n",
         )
+        clean_bin = self.tmp_root / "clean-bin-oldpy"
+        _link_or_shim_tools(clean_bin, _MINIMAL_POSIX_TOOLS)
         env = self.base_env()
-        env["PATH"] = f"{fake_bin}:/usr/bin:/bin"
+        env["PATH"] = f"{fake_bin}{os.pathsep}{clean_bin}"
         res = self.run_cmd(["bash", str(CLI_BIN), "harden"], env=env)
-        self.assertEqual(res.returncode, 2)
+        self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
         self.assertIn("3.9", res.stderr)
 
     def test_windowsapps_python3_warning(self) -> None:
         win_dir = self.tmp_root / "WindowsApps"
         _make_executable(
             win_dir / "python3",
-            f"#!/bin/sh\nexec {sys.executable} \"$@\"\n",
+            "#!/bin/sh\necho 'Python was not found; run without arguments to install from the Microsoft Store' >&2\nexit 127\n",
+        )
+        real_py_dir = self.tmp_root / "real-py"
+        _make_executable(
+            real_py_dir / "python",
+            f"#!/bin/sh\nexec \"{Path(sys.executable).as_posix()}\" \"$@\"\n",
         )
         fake_uname = self.tmp_root / "fake-bin"
         _make_executable(fake_uname / "uname", "#!/bin/sh\necho MINGW64_NT-10.0\n")
+        clean_bin = self.tmp_root / "clean-bin-winapps"
+        _link_or_shim_tools(clean_bin, _MINIMAL_POSIX_TOOLS)
+
+        # With WindowsApps/python3 failing and valid python later on PATH, status succeeds cleanly.
+        env_ok = self.base_env()
+        env_ok["PATH"] = f"{fake_uname}{os.pathsep}{win_dir}{os.pathsep}{real_py_dir}{os.pathsep}{self.stub_bin}{os.pathsep}{clean_bin}"
+        res = self.run_cmd(["bash", str(CLI_BIN), "status"], env=env_ok)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+        # Without any valid python/py fallback, WindowsApps stub is rejected with exit 2.
+        env_fail = self.base_env()
+        env_fail["PATH"] = f"{fake_uname}{os.pathsep}{win_dir}{os.pathsep}{self.stub_bin}{os.pathsep}{clean_bin}"
+        res_fail = self.run_cmd(["bash", str(CLI_BIN), "status"], env=env_fail)
+        self.assertEqual(res_fail.returncode, 2, res_fail.stdout + res_fail.stderr)
+        self.assertIn("WindowsApps", res_fail.stderr)
+
+    def test_resolve_python_skips_windowsapps_stub(self) -> None:
+        win_dir = self.tmp_root / "WindowsApps"
+        _make_executable(
+            win_dir / "python3",
+            "#!/bin/sh\nexit 49\n",
+        )
+        real_py_dir = self.tmp_root / "real-py"
+        _make_executable(
+            real_py_dir / "python",
+            f"#!/bin/sh\nexec \"{Path(sys.executable).as_posix()}\" \"$@\"\n",
+        )
+        clean_bin = self.tmp_root / "clean-bin-skip-winapps"
+        _link_or_shim_tools(clean_bin, _MINIMAL_POSIX_TOOLS)
         env = self.base_env()
-        env["PATH"] = f"{fake_uname}:{win_dir}:{env['PATH']}"
-        res = self.run_cmd(["bash", str(CLI_BIN), "status"], env=env)
-        self.assertEqual(res.returncode, 0)
-        self.assertIn("WindowsApps", res.stderr)
+        env["PATH"] = f"{win_dir}{os.pathsep}{real_py_dir}{os.pathsep}{self.stub_bin}{os.pathsep}{clean_bin}"
+
+        res_inst = self.run_cmd(["bash", str(INSTALL_SH), "--dry-run"], env=env)
+        self.assertEqual(res_inst.returncode, 0, res_inst.stdout + res_inst.stderr)
+
+        res_cli = self.run_cmd(["bash", str(CLI_BIN), "status", "--json"], env=env)
+        self.assertEqual(res_cli.returncode, 0, res_cli.stdout + res_cli.stderr)
+        self.assertEqual(json.loads(res_cli.stdout)["action"], "status")
+
+        # Also verify py -3 fallback when both python3 and python point to WindowsApps stubs.
+        _make_executable(win_dir / "python", "#!/bin/sh\nexit 49\n")
+        py_launcher_dir = self.tmp_root / "py-launcher"
+        _make_executable(
+            py_launcher_dir / "py",
+            f"#!/bin/sh\nif [ \"${{1:-}}\" = \"-3\" ]; then shift; exec \"{Path(sys.executable).as_posix()}\" \"$@\"; fi\nexit 1\n",
+        )
+        env_py = self.base_env()
+        env_py["PATH"] = f"{win_dir}{os.pathsep}{py_launcher_dir}{os.pathsep}{self.stub_bin}{os.pathsep}{clean_bin}"
+        res_py = self.run_cmd(["bash", str(CLI_BIN), "status", "--json"], env=env_py)
+        self.assertEqual(res_py.returncode, 0, res_py.stdout + res_py.stderr)
+        self.assertEqual(json.loads(res_py.stdout)["action"], "status")
+
+    def test_cli_harden_passes_allow_uncontained_windows_flag(self) -> None:
+        help_res = self.run_cmd(["bash", str(CLI_BIN), "--help"])
+        self.assertEqual(help_res.returncode, 0, help_res.stderr)
+        self.assertIn("--allow-uncontained-windows", help_res.stdout)
+
+        dry_res = self.run_cmd(
+            ["bash", str(CLI_BIN), "harden", "--allow-uncontained-windows", "--dry-run", "--json"]
+        )
+        self.assertEqual(dry_res.returncode, 0, dry_res.stdout + dry_res.stderr)
+        self.assertEqual(json.loads(dry_res.stdout)["status"], "ok")
+
+        # Verify flag forwarding explicitly via a mock share dir recording argv passed to harden.py.
+        mock_share = self.tmp_root / "mock-share-flag"
+        (mock_share / "core").mkdir(parents=True)
+        (mock_share / "core" / "protected-paths.json").write_text("{}", encoding="utf-8")
+        (mock_share / "core" / "hardening-profile.json").write_text("{}", encoding="utf-8")
+        (mock_share / "core" / "harden.py").write_text(
+            "import json, sys\nprint(json.dumps({'argv': sys.argv[1:]}))\n",
+            encoding="utf-8",
+        )
+        env = self.base_env(extra={"CLAUDE_HARNESS_SHARE_DIR": str(mock_share)})
+        fwd = self.run_cmd(
+            ["bash", str(CLI_BIN), "harden", "--allow-uncontained-windows", "--dry-run", "--json"],
+            env=env,
+        )
+        self.assertEqual(fwd.returncode, 0, fwd.stdout + fwd.stderr)
+        self.assertIn("--allow-uncontained-windows", json.loads(fwd.stdout)["argv"])
 
     def test_d7_relocated_claude_config_dir_refused_and_home_allowed(self) -> None:
         relocated = self.tmp_root / "relocated-claude"
@@ -219,10 +375,12 @@ class TestPrereqsAndGuards(BaseInstallerTest):
         env_ok = self.base_env(
             extra={"CLAUDE_CONFIG_DIR": str(self.claude_dir), "CLAUDE_DIR": str(d7_target)}
         )
-        res_ok = self.run_cmd(["bash", str(CLI_BIN), "harden"], env=env_ok)
+        win_opt = ["--allow-uncontained-windows"] if sys.platform == "win32" else []
+        res_ok = self.run_cmd(["bash", str(CLI_BIN), "harden", *win_opt], env=env_ok)
         self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
         self.assertTrue((d7_target / "settings.json").is_file())
-        self.assertTrue((d7_target / "verify-state" / "hmac.key").is_file())
+        if sys.platform != "win32":
+            self.assertTrue((d7_target / "verify-state" / "hmac.key").is_file())
 
     def test_git_dir_refused_even_with_force(self) -> None:
         (self.claude_dir / ".git").mkdir(parents=True)
@@ -240,8 +398,9 @@ class TestPrereqsAndGuards(BaseInstallerTest):
         self.assertIn("2.1.295", res_old.stderr)
         self.assertFalse((self.claude_dir / "settings.json").exists())
 
+        win_opt = ["--allow-uncontained-windows"] if sys.platform == "win32" else []
         res_force = self.run_cmd(
-            ["bash", str(CLI_BIN), "harden", "--force"],
+            ["bash", str(CLI_BIN), "harden", *win_opt, "--force"],
             env=self.base_env(extra={"CLAUDE_CODE_VERSION": "2.1.200 (Claude Code)"}),
         )
         self.assertEqual(res_force.returncode, 0, res_force.stderr)
@@ -258,7 +417,18 @@ class TestInstallScriptV03(BaseInstallerTest):
     def test_local_checkout_install_is_non_mutating_to_claude_dir_and_path_hint(self) -> None:
         res_hint = self.run_cmd(["bash", str(INSTALL_SH)], env=self.base_env(include_bin_dir=False))
         self.assertEqual(res_hint.returncode, 0, res_hint.stdout + res_hint.stderr)
-        self.assertIn(f'export PATH="{self.bin_dir}:$PATH"', res_hint.stdout)
+        if sys.platform == "win32":
+            import re
+
+            m_hint = re.search(r'export PATH="([^"]+):\$PATH"', res_hint.stdout)
+            self.assertIsNotNone(m_hint, res_hint.stdout)
+            assert m_hint is not None
+            self.assertEqual(
+                _harness_platform.path_key_str(m_hint.group(1)),
+                _harness_platform.path_key_str(str(self.bin_dir)),
+            )
+        else:
+            self.assertIn(f'export PATH="{self.bin_dir.as_posix()}:$PATH"', res_hint.stdout)
         self.assertTrue((self.bin_dir / "claude-harness").is_file())
         self.assertTrue(os.access(self.bin_dir / "claude-harness", os.X_OK))
         self.assertTrue((self.share_dir / "core" / "harden.py").is_file())
@@ -368,6 +538,56 @@ class TestInstallScriptV03(BaseInstallerTest):
             server.server_close()
             thread.join(timeout=5)
 
+    def test_installer_verifies_harness_platform_in_tarball(self) -> None:
+        staged = self.tmp_root / "staged-missing-platform"
+        shutil.copytree(REPO_ROOT / "core", staged / "core")
+        shutil.copytree(REPO_ROOT / "bin", staged / "bin")
+        shutil.copy2(REPO_ROOT / "VERSION", staged / "VERSION")
+        (staged / "core" / "runtime" / "_harness_platform.py").unlink()
+
+        srv_dir = self.tmp_root / "bad-tarballs"
+        srv_dir.mkdir()
+        tgz = srv_dir / "missing-platform.tar.gz"
+        _create_tarball(tgz, staged)
+
+        script_text = INSTALL_SH.read_text(encoding="utf-8")
+        env = self.base_env(extra={"CLAUDE_HARNESS_TARBALL_URL": tgz.as_uri()})
+        res = self.run_cmd(["bash", "-s"], env=env, stdin_text=script_text)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("_harness_platform.py", res.stderr)
+
+    def test_install_sh_windows_next_steps_and_crlf_probe(self) -> None:
+        fake_uname = self.tmp_root / "fake-uname"
+        _make_executable(fake_uname / "uname", "#!/bin/sh\necho MINGW64_NT-10.0\n")
+
+        # Wrap python3 to emit CRLF (\r\n) on stdout, verifying install.sh strips \r from captured outputs.
+        crlf_py_dir = self.tmp_root / "crlf-py"
+        _make_executable(
+            crlf_py_dir / "python3",
+            f"""#!/bin/sh
+"{Path(sys.executable).as_posix()}" "$@" | awk '{{sub(/\\r$/, ""); printf "%s\\r\\n", $0}}'
+""",
+        )
+        env = self.base_env()
+        env["PATH"] = f"{fake_uname}{os.pathsep}{crlf_py_dir}{os.pathsep}{env['PATH']}"
+        res = self.run_cmd(["bash", str(INSTALL_SH)], env=env)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("claude-harness harden --allow-uncontained-windows", res.stdout)
+
+    def test_install_migrate_json_propagates_refusal_output(self) -> None:
+        self.claude_dir.mkdir(parents=True)
+        (self.claude_dir / ".claude-harness-manifest.json").write_text(
+            json.dumps({"schema": 1, "version": "0.2.0", "owned_files": {}}),
+            encoding="utf-8",
+        )
+        (self.claude_dir / "settings.json").write_text("{malformed settings json", encoding="utf-8")
+
+        res = self.run_cmd(["bash", str(INSTALL_SH), "--migrate", "--json"])
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        data = json.loads(res.stdout)
+        self.assertEqual(data["status"], "refused")
+        self.assertIn("settings.json", data["error"])
+
 
 class TestCliLifecycleAndInitRepo(BaseInstallerTest):
     def _make_uv_git_repo(self, name: str) -> Path:
@@ -411,17 +631,20 @@ class TestCliLifecycleAndInitRepo(BaseInstallerTest):
         # Harden
         self.claude_dir.mkdir(parents=True, exist_ok=True)
         (self.claude_dir / "settings.json").write_text(json.dumps({"theme": "nord"}), encoding="utf-8")
-        h = self.run_cmd([cli, "harden", "--json"])
+        win_opt = ["--allow-uncontained-windows"] if sys.platform == "win32" else []
+        h = self.run_cmd([cli, "harden", *win_opt, "--json"])
         self.assertEqual(h.returncode, 0, h.stdout + h.stderr)
-        self.assertEqual(json.loads(h.stdout)["hardening_state"], "hardened")
-        self.assertTrue((self.claude_dir / "verify-state" / "hmac.key").is_file())
-        self.assertEqual(stat.S_IMODE((self.claude_dir / "verify-state" / "hmac.key").stat().st_mode), 0o600)
+        expected_state = "hardened_no_sandbox" if sys.platform == "win32" else "hardened"
+        self.assertEqual(json.loads(h.stdout)["hardening_state"], expected_state)
+        if sys.platform != "win32":
+            self.assertTrue((self.claude_dir / "verify-state" / "hmac.key").is_file())
+            self.assertEqual(stat.S_IMODE((self.claude_dir / "verify-state" / "hmac.key").stat().st_mode), 0o600)
 
         # Check & Status
         self.assertEqual(self.run_cmd([cli, "check"]).returncode, 0)
         st = self.run_cmd([cli, "status", "--json"])
         self.assertEqual(st.returncode, 0)
-        self.assertEqual(json.loads(st.stdout)["hardening_state"], "hardened")
+        self.assertEqual(json.loads(st.stdout)["hardening_state"], expected_state)
 
         # Uninstall dry-run preserves CLI & hardening
         udry = self.run_cmd([cli, "uninstall", "--dry-run", "--json"])
@@ -444,18 +667,50 @@ class TestCliLifecycleAndInitRepo(BaseInstallerTest):
             date_bin / "date",
             '#!/bin/sh\nif [ "${1:-}" = "+%Y%m%d-%H%M%S" ]; then echo "${TEST_FAKE_TS:-20260105-000002}"; exit 0; fi\nexec /bin/date "$@"\n',
         )
-        self.assertEqual(self.run_cmd(["bash", str(CLI_BIN), "harden"]).returncode, 0)
+        win_opt = ["--allow-uncontained-windows"] if sys.platform == "win32" else []
+        base_file = self.tmp_root / "base-rotation.json"
+        base_file.write_text(json.dumps({"model": "m-0"}), encoding="utf-8")
+        self.assertEqual(
+            self.run_cmd(["bash", str(CLI_BIN), "harden", *win_opt, "--base", str(base_file)]).returncode, 0
+        )
         for i in range(1, 6):
-            s = self.read_settings()
-            s["marker"] = f"m-{i}"
-            (self.claude_dir / "settings.json").write_text(json.dumps(s, indent=2), encoding="utf-8")
+            base_file.write_text(json.dumps({"model": f"m-{i}"}), encoding="utf-8")
             env_rot = self.base_env(
                 extra={"TEST_FAKE_TS": f"20260106-00000{i}", "CLAUDE_HARNESS_MAX_BACKUPS": "3"}
             )
-            env_rot["PATH"] = f"{date_bin}:{env_rot['PATH']}"
-            self.assertEqual(self.run_cmd(["bash", str(CLI_BIN), "harden"], env=env_rot).returncode, 0)
+            env_rot["PATH"] = f"{date_bin}{os.pathsep}{env_rot['PATH']}"
+            self.assertEqual(
+                self.run_cmd(
+                    ["bash", str(CLI_BIN), "harden", *win_opt, "--base", str(base_file)], env=env_rot
+                ).returncode,
+                0,
+            )
         baks = list(self.claude_dir.glob("settings.json.bak.*-harness"))
         self.assertEqual(len(baks), 3)
+
+    def test_uninstall_propagates_unharden_refusal_output(self) -> None:
+        self.assertEqual(self.run_cmd(["bash", str(INSTALL_SH)]).returncode, 0)
+        cli = self.bin_dir / "claude-harness"
+        win_opt = ["--allow-uncontained-windows"] if sys.platform == "win32" else []
+        self.assertEqual(self.run_cmd([str(cli), "harden", *win_opt]).returncode, 0)
+
+        # Corrupt .claude-harness-hardening.json so unharden refuses
+        (self.claude_dir / ".claude-harness-hardening.json").write_text("{corrupt hardening", encoding="utf-8")
+
+        res_plain = self.run_cmd([str(cli), "uninstall"])
+        self.assertEqual(res_plain.returncode, 1, res_plain.stdout + res_plain.stderr)
+        self.assertTrue(cli.is_file())
+        self.assertTrue(self.share_dir.is_dir())
+        self.assertTrue(res_plain.stderr.strip(), "plain uninstall must report refusal on stderr")
+        self.assertIn("refused", res_plain.stderr.lower())
+
+        res_json = self.run_cmd([str(cli), "uninstall", "--json"])
+        self.assertEqual(res_json.returncode, 1, res_json.stdout + res_json.stderr)
+        self.assertTrue(cli.is_file())
+        self.assertTrue(self.share_dir.is_dir())
+        data = json.loads(res_json.stdout)
+        self.assertEqual(data["status"], "refused")
+        self.assertIn(".claude-harness-hardening.json", data["error"])
 
     def test_init_repo_resolution_order_plugin_cache_checkout_share_dir(self) -> None:
         # Stage an isolated mock checkout with mock plugins/verification/kit/ and core/
@@ -520,6 +775,48 @@ class TestCliLifecycleAndInitRepo(BaseInstallerTest):
         self.assertEqual(rdry.returncode, 0, rdry.stdout + rdry.stderr)
         self.assertIn("would keep (existing): justfile", rdry.stdout)
         self.assertFalse((repo4 / ".claude" / "verification.lock").exists())
+
+    def test_cli_crlf_output_and_installed_plugins_backslash_normalization(self) -> None:
+        plugin_cache_root = self.claude_dir / "plugins" / "cache" / "claude-harness" / "verification" / "0.3.0"
+        _create_mock_kit(plugin_cache_root / "kit", marker="backslash-plugin-kit")
+        (self.claude_dir / "plugins").mkdir(parents=True, exist_ok=True)
+        backslash_path = str(plugin_cache_root).replace("/", "\\")
+        (self.claude_dir / "plugins" / "installed_plugins.json").write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "plugins": {
+                        "verification@claude-harness": [{"version": "0.3.0", "installPath": backslash_path}]
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # Wrap python3 to emit CRLF (\r\n) on stdout, verifying check_d7_guard, check_claude_version,
+        # and resolve_kit_dir strip trailing \r cleanly.
+        crlf_py_dir = self.tmp_root / "crlf-py-cli"
+        _make_executable(
+            crlf_py_dir / "python3",
+            f"""#!/bin/sh
+"{Path(sys.executable).as_posix()}" "$@" | awk '{{sub(/\\r$/, ""); printf "%s\\r\\n", $0}}'
+""",
+        )
+        repo = self._make_uv_git_repo("repo-backslash")
+        env = self.base_env(
+            extra={
+                "CLAUDE_CONFIG_DIR": str(self.claude_dir),
+                "CLAUDE_CODE_VERSION": "2.1.295 (Claude Code)",
+            }
+        )
+        env["PATH"] = f"{crlf_py_dir}{os.pathsep}{env['PATH']}"
+
+        res_st = self.run_cmd(["bash", str(CLI_BIN), "status"], env=env)
+        self.assertEqual(res_st.returncode, 0, res_st.stdout + res_st.stderr)
+
+        res_init = self.run_cmd(["bash", str(CLI_BIN), "init-repo", str(repo)], env=env)
+        self.assertEqual(res_init.returncode, 0, res_init.stdout + res_init.stderr)
+        self.assertEqual((repo / ".claude" / "kit-source.txt").read_text(encoding="utf-8").strip(), "backslash-plugin-kit")
 
 
 if __name__ == "__main__":

@@ -14,6 +14,13 @@ if os.path.isdir(_SHARED_DIR):
     sys.path.insert(0, _SHARED_DIR)
 sys.path.insert(0, _HOOKS_DIR)
 
+try:
+    import _harness_platform  # noqa: E402
+
+    _harness_platform.configure_stdio()
+except ImportError:
+    pass
+
 if sys.argv[1:3] in (["hook", "pre-tool"], ["hook", "verifier-bash"]):
     try:
         from plan_engine.hooks import main as hook_main  # noqa: E402

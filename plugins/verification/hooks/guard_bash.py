@@ -16,6 +16,8 @@ for shell writes. Python 3.9+ (macOS /usr/bin/python3), stdlib only.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import os
 import re
@@ -32,9 +34,15 @@ if _HOOK_DIR not in sys.path:
     sys.path.insert(0, _HOOK_DIR)
 
 import _harness_contain  # noqa: E402
+import _harness_platform  # noqa: E402
 import _verify_state  # noqa: E402
 
+_harness_platform.configure_stdio()
+
 TOKEN_ERRORS = (ValueError,)
+_B64_ERRORS = (binascii.Error, ValueError)
+_DECODE_ERRORS = (UnicodeDecodeError,)
+_WIN_ABS_RE = re.compile(r"^[A-Za-z]:/")
 MAX_SUBST_DEPTH = 4
 
 CMD_SEPS = frozenset({";", "&&", "||", "|", "|&", "&", "(", ")", ";;"})
@@ -58,8 +66,9 @@ WRITE_VERBS = frozenset(
         "dd",
     }
 )
-INTERPRETERS = frozenset({"python", "node", "perl", "ruby", "php", "lua"})
+INTERPRETERS = frozenset({"python", "py", "node", "perl", "ruby", "php", "lua"})
 SHELL_RUNNERS = frozenset({"bash", "sh", "zsh"})
+OPAQUE_WIN_SHELLS = frozenset({"cmd", "powershell", "pwsh", "wsl", "cscript", "wscript"})
 
 GIT_VALUE_GLOBAL_OPTS = frozenset(
     {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--attr-source"}
@@ -342,7 +351,7 @@ def _parse_segment(
 
     # Unwrap sudo/env/command/nohup/time/exec/builtin/nice/timeout plus env flags.
     while idx < len(clean):
-        base = os.path.basename(clean[idx])
+        base = _harness_platform.norm_cmd_name(clean[idx])
         if base == "export":
             for arg in clean[idx + 1 :]:
                 if not arg.startswith("-") and "=" in arg:
@@ -376,7 +385,7 @@ def _parse_segment(
 
 
 def _norm_path_token(tok: str) -> str:
-    p = tok.replace("\\", "/")
+    p = _harness_platform.msys_to_win_path(tok).replace("\\", "/")
     if p.startswith("~/"):
         p = p[2:]
     elif p.startswith("$HOME/"):
@@ -389,12 +398,12 @@ def _norm_path_token(tok: str) -> str:
 
 
 def _plugin_roots_cf() -> list[str]:
-    home = os.path.expanduser("~")
+    home = _harness_platform.resolve_home()
     roots = _harness_contain.plugin_root_paths(__file__, home=home)
     out: list[str] = []
     seen: set[str] = set()
     for r in roots:
-        cf = r.replace("\\", "/").rstrip("/").casefold()
+        cf = _harness_platform.msys_to_win_path(r).replace("\\", "/").rstrip("/").casefold()
         if cf and cf not in seen:
             seen.add(cf)
             out.append(cf)
@@ -402,7 +411,7 @@ def _plugin_roots_cf() -> list[str]:
 
 
 def _data_bases_cf() -> list[str]:
-    home = os.path.expanduser("~")
+    home = _harness_platform.resolve_home()
     cdir = _harness_contain._resolve_claude_dir(home)
     out: list[str] = []
     seen: set[str] = set()
@@ -410,8 +419,8 @@ def _data_bases_cf() -> list[str]:
         str(cdir / "plugins" / "data"),
         os.path.join(home, ".claude", "plugins", "data"),
     ):
-        for form in (os.path.abspath(candidate), os.path.realpath(candidate)):
-            cf = form.replace("\\", "/").rstrip("/").casefold()
+        for form in (os.path.abspath(candidate), _harness_platform.canonical_path(candidate)):
+            cf = _harness_platform.msys_to_win_path(form).replace("\\", "/").rstrip("/").casefold()
             if cf and cf not in seen:
                 seen.add(cf)
                 out.append(cf)
@@ -423,10 +432,10 @@ def _is_under_cf(path_cf: str, bases_cf: list[str]) -> bool:
 
 
 def _token_hits_plugin_root(tok: str) -> bool:
-    raw = tok.replace("\\", "/")
+    raw = _harness_platform.msys_to_win_path(tok).replace("\\", "/")
     if PLUGIN_ROOT_VAR_RE.search(raw):
         return True
-    home = os.path.expanduser("~")
+    home = _harness_platform.resolve_home()
     if raw == "~":
         exp = home
     elif raw.startswith("~/"):
@@ -436,21 +445,28 @@ def _token_hits_plugin_root(tok: str) -> bool:
     elif raw.startswith("${HOME}/"):
         exp = os.path.join(home, raw[8:])
     else:
-        plugin_env = os.environ.get("CLAUDE_PLUGIN_ROOT", "")
+        plugin_env = _harness_platform.msys_to_win_path(os.environ.get("CLAUDE_PLUGIN_ROOT", ""))
         if plugin_env and raw.startswith("$CLAUDE_PLUGIN_ROOT/"):
             exp = os.path.join(plugin_env, raw[len("$CLAUDE_PLUGIN_ROOT/") :])
         elif plugin_env and raw.startswith("${CLAUDE_PLUGIN_ROOT}/"):
             exp = os.path.join(plugin_env, raw[len("${CLAUDE_PLUGIN_ROOT}/") :])
-        elif os.path.isabs(raw):
+        elif os.path.isabs(raw) or _WIN_ABS_RE.match(raw):
             exp = raw
         else:
-            cwd = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+            cwd = _harness_platform.msys_to_win_path(
+                os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+            )
             exp = os.path.join(cwd, raw)
 
     data_bases = _data_bases_cf()
     plugin_roots = _plugin_roots_cf()
-    for form in (os.path.normpath(exp), os.path.realpath(exp)):
-        cf = form.replace("\\", "/").rstrip("/").casefold()
+    exp_norm = exp.replace("\\", "/")
+    forms = [exp_norm]
+    if not (_WIN_ABS_RE.match(exp_norm) and not _harness_platform.IS_WINDOWS):
+        forms.append(os.path.normpath(exp_norm))
+        forms.append(_harness_platform.canonical_path(exp_norm))
+    for form in forms:
+        cf = _harness_platform.msys_to_win_path(form).replace("\\", "/").rstrip("/").casefold()
         if _is_under_cf(cf, data_bases):
             continue
         if _is_under_cf(cf, plugin_roots):
@@ -463,7 +479,14 @@ def _inline_hits_plugin_root(code: str) -> bool:
     if "CLAUDE_PLUGIN_ROOT" in norm:
         return True
     low = norm.casefold()
-    return any(len(root) > 1 and root in low for root in _plugin_roots_cf())
+    for root in _plugin_roots_cf():
+        if len(root) > 1 and root in low:
+            return True
+        if len(root) >= 3 and root[1:3] == ":/":
+            msys_root = f"/{root[0]}{root[2:]}"
+            if msys_root in low:
+                return True
+    return False
 
 
 def _is_protected_token(tok: str, optin: bool) -> bool:
@@ -705,11 +728,165 @@ def _inline_scripts(argv: list[str]) -> list[str]:
     return scripts
 
 
+def _check_inline_protected(text: str, optin: bool, label: str) -> None:
+    norm = _harness_platform.msys_to_win_path(text).replace("\\", "/")
+    if VERIFY_STATE_RE.search(norm):
+        deny("~/.claude/verify-state is host-only verification state and cannot be accessed.")
+    if (
+        PROT_ALWAYS_INLINE_RE.search(norm)
+        or (optin and PROT_OPTIN_INLINE_RE.search(norm))
+        or _inline_hits_plugin_root(text)
+    ):
+        deny(f"{label} targeting protected file: " + OWNED)
+
+
+def _decode_powershell_encoded(b64: str) -> str:
+    try:
+        raw = base64.b64decode(b64, validate=True)
+    except _B64_ERRORS:
+        deny("powershell -EncodedCommand with unreadable base64 payload: " + OWNED)
+    if len(raw) % 2 == 0:
+        try:
+            return raw.decode("utf-16-le")
+        except _DECODE_ERRORS:
+            pass
+    try:
+        return raw.decode("utf-8")
+    except _DECODE_ERRORS:
+        deny("powershell -EncodedCommand with undecodable payload: " + OWNED)
+
+
+def _check_opaque_win_shell(
+    base: str,
+    args: list[str],
+    optin: bool,
+    history_blocked: bool,
+    depth: int,
+) -> None:
+    for arg in args:
+        if _is_protected_token(arg, optin):
+            deny(f"{base} targeting protected file: " + OWNED)
+        _check_inline_protected(arg, optin, base)
+
+    if base == "cmd":
+        for idx, arg in enumerate(args):
+            low = arg.lower()
+            if low.startswith("//"):
+                low = "/" + low.lstrip("/")
+            if low in ("/c", "/k") and idx + 1 < len(args):
+                subcmd = args[idx + 1] if idx + 2 == len(args) else " ".join(args[idx + 1 :])
+                _check_inline_protected(subcmd, optin, f"{base} {arg}")
+                if depth < MAX_SUBST_DEPTH:
+                    _check_command(subcmd, optin, history_blocked, depth + 1)
+                break
+            if low.startswith(("/c", "/k")) and len(low) > 2:
+                tail_parts = [low[2:], *args[idx + 1 :]]
+                subcmd = " ".join(p for p in tail_parts if p)
+                _check_inline_protected(subcmd, optin, f"{base} {arg[:2]}")
+                if depth < MAX_SUBST_DEPTH:
+                    _check_command(subcmd, optin, history_blocked, depth + 1)
+                break
+        return
+
+    if base in ("powershell", "pwsh"):
+        idx = 0
+        while idx < len(args):
+            arg = args[idx]
+            if not arg.startswith("-"):
+                subcmd = arg if idx + 1 == len(args) else " ".join(args[idx:])
+                _check_inline_protected(subcmd, optin, base)
+                if depth < MAX_SUBST_DEPTH:
+                    _check_command(subcmd, optin, history_blocked, depth + 1)
+                break
+            flag_raw, sep, colon_val = arg.partition(":")
+            low = flag_raw.lower()
+            if low in ("-e", "-ec", "-enc", "-encoded", "-encodedcommand") or (
+                low.startswith("-en") and "-encodedcommand".startswith(low)
+            ):
+                if sep == ":":
+                    b64 = colon_val
+                    step = 1
+                elif idx + 1 < len(args):
+                    b64 = args[idx + 1]
+                    step = 2
+                else:
+                    deny(f"{base} {arg} missing payload: " + OWNED)
+                decoded = _decode_powershell_encoded(b64)
+                _check_inline_protected(decoded, optin, f"{base} {flag_raw}")
+                if depth < MAX_SUBST_DEPTH:
+                    _check_command(decoded, optin, history_blocked, depth + 1)
+                idx += step
+                continue
+            if (
+                low in ("-c", "-cwa", "-commandwithargs")
+                or (low.startswith("-co") and "-command".startswith(low) and not low.startswith("-con"))
+                or (low.startswith("-commandwithargs") and "-commandwithargs".startswith(low))
+            ):
+                if sep == ":":
+                    subcmd = colon_val if idx + 1 == len(args) else " ".join([colon_val, *args[idx + 1 :]])
+                elif idx + 1 < len(args):
+                    subcmd = args[idx + 1] if idx + 2 == len(args) else " ".join(args[idx + 1 :])
+                else:
+                    break
+                _check_inline_protected(subcmd, optin, f"{base} {flag_raw}")
+                if depth < MAX_SUBST_DEPTH:
+                    _check_command(subcmd, optin, history_blocked, depth + 1)
+                break
+            if low.startswith("-f") and "-file".startswith(low):
+                target = colon_val if sep == ":" else (args[idx + 1] if idx + 1 < len(args) else "")
+                if target:
+                    if _is_protected_token(target, optin):
+                        deny(f"{base} {flag_raw} targeting protected file: " + OWNED)
+                    _check_inline_protected(target, optin, f"{base} {flag_raw}")
+                break
+            is_two_token_opt = (
+                low in ("-ep", "-ex", "-w", "-win", "-of", "-o", "-if", "-wd", "-v")
+                or (low.startswith("-ex") and "-executionpolicy".startswith(low))
+                or (low.startswith("-wi") and "-windowstyle".startswith(low))
+                or (low.startswith("-ou") and "-outputformat".startswith(low))
+                or (low.startswith("-in") and "-inputformat".startswith(low))
+                or (low.startswith("-con") and "-configurationname".startswith(low))
+                or (low.startswith("-wo") and "-workingdirectory".startswith(low))
+                or (low.startswith("-se") and "-settingsfile".startswith(low))
+                or (low.startswith("-ve") and "-version".startswith(low))
+                or (low.startswith("-cu") and "-custompipename".startswith(low))
+            )
+            if sep == ":":
+                if colon_val:
+                    if _is_protected_token(colon_val, optin):
+                        deny(f"{base} targeting protected file: " + OWNED)
+                    _check_inline_protected(colon_val, optin, base)
+                idx += 1
+                continue
+            idx += 2 if is_two_token_opt and idx + 1 < len(args) else 1
+        return
+
+    if base == "wsl":
+        idx = 0
+        while idx < len(args):
+            arg = args[idx]
+            if arg in ("--", "-e", "--exec"):
+                idx += 1
+                break
+            if arg in ("-d", "--distribution", "-u", "--user", "--cd"):
+                idx += 2
+                continue
+            if arg.startswith("-"):
+                idx += 1
+                continue
+            break
+        if idx < len(args):
+            subcmd = args[idx] if idx + 1 == len(args) else " ".join(args[idx:])
+            _check_inline_protected(subcmd, optin, base)
+            if depth < MAX_SUBST_DEPTH:
+                _check_command(subcmd, optin, history_blocked, depth + 1)
+
+
 def _check_segment(tokens: list[str], optin: bool, history_blocked: bool, depth: int) -> None:
     assignments, argv, write_targets, redirect_targets = _parse_segment(tokens)
     _check_assignments(assignments)
     for target in redirect_targets:
-        if VERIFY_STATE_RE.search(target.replace("\\", "/")):
+        if VERIFY_STATE_RE.search(_harness_platform.msys_to_win_path(target).replace("\\", "/")):
             deny("~/.claude/verify-state is host-only verification state and cannot be accessed.")
     for target in write_targets:
         if _is_protected_token(target, optin):
@@ -717,10 +894,10 @@ def _check_segment(tokens: list[str], optin: bool, history_blocked: bool, depth:
     if not argv:
         return
 
-    if VERIFY_STATE_RE.search(argv[0].replace("\\", "/")):
+    if VERIFY_STATE_RE.search(_harness_platform.msys_to_win_path(argv[0]).replace("\\", "/")):
         deny("~/.claude/verify-state is host-only verification state and cannot be accessed.")
 
-    base = os.path.basename(argv[0])
+    base = _harness_platform.norm_cmd_name(argv[0])
     stem = base.rstrip("0123456789.")
     args = argv[1:]
 
@@ -728,7 +905,7 @@ def _check_segment(tokens: list[str], optin: bool, history_blocked: bool, depth:
         _check_git(argv, optin, history_blocked)
     else:
         for tok in args:
-            if VERIFY_STATE_RE.search(tok.replace("\\", "/")):
+            if VERIFY_STATE_RE.search(_harness_platform.msys_to_win_path(tok).replace("\\", "/")):
                 deny("~/.claude/verify-state is host-only verification state and cannot be accessed.")
         if base in WRITE_VERBS:
             if any(_is_protected_token(a, optin) for a in args if not a.startswith("-")):
@@ -739,6 +916,9 @@ def _check_segment(tokens: list[str], optin: bool, history_blocked: bool, depth:
             and any(_is_protected_token(a, optin) for a in args if not a.startswith("-"))
         ):
             deny(f"{base} -i: " + OWNED)
+
+    if base in OPAQUE_WIN_SHELLS:
+        _check_opaque_win_shell(base, args, optin, history_blocked, depth)
 
     if stem in INTERPRETERS:
         for code in _inline_scripts(argv):
@@ -816,8 +996,8 @@ def main() -> int:
         return 0
     _check_command(command, opted_in(), os.environ.get("BLOCK_GIT_HISTORY") == "1")
     if session_id:
-        root = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
-        _verify_state.ensure_baseline_fast(root, os.path.expanduser("~"), session_id)
+        root = _harness_platform.msys_to_win_path(os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
+        _verify_state.ensure_baseline_fast(root, _harness_platform.resolve_home(), session_id)
     return 0
 
 

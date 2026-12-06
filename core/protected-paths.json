@@ -68,5 +68,22 @@
     "~/.cache/uv",
     "~/.npm",
     "~/.cache/huggingface"
-  ]
+  ],
+  "win32_overlay": {
+    "read_deny": [
+      "~/_netrc",
+      "~/_netrc/**",
+      "~/AppData/Roaming/GitHub CLI",
+      "~/AppData/Roaming/GitHub CLI/**"
+    ],
+    "sandbox_deny_read": [
+      "~/_netrc",
+      "~/AppData/Roaming/GitHub CLI"
+    ],
+    "sandbox_allow_write": [
+      "~/AppData/Local/uv/cache",
+      "~/AppData/Local/ruff",
+      "~/AppData/Local/npm-cache"
+    ]
+  }
 }

@@ -208,7 +208,7 @@ class TestCanonicalHarnessContain(unittest.TestCase):
 
         with mock.patch.dict(
             os.environ,
-            {"HOME": str(home), "CLAUDE_PLUGIN_ROOT": str(env_plugin)},
+            {"HOME": str(home), "USERPROFILE": str(home), "CLAUDE_PLUGIN_ROOT": str(env_plugin)},
             clear=False,
         ):
             roots = self.hc.plugin_root_paths(str(hook_file))
@@ -266,80 +266,81 @@ class TestCanonicalHarnessState(unittest.TestCase):
             self.assertEqual(self.hs.resolve_claude_dir(""), self.tmp / "cfg-cdir")
 
     def test_is_host_hardened_and_status_all_3_states_and_5_controls(self) -> None:
-        # Unhardened: missing settings.json, no hmac.key
-        hardened, missing = self.hs.is_host_hardened(self.cdir)
-        self.assertFalse(hardened)
-        self.assertGreater(len(missing), 0)
-        status, st_missing = self.hs.host_hardening_status(self.cdir)
-        self.assertEqual(status, "unhardened")
-        self.assertGreater(len(st_missing), 0)
-        self.assertFalse(self.hs.has_hmac_key(str(self.home)))
+        with mock.patch.object(self.hs._harness_platform, "is_windows", return_value=False):
+            # Unhardened: missing settings.json, no hmac.key
+            hardened, missing = self.hs.is_host_hardened(self.cdir)
+            self.assertFalse(hardened)
+            self.assertGreater(len(missing), 0)
+            status, st_missing = self.hs.host_hardening_status(self.cdir)
+            self.assertEqual(status, "unhardened")
+            self.assertGreater(len(st_missing), 0)
+            self.assertFalse(self.hs.has_hmac_key(str(self.home)))
 
-        # Hardened with tilde paths
-        _write_hardened_settings(self.cdir, "~/.claude")
-        self.assertEqual(self.hs.is_host_hardened(self.cdir), (True, []))
-        self.assertEqual(self.hs.host_hardening_status(self.cdir), ("hardened", []))
+            # Hardened with tilde paths
+            _write_hardened_settings(self.cdir, "~/.claude")
+            self.assertEqual(self.hs.is_host_hardened(self.cdir), (True, []))
+            self.assertEqual(self.hs.host_hardening_status(self.cdir), ("hardened", []))
 
-        # Hardened with $HOME and resolved paths
-        _write_hardened_settings(self.cdir, "$HOME/.claude")
-        self.assertEqual(self.hs.is_host_hardened(self.cdir), (True, []))
-        _write_hardened_settings(self.cdir, str(self.cdir))
-        self.assertEqual(self.hs.is_host_hardened(self.cdir), (True, []))
+            # Hardened with $HOME and resolved paths
+            _write_hardened_settings(self.cdir, "$HOME/.claude")
+            self.assertEqual(self.hs.is_host_hardened(self.cdir), (True, []))
+            _write_hardened_settings(self.cdir, str(self.cdir))
+            self.assertEqual(self.hs.is_host_hardened(self.cdir), (True, []))
 
-        # Mint key while hardened
-        _write_hardened_settings(self.cdir, "~/.claude")
-        key = self.hs.mint_hmac_key(str(self.home))
-        self.assertEqual(len(key), 32)
-        self.assertTrue(self.hs.has_hmac_key(str(self.home)))
+            # Mint key while hardened
+            _write_hardened_settings(self.cdir, "~/.claude")
+            key = self.hs.mint_hmac_key(str(self.home))
+            self.assertEqual(len(key), 32)
+            self.assertTrue(self.hs.has_hmac_key(str(self.home)))
 
-        # Drop each of the 5 controls individually -> must report degraded_drift (since hmac.key exists)
-        def check_dropped(mutator) -> None:
-            cfg = _hardened_settings_dict("~/.claude")
-            mutator(cfg)
-            (self.cdir / "settings.json").write_text(json.dumps(cfg), encoding="utf-8")
-            ok, m = self.hs.is_host_hardened(self.cdir)
-            self.assertFalse(ok)
-            self.assertGreater(len(m), 0)
-            st, sm = self.hs.host_hardening_status(self.cdir)
+            # Drop each of the 5 controls individually -> must report degraded_drift (since hmac.key exists)
+            def check_dropped(mutator) -> None:
+                cfg = _hardened_settings_dict("~/.claude")
+                mutator(cfg)
+                (self.cdir / "settings.json").write_text(json.dumps(cfg), encoding="utf-8")
+                ok, m = self.hs.is_host_hardened(self.cdir)
+                self.assertFalse(ok)
+                self.assertGreater(len(m), 0)
+                st, sm = self.hs.host_hardening_status(self.cdir)
+                self.assertEqual(st, "degraded_drift")
+                self.assertEqual(sm, m)
+
+            # Control 1a: sandbox.enabled
+            check_dropped(lambda c: c["sandbox"].__setitem__("enabled", False))
+            # Control 1b: allowUnsandboxedCommands
+            check_dropped(lambda c: c["sandbox"].__setitem__("allowUnsandboxedCommands", True))
+            # Control 2: verify-state in denyRead
+            check_dropped(lambda c: c["sandbox"]["filesystem"].__setitem__("denyRead", []))
+            # Control 3: verify-state in denyWrite
+            check_dropped(
+                lambda c: c["sandbox"]["filesystem"].__setitem__(
+                    "denyWrite", ["~/.claude/plugins/cache"]
+                )
+            )
+            # Control 4a: Read(verify-state) missing
+            check_dropped(
+                lambda c: c["permissions"]["deny"].remove("Read(~/.claude/verify-state)")
+            )
+            # Control 4b: Read(verify-state/**) missing
+            check_dropped(
+                lambda c: c["permissions"]["deny"].remove("Read(~/.claude/verify-state/**)")
+            )
+            # Control 5a: plugins/cache missing from denyWrite
+            check_dropped(
+                lambda c: c["sandbox"]["filesystem"].__setitem__(
+                    "denyWrite", ["~/.claude/verify-state"]
+                )
+            )
+            # Control 5b: Edit(plugins/cache/**) missing from permissions.deny
+            check_dropped(
+                lambda c: c["permissions"]["deny"].remove("Edit(~/.claude/plugins/cache/**)")
+            )
+
+            # Truncated/corrupt hmac.key while unhardened still counts as degraded_drift
+            (self.cdir / "verify-state" / "hmac.key").write_bytes(b"short")
+            self.assertTrue(self.hs.has_hmac_key(str(self.home)))
+            st, _ = self.hs.host_hardening_status(self.cdir)
             self.assertEqual(st, "degraded_drift")
-            self.assertEqual(sm, m)
-
-        # Control 1a: sandbox.enabled
-        check_dropped(lambda c: c["sandbox"].__setitem__("enabled", False))
-        # Control 1b: allowUnsandboxedCommands
-        check_dropped(lambda c: c["sandbox"].__setitem__("allowUnsandboxedCommands", True))
-        # Control 2: verify-state in denyRead
-        check_dropped(lambda c: c["sandbox"]["filesystem"].__setitem__("denyRead", []))
-        # Control 3: verify-state in denyWrite
-        check_dropped(
-            lambda c: c["sandbox"]["filesystem"].__setitem__(
-                "denyWrite", ["~/.claude/plugins/cache"]
-            )
-        )
-        # Control 4a: Read(verify-state) missing
-        check_dropped(
-            lambda c: c["permissions"]["deny"].remove("Read(~/.claude/verify-state)")
-        )
-        # Control 4b: Read(verify-state/**) missing
-        check_dropped(
-            lambda c: c["permissions"]["deny"].remove("Read(~/.claude/verify-state/**)")
-        )
-        # Control 5a: plugins/cache missing from denyWrite
-        check_dropped(
-            lambda c: c["sandbox"]["filesystem"].__setitem__(
-                "denyWrite", ["~/.claude/verify-state"]
-            )
-        )
-        # Control 5b: Edit(plugins/cache/**) missing from permissions.deny
-        check_dropped(
-            lambda c: c["permissions"]["deny"].remove("Edit(~/.claude/plugins/cache/**)")
-        )
-
-        # Truncated/corrupt hmac.key while unhardened still counts as degraded_drift
-        (self.cdir / "verify-state" / "hmac.key").write_bytes(b"short")
-        self.assertTrue(self.hs.has_hmac_key(str(self.home)))
-        st, _ = self.hs.host_hardening_status(self.cdir)
-        self.assertEqual(st, "degraded_drift")
 
     def test_runtime_functions_never_mint_hmac_key_when_unhardened_or_drifted(self) -> None:
         self.assertFalse(hasattr(self.hs, "ensure_hmac_key"))
@@ -363,6 +364,7 @@ class TestCanonicalHarnessState(unittest.TestCase):
         self.assertFalse(self.hs.has_hmac_key(str(self.home)))
         self.assertFalse(self.hs.is_sealed(str(self.home), str(self.state_dir)))
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX hmac.key minting & 0600 mode checks")
     def test_mint_hmac_key_refuses_when_unhardened_and_creates_0600_when_hardened(self) -> None:
         with self.assertRaises(PermissionError):
             self.hs.mint_hmac_key(str(self.home))
@@ -383,6 +385,7 @@ class TestCanonicalHarnessState(unittest.TestCase):
         self.assertNotEqual(key1, key2)
         self.assertEqual(self.hs._read_trusted_hmac_key(str(self.home)), key2)
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX hmac.key degraded_drift flow")
     def test_degraded_drift_distrusts_caches_verdicts_and_sealed_ledgers(self) -> None:
         _write_hardened_settings(self.cdir)
         self.hs.mint_hmac_key(str(self.home))
@@ -442,6 +445,7 @@ class TestCanonicalHarnessState(unittest.TestCase):
             self.hs.verify_ledger_hmac(str(self.home), str(sdir2), ledger_bytes, seal_if_missing=True)
         )
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX hmac.key rotation & needs_reseal flow")
     def test_purge_and_rotate_key_clears_state_and_enforces_needs_reseal_lock(self) -> None:
         _write_hardened_settings(self.cdir)
         old_key = self.hs.mint_hmac_key(str(self.home))
@@ -510,6 +514,7 @@ class TestCanonicalHarnessState(unittest.TestCase):
             )
         )
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX hmac.key reseal flow")
     def test_reseal_plans_refuses_unhardened_skips_corrupt_and_resigns_valid(self) -> None:
         # Refuses when unhardened
         with self.assertRaises(PermissionError):
@@ -555,6 +560,7 @@ class TestCanonicalHarnessState(unittest.TestCase):
         # Corrupt one stays locked with needs_reseal=True
         self.assertTrue(self.hs.is_needs_reseal(str(self.home), str(sdir_corrupt)))
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX hmac.key verdict flow")
     def test_matches_agent_type_and_consume_ticket_namespaced_verifier(self) -> None:
         self.assertTrue(self.hs.matches_agent_type("phase-verifier", "phase-verifier"))
         self.assertTrue(self.hs.matches_agent_type("plan-engine:phase-verifier", "phase-verifier"))
@@ -664,6 +670,28 @@ class TestCanonicalHarnessState(unittest.TestCase):
             sp1 = self.vs.state_path(str(self.repo))
             self.assertEqual(sp1.parent, custom_cdir / "verify-state")
             self.assertTrue(sp1.name.startswith("stop-"))
+
+    def test_win32_path_key_and_host_hardening_status(self) -> None:
+        with mock.patch.object(sys, "platform", "win32"):
+            k1 = self.hs._path_key("c:\\Repo\\Foo")
+            k2 = self.hs._path_key("C:/repo/foo")
+            k3 = self.hs._path_key("/c/Repo/Foo")
+            self.assertEqual(k1, k2)
+            self.assertEqual(k2, k3)
+
+            _write_hardened_settings(self.cdir, "~/.claude")
+            st_no_opt, missing_no_opt = self.hs.host_hardening_status(self.cdir)
+            self.assertEqual(st_no_opt, "unhardened")
+            self.assertEqual(missing_no_opt, ["allow_uncontained_windows"])
+
+            (self.cdir / ".claude-harness-hardening.json").write_text(
+                json.dumps({"schema": 3, "allow_uncontained_windows": True}),
+                encoding="utf-8",
+            )
+            self.assertEqual(self.hs.host_hardening_status(self.cdir), ("hardened_no_sandbox", []))
+
+            with self.assertRaises(PermissionError):
+                self.hs.mint_hmac_key(str(self.home))
 
 
 if __name__ == "__main__":

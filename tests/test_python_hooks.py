@@ -12,13 +12,19 @@ from pathlib import Path
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+CORE_RUNTIME_DIR = REPO_ROOT / "core" / "runtime"
 PLUGIN_ROOT = REPO_ROOT / "plugins" / "python-hooks"
 HOOKS_DIR = PLUGIN_ROOT / "hooks"
-if str(HOOKS_DIR) not in sys.path:
-    sys.path.insert(0, str(HOOKS_DIR))
+for _p in (HOOKS_DIR, CORE_RUNTIME_DIR):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
+import _harness_platform  # noqa: E402
 import pip_guard  # noqa: E402
 import ruff_on_edit  # noqa: E402
+
+SHELL_BIN = _harness_platform.resolve_git_bash() or shutil.which("bash") or shutil.which("sh") or "/bin/sh"
+_WIN_GIT_USR_BIN = str(Path(SHELL_BIN).parent) if sys.platform == "win32" else ""
 
 
 def _run_pip_guard_main(raw_stdin: str, env_overrides=None):
@@ -264,6 +270,39 @@ class TestPipGuard(unittest.TestCase):
         with mock.patch.dict(os.environ, {"CONDA_DEFAULT_ENV": "base"}, clear=False):
             self.assertFalse(pip_guard.is_allowed("pip install x"))
 
+    def test_win32_exes_and_py_launcher(self):
+        blocked = [
+            "pip.exe install requests",
+            "pip.cmd install requests",
+            "pip.bat install requests",
+            "python.exe -m pip install requests",
+            "py -3 -m pip install requests",
+            "py.exe -3.12 -m pip install requests",
+            "py -m pip install requests",
+            "py -3 -Im pip install requests",
+            "py -3 -mpip install requests",
+        ]
+        for cmd in blocked:
+            with self.subTest(cmd=cmd):
+                self.assertFalse(pip_guard.is_allowed(cmd), f"Expected block for: {cmd!r}")
+
+        with mock.patch.dict(os.environ, {"VIRTUAL_ENV": "/tmp/v"}, clear=False):
+            self.assertTrue(pip_guard.is_allowed("py -m pip install requests"))
+            self.assertFalse(pip_guard.is_allowed("py -3 -m pip install requests"))
+
+        allowed = [
+            "py -3 -m pip list",
+            "py -3 -m pip install -t vendor requests",
+            'py -3 -c "print(1)"',
+            ".venv/Scripts/pip.cmd install requests",
+            ".venv/Scripts/python.exe -m pip install requests",
+            r"source '.venv\Scripts\activate' && pip install requests",
+            "source .venv/Scripts/activate && pip install requests",
+        ]
+        for cmd in allowed:
+            with self.subTest(cmd=cmd):
+                self.assertTrue(pip_guard.is_allowed(cmd), f"Expected allow for: {cmd!r}")
+
     def test_fail_open_json_and_unclosed_quotes(self):
         for raw in ("not json", "{}", json.dumps({"tool_name": "Bash", "tool_input": None})):
             self.assertEqual(_run_pip_guard_main(raw), "")
@@ -381,11 +420,16 @@ class TestRuffOnEdit(unittest.TestCase):
             with mock.patch.object(ruff_on_edit.shutil, "which", return_value=None):
                 self.assertIsNone(ruff_on_edit.resolve_ruff(src))
 
-            # .venv/bin/ruff beats uv.lock
-            venv_ruff = repo / ".venv" / "bin" / "ruff"
-            venv_ruff.parent.mkdir(parents=True)
-            venv_ruff.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            venv_ruff.chmod(venv_ruff.stat().st_mode | stat.S_IXUSR)
+            # .venv/bin/ruff (or .venv/Scripts/ruff.exe on win32) beats uv.lock
+            if sys.platform == "win32":
+                venv_ruff = repo / ".venv" / "Scripts" / "ruff.exe"
+                venv_ruff.parent.mkdir(parents=True)
+                venv_ruff.write_text("", encoding="utf-8")
+            else:
+                venv_ruff = repo / ".venv" / "bin" / "ruff"
+                venv_ruff.parent.mkdir(parents=True)
+                venv_ruff.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                venv_ruff.chmod(venv_ruff.stat().st_mode | stat.S_IXUSR)
             with mock.patch.object(ruff_on_edit.shutil, "which", side_effect=AssertionError("should not call which")):
                 self.assertEqual(ruff_on_edit.resolve_ruff(src), [str(venv_ruff)])
 
@@ -480,7 +524,7 @@ class TestRuffOnEdit(unittest.TestCase):
             shim.chmod(shim.stat().st_mode | stat.S_IXUSR)
 
             (repo / "uv.lock").write_text('version = 1\n\n[[package]]\nname = "ruff"\nversion = "0.4.0"\n', encoding="utf-8")
-            with mock.patch.dict(os.environ, {"PATH": f"{shim_dir}:/usr/bin:/bin"}, clear=False):
+            with mock.patch.dict(os.environ, {"PATH": f"{shim_dir}{os.pathsep}/usr/bin{os.pathsep}/bin"}, clear=False):
                 _run_ruff_main(json.dumps({"tool_input": {"file_path": str(src_file)}}))
             self.assertFalse(log_file.exists())
 
@@ -539,6 +583,78 @@ class TestRuffOnEdit(unittest.TestCase):
                 )
                 self.assertEqual(ruff_on_edit._uv_lock_ruff_version(uv_lock), "0.5.0")
 
+    def test_win32_is_under_trusted_ruff_venv_scripts_and_appdata_defaults(self):
+        shared_str = str(HOOKS_DIR / "_shared")
+        if shared_str not in sys.path:
+            sys.path.insert(0, shared_str)
+        import _harness_platform
+
+        with (
+            mock.patch.object(_harness_platform, "IS_WINDOWS", True),
+            mock.patch.object(os, "pathsep", ";"),
+        ):
+            self.assertTrue(ruff_on_edit._is_under(r"C:\repo\tools\ruff.exe", "C:/repo"))
+            self.assertFalse(ruff_on_edit._is_under(r"C:\repo2\ruff.exe", "C:/repo"))
+            self.assertTrue(ruff_on_edit._needs_containment([r"C:\repo\tools\ruff.exe"], Path("C:/repo")))
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"PATH": r"C:\repo\bin;c:\REPO\tools;C:\Tools"},
+                    clear=False,
+                ),
+                mock.patch.object(ruff_on_edit.shutil, "which", return_value=r"C:\Tools\ruff.exe") as m_which,
+            ):
+                self.assertEqual(ruff_on_edit._which_trusted("ruff", Path("C:/repo")), r"C:\Tools\ruff.exe")
+                m_which.assert_called_once_with("ruff", path=r"C:\Tools")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve()
+            (repo / ".git").mkdir()
+            scripts = repo / ".venv" / "Scripts"
+            scripts.mkdir(parents=True)
+            ruff_exe = scripts / "ruff.exe"
+            ruff_exe.write_text("", encoding="utf-8")
+            dist_info = repo / ".venv" / "Lib" / "site-packages" / "ruff-0.6.1.dist-info"
+            dist_info.mkdir(parents=True)
+            (dist_info / "METADATA").write_text("Name: ruff\nVersion: 0.6.1\n", encoding="utf-8")
+
+            with (
+                mock.patch.object(_harness_platform, "IS_WINDOWS", True),
+                mock.patch.object(_harness_platform, "is_windows", return_value=True),
+            ):
+                self.assertEqual(ruff_on_edit.resolve_ruff(repo), [str(ruff_exe)])
+                self.assertEqual(ruff_on_edit._expected_ruff_version(repo, [str(ruff_exe)]), "0.6.1")
+
+                captured = {}
+
+                def fake_contained(*args, **kwargs):
+                    captured.update(kwargs)
+                    return subprocess.CompletedProcess(args[0], 0, stdout="", stderr="")
+
+                with (
+                    mock.patch.dict(
+                        os.environ,
+                        {"HOME": "C:/Users/Alice", "LOCALAPPDATA": "C:/Users/Alice/AppData/Local", "UV_CACHE_DIR": "", "RUFF_CACHE_DIR": ""},
+                        clear=False,
+                    ),
+                    mock.patch.object(ruff_on_edit._harness_contain, "run_contained", side_effect=fake_contained),
+                ):
+                    ruff_on_edit._run_step(
+                        [str(ruff_exe)],
+                        "check",
+                        cwd=str(repo),
+                        root=repo,
+                        resolved=repo / "a.py",
+                        contained_flag=True,
+                    )
+                self.assertIn(os.path.join("C:/Users/Alice/AppData/Local", "uv", "cache"), captured["allow_write"])
+                self.assertIn(os.path.join("C:/Users/Alice/AppData/Local", "ruff"), captured["allow_write"])
+
+        with mock.patch.object(ruff_on_edit.subprocess, "run", return_value=subprocess.CompletedProcess(["ruff"], 0, "", "")) as m_run:
+            ruff_on_edit.run(["ruff"], "--version")
+            self.assertEqual(m_run.call_args.kwargs.get("encoding"), "utf-8")
+            self.assertEqual(m_run.call_args.kwargs.get("errors"), "replace")
+
 
 class TestPythonHooksPlugin(unittest.TestCase):
     def test_hooks_json_registers_3_hooks_with_plugin_root_and_fail_open_guards(self):
@@ -560,7 +676,10 @@ class TestPythonHooksPlugin(unittest.TestCase):
         pip_cmd = pip_hook["command"]
         self.assertIn('${CLAUDE_PLUGIN_ROOT}/hooks/pip_guard.py', pip_cmd)
         self.assertIn('[ ! -f "${CLAUDE_PLUGIN_ROOT}/hooks/pip_guard.py" ] && exit 0;', pip_cmd)
-        self.assertIn('exec python3 -I "${CLAUDE_PLUGIN_ROOT}/hooks/pip_guard.py"', pip_cmd)
+        self.assertIn("command -v python3", pip_cmd)
+        self.assertIn("WindowsApps", pip_cmd)
+        self.assertIn("BASH_VERSION", pip_cmd)
+        self.assertIn('-I -X utf8 "${CLAUDE_PLUGIN_ROOT}/hooks/pip_guard.py"', pip_cmd)
         self.assertNotIn("$HOME/.claude", pip_cmd)
         self.assertNotIn("~/.claude", pip_cmd)
 
@@ -574,7 +693,10 @@ class TestPythonHooksPlugin(unittest.TestCase):
         ruff_cmd = ruff_hook["command"]
         self.assertIn('${CLAUDE_PLUGIN_ROOT}/hooks/ruff_on_edit.py', ruff_cmd)
         self.assertIn('[ ! -f "${CLAUDE_PLUGIN_ROOT}/hooks/ruff_on_edit.py" ] && exit 0;', ruff_cmd)
-        self.assertIn('exec python3 -I "${CLAUDE_PLUGIN_ROOT}/hooks/ruff_on_edit.py"', ruff_cmd)
+        self.assertIn("command -v python3", ruff_cmd)
+        self.assertIn("WindowsApps", ruff_cmd)
+        self.assertIn("BASH_VERSION", ruff_cmd)
+        self.assertIn('-I -X utf8 "${CLAUDE_PLUGIN_ROOT}/hooks/ruff_on_edit.py"', ruff_cmd)
         self.assertIn('*.py\\"*|*.pyi\\"*', ruff_cmd)
         self.assertNotIn("$HOME/.claude", ruff_cmd)
         self.assertNotIn("~/.claude", ruff_cmd)
@@ -599,11 +721,19 @@ class TestPythonHooksPlugin(unittest.TestCase):
             tmp_plugin = tmp_root / "python-hooks"
             shutil.copytree(PLUGIN_ROOT, tmp_plugin)
 
+            shell_bin = SHELL_BIN
             py_dir = str(Path(sys.executable).resolve().parent)
+            path_parts = [py_dir]
+            if _WIN_GIT_USR_BIN:
+                path_parts.append(_WIN_GIT_USR_BIN)
+            path_parts.append(os.environ.get("PATH", "/usr/bin:/bin"))
             env = {
-                "PATH": f"{py_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "PATH": os.pathsep.join(path_parts),
                 "HOME": str(tmp_root),
+                "USERPROFILE": str(tmp_root),
                 "TMPDIR": str(tmp_root),
+                "TEMP": str(tmp_root),
+                "TMP": str(tmp_root),
                 "PYTHONPATH": str(poison_dir),
                 "CLAUDE_PLUGIN_ROOT": str(tmp_plugin),
                 "VIRTUAL_ENV": "",
@@ -614,7 +744,7 @@ class TestPythonHooksPlugin(unittest.TestCase):
 
             # Present hooks execute cleanly under python3 -I
             res_pip_deny = subprocess.run(
-                ["/bin/sh", "-c", pip_cmd],
+                [shell_bin, "-c", pip_cmd],
                 cwd=str(tmp_root),
                 env=env,
                 input=json.dumps({"tool_input": {"command": "pip install requests"}}),
@@ -631,7 +761,7 @@ class TestPythonHooksPlugin(unittest.TestCase):
             non_git_py = tmp_root / "sample.py"
             non_git_py.write_text("x = 1\n", encoding="utf-8")
             res_ruff_ok = subprocess.run(
-                ["/bin/sh", "-c", ruff_cmd],
+                [shell_bin, "-c", ruff_cmd],
                 cwd=str(tmp_root),
                 env=env,
                 input=json.dumps({"tool_input": {"file_path": str(non_git_py)}}),
@@ -649,7 +779,7 @@ class TestPythonHooksPlugin(unittest.TestCase):
                 (ruff_cmd, json.dumps({"tool_input": {"file_path": str(non_git_py)}})),
             ):
                 res_missing = subprocess.run(
-                    ["/bin/sh", "-c", cmd],
+                    [shell_bin, "-c", cmd],
                     cwd=str(tmp_root),
                     env=env,
                     input=payload,
@@ -659,6 +789,89 @@ class TestPythonHooksPlugin(unittest.TestCase):
                 )
                 self.assertEqual(res_missing.returncode, 0, res_missing.stderr)
                 self.assertEqual(res_missing.stdout, "")
+
+    def test_pip_guard_fastpath_skips_plain_windows_paths_and_triggers_backslash_escapes(self):
+        hooks_json_path = HOOKS_DIR / "hooks.json"
+        pip_cmd = json.loads(hooks_json_path.read_text(encoding="utf-8"))["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        shell_bin = SHELL_BIN
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            hit_file = tmp / "py.hit"
+            fake_bin = tmp / "bin"
+            fake_bin.mkdir()
+            for stub_name in ("python3", "python"):
+                stub = fake_bin / stub_name
+                stub.write_text(
+                    f'#!/bin/sh\ntouch "{hit_file.as_posix()}"\nexit 0\n',
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                stub.chmod(0o755)
+            fast_path_parts = [str(fake_bin)]
+            if _WIN_GIT_USR_BIN:
+                fast_path_parts.append(_WIN_GIT_USR_BIN)
+            fast_path_parts.extend(["/bin", "/usr/bin"])
+            fast_env = {
+                "PATH": os.pathsep.join(fast_path_parts),
+                "HOME": str(tmp),
+                "USERPROFILE": str(tmp),
+                "CLAUDE_PLUGIN_ROOT": str(PLUGIN_ROOT),
+            }
+            for win_path_payload in (
+                r'{"tool_input":{"command":"echo C:\\Users\\alice\\file.txt"}}',
+                r'{"tool_input":{"command":"echo C:\\app\\images\\foo.txt"}}',
+            ):
+                res_win_path = subprocess.run(
+                    [shell_bin, "-c", pip_cmd],
+                    cwd=str(tmp),
+                    env=fast_env,
+                    input=win_path_payload,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=15,
+                )
+                self.assertEqual(res_win_path.returncode, 0, res_win_path.stderr)
+                self.assertFalse(hit_file.exists(), f"plain Windows path must not spawn Python: {win_path_payload}")
+
+            real_path_parts = [str(Path(sys.executable).resolve().parent)]
+            if _WIN_GIT_USR_BIN:
+                real_path_parts.append(_WIN_GIT_USR_BIN)
+            real_path_parts.extend(["/bin", "/usr/bin"])
+            real_env = {
+                "PATH": os.pathsep.join(real_path_parts),
+                "HOME": str(tmp),
+                "USERPROFILE": str(tmp),
+                "CLAUDE_PLUGIN_ROOT": str(PLUGIN_ROOT),
+                "VIRTUAL_ENV": "",
+                "CONDA_DEFAULT_ENV": "",
+            }
+            for escaped_payload in (
+                r'{"tool_input":{"command":"\u0070ip install requests"}}',
+                r'{"tool_input":{"command":"p\\ip install requests"}}',
+                r'{"tool_input":{"command":"p\\i\\p install evil"}}',
+                r'{"tool_input":{"command":"\\p\\i\\p install evil"}}',
+                r'{"tool_input":{"command":"p\\ython -m pip install requests"}}',
+                r'{"tool_input":{"command":"u\\v pip install --system requests"}}',
+            ):
+                res = subprocess.run(
+                    [shell_bin, "-c", pip_cmd],
+                    cwd=str(tmp),
+                    env=real_env,
+                    input=escaped_payload,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=15,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(
+                    json.loads(res.stdout)["hookSpecificOutput"]["permissionDecision"],
+                    "deny",
+                    escaped_payload,
+                )
 
     def test_ruff_on_edit_resolves_shared_relative_to_file(self):
         # Verify ruff_on_edit.py resolves _shared/ relative to __file__, not modules/ or core/runtime/
@@ -701,17 +914,20 @@ class TestPythonHooksPlugin(unittest.TestCase):
             env = {
                 "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                 "HOME": td,
+                "USERPROFILE": td,
                 "CLAUDE_ENV_FILE": str(env_file),
                 "LC_ALL": "C",
                 "LANG": "C",
             }
             res = subprocess.run(
-                ["bash", str(script)],
+                [SHELL_BIN, str(script)],
                 cwd=td,
                 env=env,
                 input='{"hook_event_name":"SessionStart","source":"startup"}',
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=10,
             )
             self.assertEqual(res.returncode, 0, res.stderr)
@@ -722,10 +938,12 @@ class TestPythonHooksPlugin(unittest.TestCase):
             self.assertIn("export PIP_REQUIRE_VIRTUALENV=1\n", content)
 
             check_env = subprocess.run(
-                ["bash", "-c", f'. "{env_file}" && printf "%s" "$PIP_REQUIRE_VIRTUALENV"'],
+                [SHELL_BIN, "-c", f'. "{env_file.as_posix()}" && printf "%s" "$PIP_REQUIRE_VIRTUALENV"'],
                 cwd=td,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=10,
             )
             self.assertEqual(check_env.returncode, 0, check_env.stderr)
@@ -740,17 +958,20 @@ class TestPythonHooksPlugin(unittest.TestCase):
                 env = {
                     "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                     "HOME": td,
+                    "USERPROFILE": td,
                     "LC_ALL": "C",
                     "LANG": "C",
                 }
                 env.update(extra)
                 res = subprocess.run(
-                    ["bash", str(script)],
+                    [SHELL_BIN, str(script)],
                     cwd=td,
                     env=env,
                     input='{"hook_event_name":"SessionStart","source":"startup"}',
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=10,
                 )
                 self.assertEqual(res.returncode, 0, res.stderr)

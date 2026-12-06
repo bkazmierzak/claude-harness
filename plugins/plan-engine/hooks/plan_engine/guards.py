@@ -11,9 +11,61 @@ import glob
 import itertools
 import os
 import re
+import shlex
+import sys
 from typing import Any, Callable, Dict, FrozenSet, List, NamedTuple, Optional, Sequence, Set, Tuple
 
-from .core import HOOKS_DIR, claude_dir, harness_contain, harness_state, home, plan_home
+from .core import HOOKS_DIR, claude_dir, harness_contain, harness_platform, harness_state, home, plan_home
+
+_GLOB_ERRORS = (OSError, ValueError, re.error)
+_PATH_ERRORS = (OSError, ValueError)
+_JSON_ERRORS = (OSError, ValueError)
+_TAR_ERRORS_BASE = (OSError,)
+_SUBPROCESS_ERRORS = (OSError, ValueError)
+_WIN_ABS_RE = re.compile(r"^[A-Za-z]:[/\\]")
+_WIN_DRIVE_PREFIX_RE = re.compile(r"^([A-Za-z]):(?:/(.*))?$")
+_PY_LAUNCHER_VER_RE = re.compile(r"-3(?:\.\d+)?")
+_PY_ANY_LAUNCHER_VER_RE = re.compile(r"-[23](?:\.\d+)?")
+
+
+def _is_win() -> bool:
+    hp = harness_platform()
+    if hp is not None:
+        return hp.is_windows()
+    return sys.platform == "win32"
+
+
+def _norm_cmd(token: str) -> str:
+    hp = harness_platform()
+    if hp is not None:
+        return hp.norm_cmd_name(token)
+    if not token:
+        return ""
+    name = token.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    for suffix in (".exe", ".cmd", ".bat"):
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+    return name
+
+
+def _is_abs(path: str) -> bool:
+    if os.path.isabs(path):
+        return True
+    return _is_win() and bool(_WIN_ABS_RE.match(path))
+
+
+def _canon(path: str) -> str:
+    hp = harness_platform()
+    if hp is not None:
+        return hp.canonical_path(path, force_win32=_is_win())
+    return os.path.realpath(path)
+
+
+def _same_path(a: str, b: str) -> bool:
+    hp = harness_platform()
+    if hp is not None and _is_win():
+        return hp.path_key_str(a, force_win32=True) == hp.path_key_str(b, force_win32=True)
+    return a == b or os.path.realpath(a) == os.path.realpath(b)
 
 
 def _matches_agent_type(agent_type: Any, expected: str) -> bool:
@@ -99,6 +151,9 @@ COMMIT_LONG_VAL = {"--message", "--file", "--reuse-message", "--reedit-message",
 # ---------------------------------------------------------------- paths
 
 def under(path: str, base: str) -> bool:
+    hp = harness_platform()
+    if hp is not None:
+        return hp.is_under(path, base, force_win32=_is_win())
     base = base.rstrip("/") or "/"
     if base == "/":
         return path.startswith("/")
@@ -106,25 +161,33 @@ def under(path: str, base: str) -> bool:
 
 
 def expand(token: str) -> str:
-    h = os.path.expanduser("~")
+    hp = harness_platform()
+    win = _is_win()
+    h = hp.resolve_home() if (hp is not None and win) else os.path.expanduser("~")
     cli = os.environ.get("PLAN_ENGINE_CLI") or os.path.join(HOOKS_DIR, "ledger-cli.py")
     ack = os.environ.get("PLAN_ENGINE_ACK") or os.path.join(HOOKS_DIR, "ack-reanchor.sh")
+    if hp is not None and win:
+        cli = hp.msys_to_win_path(cli, force_win32=True)
+        ack = hp.msys_to_win_path(ack, force_win32=True)
     for var in ("${PLAN_ENGINE_CLI}", "$PLAN_ENGINE_CLI"):
         token = token.replace(var, cli)
     for var in ("${PLAN_ENGINE_ACK}", "$PLAN_ENGINE_ACK"):
         token = token.replace(var, ack)
     for var in ("${HOME}", "$HOME"):
         token = token.replace(var, h)
-    if token == "~" or token.startswith("~/"):
-        token = h + token[1:]
+    if token == "~" or token.startswith("~/") or (win and token.startswith("~\\")):
+        token = h + ("/" + token[2:] if len(token) > 2 else token[1:])
     return token
 
 
 def resolve(path: str, cwd: str) -> str:
     path = expand(path)
-    if not os.path.isabs(path):
+    hp = harness_platform()
+    if hp is not None and _is_win():
+        path = hp.msys_to_win_path(path, force_win32=True)
+    if not _is_abs(path):
         path = os.path.join(cwd, path)
-    return os.path.realpath(path)
+    return _canon(path)
 
 
 def path_allowed(rel: str, patterns: Sequence[str]) -> bool:
@@ -196,14 +259,20 @@ def _protected_entries(state_dir: Optional[str]) -> Tuple[List[Tuple[str, str]],
 
 def protected_reason(abs_path: str, state_dir: Optional[str]) -> Optional[str]:
     dirs, files, agents_dir = _protected_entries(state_dir)
+    win = _is_win()
     for base, what in dirs:
-        if under(abs_path, base) or under(abs_path, os.path.realpath(base)):
+        if under(abs_path, base) or under(abs_path, _canon(base)):
             return what
     for fpath, what in files:
-        if abs_path == fpath or abs_path == os.path.realpath(fpath):
+        if _same_path(abs_path, fpath) or _same_path(abs_path, _canon(fpath)):
             return what
-    for adir in (agents_dir, os.path.realpath(agents_dir)):
-        if fnmatch.fnmatchcase(abs_path, os.path.join(adir, "phase-*.md")):
+    norm_abs = abs_path.replace("\\", "/")
+    for adir in (agents_dir, _canon(agents_dir)):
+        pat = adir.replace("\\", "/").rstrip("/") + "/phase-*.md"
+        if win:
+            if fnmatch.fnmatchcase(norm_abs.lower(), pat.lower()):
+                return "plan-engine agent definition"
+        elif fnmatch.fnmatchcase(abs_path, os.path.join(adir, "phase-*.md")):
             return "plan-engine agent definition"
     return None
 
@@ -213,7 +282,7 @@ def protected_roots(state_dir: Optional[str]) -> List[str]:
     its directory). Deleting, moving or overwriting any ancestor of one of them destroys it too."""
     dirs, files, agents_dir = _protected_entries(state_dir)
     roots = [p for p, _ in dirs] + [p for p, _ in files] + [agents_dir]
-    return [os.path.realpath(r) for r in roots]
+    return [_canon(r) for r in roots]
 
 
 def destroys_protected_reason(abs_path: str, state_dir: Optional[str]) -> Optional[str]:
@@ -223,17 +292,33 @@ def destroys_protected_reason(abs_path: str, state_dir: Optional[str]) -> Option
     if what:
         return what
     for root in protected_roots(state_dir):
-        if root != abs_path and under(root, abs_path):
+        if not _same_path(root, abs_path) and under(root, abs_path):
             return f"an ancestor of the protected path {root}"
     return None
 
 
 def outside_root_allowed(abs_path: str, scratchpad: Optional[str]) -> bool:
-    bases = [scratchpad, os.environ.get("TMPDIR"), "/tmp", "/private/tmp", "/private/var/folders",
-             os.path.join(home(), ".claude", "plans")]
+    hp = harness_platform()
+    win = _is_win()
+    bases: List[Optional[str]] = [
+        scratchpad,
+        os.environ.get("TMPDIR"),
+        os.environ.get("TEMP") if win else None,
+        os.environ.get("TMP") if win else None,
+        "/tmp",
+        "/private/tmp",
+        "/private/var/folders",
+        os.path.join(home(), ".claude", "plans"),
+    ]
+    if hp is not None:
+        bases.extend(hp.temp_dirs(force_win32=win))
     for b in bases:
-        if b and under(abs_path, os.path.realpath(b)):
+        if b and under(abs_path, _canon(b)):
             return True
+    mem_base = _canon(os.path.join(home(), ".claude", "projects")).replace("\\", "/")
+    norm_abs = abs_path.replace("\\", "/")
+    if win:
+        return re.match(re.escape(mem_base.lower()) + r"/[^/]+/memory(/|$)", norm_abs.lower()) is not None
     mem = re.escape(os.path.join(home(), ".claude", "projects")) + r"/[^/]+/memory(/|$)"
     return re.match(mem, abs_path) is not None
 
@@ -567,7 +652,7 @@ def segments(tokens: Sequence[Any]) -> List[Segment]:
     if cur.argv or cur.redirects or cur.assignments:
         segs.append(cur)
     for s in segs:
-        while s.argv and os.path.basename(s.argv[0]) in WRAPPERS and len(s.argv) > 1:
+        while s.argv and _norm_cmd(s.argv[0]) in WRAPPERS and len(s.argv) > 1:
             s.wrappers.append(s.argv.pop(0))
             s.wrapper_kinds.append(s.argv_kinds.pop(0))
             while s.argv and (s.argv[0].startswith("-") or "=" in s.argv[0]):
@@ -687,24 +772,30 @@ GLOB_MATCH_LIMIT = 4096
 def _symbolic_protected_matches(abs_pat: str) -> List[str]:
     """Match a glob pattern symbolically against protected_roots(None) and their ancestors so
     patterns like `~/.cl*` or `~/.claude/hoo*` stay blocked under a clean hermetic HOME."""
+    win = _is_win()
     targets: Set[str] = set()
     for root in protected_roots(None):
-        cur = root
-        while cur and cur != "/":
+        cur = root.replace("\\", "/")
+        while cur and cur != "/" and not re.fullmatch(r"[A-Za-z]:/", cur):
             targets.add(cur)
-            parent = os.path.dirname(cur)
+            parent = os.path.dirname(cur).replace("\\", "/")
             if parent == cur:
                 break
             cur = parent
-    norm_pat = os.path.normpath(abs_pat)
+    norm_pat = abs_pat.replace("\\", "/")
+    if not win:
+        norm_pat = os.path.normpath(abs_pat)
+    else:
+        norm_pat = norm_pat.lower()
     pat_parts = norm_pat.split("/")
     hits: List[str] = []
     for tgt in sorted(targets):
+        tgt_cmp = tgt.lower() if win else os.path.normpath(tgt)
         if "**" in norm_pat:
-            if fnmatch.fnmatchcase(tgt, norm_pat):
+            if fnmatch.fnmatchcase(tgt_cmp, norm_pat):
                 hits.append(tgt)
             continue
-        tgt_parts = os.path.normpath(tgt).split("/")
+        tgt_parts = tgt_cmp.split("/")
         if len(tgt_parts) == len(pat_parts) and all(
             fnmatch.fnmatchcase(tp, pp) for tp, pp in zip(tgt_parts, pat_parts)
         ):
@@ -714,14 +805,17 @@ def _symbolic_protected_matches(abs_pat: str) -> List[str]:
 
 def _realpath_glob_prefix(abs_pat: str) -> str:
     """Resolve symlinks (e.g. macOS /var -> /private/var) on the non-glob prefix of abs_pat."""
-    parts = abs_pat.split("/")
+    norm = abs_pat.replace("\\", "/")
+    parts = norm.split("/")
     split_at = len(parts)
     for idx, part in enumerate(parts):
         if any(ch in part for ch in GLOB_CHARS):
             split_at = idx
             break
     prefix = "/".join(parts[:split_at]) or "/"
-    real_prefix = os.path.realpath(prefix)
+    if _is_win() and re.fullmatch(r"[A-Za-z]:", prefix):
+        prefix += "/"
+    real_prefix = _canon(prefix)
     if split_at >= len(parts):
         return real_prefix
     suffix = "/".join(parts[split_at:])
@@ -741,22 +835,23 @@ def _glob_matches(word: str, kinds: str, cwd: str) -> List[str]:
             pat.append(c)
     pattern = "".join(pat)
     sym_pat = None
+    h = home()
     if kinds[:1] == "u" and (pattern == "~" or pattern.startswith("~/")):
-        sym_pat = home() + pattern[1:]
-        pattern = os.path.expanduser("~") + pattern[1:]
+        sym_pat = h + pattern[1:]
+        pattern = h + pattern[1:]
     try:
         matches = list(itertools.islice(glob.iglob(pattern, root_dir=cwd, recursive=True),
                                        GLOB_MATCH_LIMIT))
-    except (OSError, ValueError, re.error):
+    except _GLOB_ERRORS:
         matches = []
     if sym_pat is None:
         exp_home = os.path.expanduser("~")
         if pattern == exp_home or pattern.startswith(exp_home + "/"):
-            sym_pat = home() + pattern[len(exp_home):]
-        elif os.path.isabs(pattern):
+            sym_pat = h + pattern[len(exp_home):]
+        elif _is_abs(pattern):
             sym_pat = pattern
         else:
-            sym_pat = os.path.join(os.path.realpath(cwd), pattern)
+            sym_pat = os.path.join(_canon(cwd), pattern)
     sym_pat = _realpath_glob_prefix(sym_pat)
     sym_matches = _symbolic_protected_matches(sym_pat)
     if not sym_matches:
@@ -771,9 +866,9 @@ def _extglob_candidates(word: str, kinds: str, cwd: str) -> List[str]:
     prefix = word[:first]
     dir_part = prefix[:prefix.rfind("/") + 1] if "/" in prefix else ""
     base = expand(dir_part) if dir_part else "."
-    if not os.path.isabs(base):
+    if not _is_abs(base):
         base = os.path.join(cwd, base)
-    real_base = os.path.realpath(base).rstrip("/")
+    real_base = _canon(base).rstrip("/")
     prefix_s = real_base + "/"
     sym: Set[str] = set()
     for root in protected_roots(None):
@@ -817,10 +912,17 @@ def _installed_paths(name: str) -> Set[str]:
     package, in <claude_dir>/hooks (legacy), and beside $PLAN_ENGINE_CLI / $PLAN_ENGINE_ACK
     (SessionStart env, which the agent cannot change). All of these are protected from writes."""
     dirs = [HOOKS_DIR, os.path.join(claude_dir(), "hooks")]
+    hp = harness_platform()
+    win = _is_win()
     for env_name in ("PLAN_ENGINE_CLI", "PLAN_ENGINE_ACK"):
         env = os.environ.get(env_name)
-        if env and os.path.isabs(env):
-            dirs.append(os.path.dirname(env))
+        if env:
+            if hp is not None and win:
+                env = hp.msys_to_win_path(env, force_win32=True)
+            if _is_abs(env):
+                dirs.append(os.path.dirname(env))
+    if hp is not None and win:
+        return {hp.path_key_str(os.path.join(d, name), force_win32=True) for d in dirs}
     return {os.path.realpath(os.path.join(d, name)) for d in dirs}
 
 
@@ -828,9 +930,14 @@ def _is_installed(word: str, name: str) -> bool:
     """True only if `word` (after ~, $HOME and $PLAN_ENGINE_CLI expansion) is an absolute path whose
     real path is the installed `name`; a word that merely ends with the name is not enough."""
     path = expand(word)
-    if not os.path.isabs(path) or any(c in path for c in "$`*?[\n"):
+    hp = harness_platform()
+    win = _is_win()
+    if hp is not None and win:
+        path = hp.msys_to_win_path(path, force_win32=True)
+    if not _is_abs(path) or any(c in path for c in "$`*?[\n"):
         return False
-    return os.path.realpath(path) in _installed_paths(name)
+    key = hp.path_key_str(path, force_win32=True) if (hp is not None and win) else os.path.realpath(path)
+    return key in _installed_paths(name)
 
 
 def _cli_subcommand(args: List[str]) -> Optional[str]:
@@ -850,18 +957,61 @@ def _cli_subcommand(args: List[str]) -> Optional[str]:
     return None
 
 
+def _strip_exe_no_sep(tok: str) -> Optional[str]:
+    """Lowercase bare command name without `.exe` when tok has no `/` or `\\` path separator."""
+    if not tok or "/" in tok or "\\" in tok:
+        return None
+    low = tok.lower()
+    return low[:-4] if low.endswith(".exe") else low
+
+
+def _is_plan_engine_py_ref(tok: str) -> bool:
+    if tok not in ("$PLAN_ENGINE_PY", "${PLAN_ENGINE_PY}"):
+        return False
+    env_py = os.environ.get("PLAN_ENGINE_PY")
+    if not env_py:
+        return True
+    base = _strip_exe_no_sep(env_py)
+    return base is not None and _PYTHON_RE.fullmatch(base) is not None
+
+
+def _sanctioned_script_offset(argv: Sequence[str]) -> int:
+    """Index in argv where the sanctioned script path sits (2 for py -3, 1 for python/shell, 0 direct)."""
+    if not argv:
+        return 0
+    if _is_plan_engine_py_ref(argv[0]):
+        return 1
+    base = _strip_exe_no_sep(argv[0])
+    if base == "py" and len(argv) >= 2 and _PY_LAUNCHER_VER_RE.fullmatch(argv[1]):
+        return 2
+    if base is not None and (_PYTHON_RE.fullmatch(base) or base in ("bash", "sh", "zsh")):
+        return 1
+    return 0
+
+
 def sanctioned(argv: List[str]) -> Optional[Tuple[str, Optional[str]]]:
     """('cli', subcommand) for ledger-cli.py calls, ('ack', None) for ack-reanchor.sh.
 
-    Only two shapes count: a python interpreter called by name followed DIRECTLY by the installed
-    ledger-cli.py (any interpreter option, e.g. -c, -m, -I, -E, -X, -W, -u, makes it something else),
-    or the installed script invoked directly; likewise bash/sh/zsh directly followed by the installed
-    ack-reanchor.sh, or that script itself. Paths must resolve to the installed files."""
+    Accepts bare interpreter names without path separators:
+      - python[3[.x]][.exe] + installed ledger-cli.py
+      - py[.exe] -3[.x] + installed ledger-cli.py
+      - "$PLAN_ENGINE_PY" / "${PLAN_ENGINE_PY}" + installed ledger-cli.py
+      - bash[.exe] / sh[.exe] / zsh + installed ack-reanchor.sh
+      - Direct installed ledger-cli.py or ack-reanchor.sh.
+    """
     if not argv:
         return None
-    base = argv[0]
     rest = argv[1:]
-    if _PYTHON_RE.fullmatch(base):
+    if _is_plan_engine_py_ref(argv[0]):
+        if rest and _is_installed(rest[0], "ledger-cli.py"):
+            return ("cli", _cli_subcommand(rest[1:]))
+        return None
+    base = _strip_exe_no_sep(argv[0])
+    if base == "py":
+        if len(rest) >= 2 and _PY_LAUNCHER_VER_RE.fullmatch(rest[0]) and _is_installed(rest[1], "ledger-cli.py"):
+            return ("cli", _cli_subcommand(rest[2:]))
+        return None
+    if base is not None and _PYTHON_RE.fullmatch(base):
         if rest and _is_installed(rest[0], "ledger-cli.py"):
             return ("cli", _cli_subcommand(rest[1:]))
         return None
@@ -893,14 +1043,18 @@ def invokes_ledger_cli(argv: List[str], cwd: Optional[str] = None) -> bool:
     quoting, ledger-cli.py by any path, plan_engine in inline code), or a path that resolves (e.g.
     through a symlink) to an installed plan-engine script."""
     installed = _installed_paths("ledger-cli.py") | _installed_paths("ack-reanchor.sh")
+    hp = harness_platform()
+    win = _is_win()
     for w in argv:
         if any(m in w for m in _CLI_MARKERS):
             return True
         if cwd is not None and w and "\0" not in w:
             try:
-                if resolve(w, cwd) in installed:
+                resolved = resolve(w, cwd)
+                key = hp.path_key_str(resolved, force_win32=True) if (hp is not None and win) else resolved
+                if key in installed:
                     return True
-            except (OSError, ValueError):
+            except _PATH_ERRORS:
                 return True
     return False
 
@@ -920,20 +1074,23 @@ def _unknown_flags(argv: Sequence[str], unknown: Optional[Sequence[bool]]) -> Li
 
 def _program_positions(argv: Sequence[str]) -> List[int]:
     """Indices of words that may name the program or script that runs: the command word; after an
-    interpreter or shell (python*, node, perl, ruby, sh/bash/zsh/...) its option words and its first
-    operand, the script (a python -m value too; -c means inline code, no script); after xargs or
-    parallel every later word."""
+    interpreter or shell (python*, py, node, perl, ruby, sh/bash/zsh/...) its option words and its
+    first operand, the script (a python -m value too; -c means inline code, no script); after xargs
+    or parallel every later word."""
     pos = [0]
     i = 0
     while i < len(argv):
-        base = os.path.basename(argv[i])
+        base = _norm_cmd(argv[i])
         if base in _ARGS_FROM_INPUT:
             return pos + list(range(i + 1, len(argv)))
-        python = bool(_PYTHON_RE.fullmatch(base))
+        python = bool(_PYTHON_RE.fullmatch(base)) or base == "py"
         if not (python or base.rstrip("0123456789.") in INTERPRETERS or base in SHELLS):
             i += 1
             continue
         j = i + 1
+        if base == "py" and j < len(argv) and _PY_ANY_LAUNCHER_VER_RE.fullmatch(argv[j]):
+            pos.append(j)
+            j += 1
         while j < len(argv):
             w = argv[j]
             pos.append(j)
@@ -1013,12 +1170,12 @@ def may_record_verdict(argv: List[str], cwd: Optional[str] = None,
         return False
     flags = _unknown_flags(argv, unknown)
     if invokes_ledger_cli(argv, cwd):
-        if os.path.basename(argv[0]) in _ARGS_FROM_INPUT:
+        if _norm_cmd(argv[0]) in _ARGS_FROM_INPUT:
             return True
         return any(flags[i] or _verdict_word(w) for i, w in enumerate(argv))
     programs = [i for i in _program_positions(argv)
                 if flags[i] or any(c in argv[i] for c in _GLOB_LEFT)]
-    if programs and (os.path.basename(argv[0]) in _ARGS_FROM_INPUT or any(
+    if programs and (_norm_cmd(argv[0]) in _ARGS_FROM_INPUT or any(
             flags[j] or _verdict_word(argv[j]) for j in range(programs[0] + 1, len(argv)))):
         return True
     unknowns = [i for i, f in enumerate(flags) if f]
@@ -1070,7 +1227,7 @@ _READONLY_TICKET_SUBS = frozenset({
     "resolve-dir", "status", "detect-baseline", "run-checks", "log-event", "ack-reanchor",
 })
 _EXCLUSIVE_TICKET_SUBS = frozenset({"init", "deactivate", "restore-ledger", "record-verdict"})
-_SAFE_CLI_ARG_VARS = frozenset({"TMPDIR", "HOME", "PWD"})
+_SAFE_CLI_ARG_VARS = frozenset({"TMPDIR", "TEMP", "TMP", "HOME", "PWD"})
 _MUTATING_CLI_SUBS = frozenset(_CLI_SUBCOMMANDS) - _READONLY_TICKET_SUBS
 
 
@@ -1155,7 +1312,14 @@ def _has_split_var(cmd: str) -> bool:
 def _expand_cli_arg(token: str, cwd: str) -> str:
     val = expand(token)
     tmp = os.environ.get("TMPDIR") or "/tmp"
-    for var, repl in (("${PWD}", cwd), ("$PWD", cwd), ("${TMPDIR}", tmp), ("$TMPDIR", tmp)):
+    temp_v = os.environ.get("TEMP") or tmp
+    tmp_v = os.environ.get("TMP") or tmp
+    for var, repl in (
+        ("${PWD}", cwd), ("$PWD", cwd),
+        ("${TMPDIR}", tmp), ("$TMPDIR", tmp),
+        ("${TEMP}", temp_v), ("$TEMP", temp_v),
+        ("${TMP}", tmp_v), ("$TMP", tmp_v),
+    ):
         val = val.replace(var, repl)
     return val
 
@@ -1164,7 +1328,9 @@ def _token_mentions_verify_state(w: str, cwds: Sequence[str], state_dir: Optiona
     cands = [w]
     if "=" in w:
         cands.append(w.split("=", 1)[1])
-    vdir_real = os.path.realpath(os.path.join(claude_dir(), "verify-state"))
+    vdir_real = _canon(os.path.join(claude_dir(), "verify-state"))
+    hp = harness_platform()
+    win = _is_win()
     for raw in cands:
         if not raw:
             continue
@@ -1174,9 +1340,10 @@ def _token_mentions_verify_state(w: str, cwds: Sequence[str], state_dir: Optiona
                 if ".claude/verify-state" in cand.lower() or ".claude/verify-state" in norm.lower():
                     return True
                 if not any(ch in cand for ch in "$`*?[\n"):
+                    cand_exp = hp.msys_to_win_path(cand, force_win32=True) if (hp is not None and win) else cand
                     try:
-                        real = os.path.realpath(cand if os.path.isabs(cand) else os.path.join(c, cand))
-                    except (OSError, ValueError):
+                        real = _canon(cand_exp if _is_abs(cand_exp) else os.path.join(c, cand_exp))
+                    except _PATH_ERRORS:
                         return True
                     if under(real, vdir_real):
                         return True
@@ -1191,7 +1358,13 @@ def _expand_safe_vars_with_kinds(w: str, k: str, cwd: str) -> Tuple[str, str]:
     out_k: List[str] = []
     i, n = 0, len(w)
     tmp = os.environ.get("TMPDIR") or "/tmp"
-    vals = {"HOME": home(), "PWD": cwd, "TMPDIR": tmp}
+    vals = {
+        "HOME": home(),
+        "PWD": cwd,
+        "TMPDIR": tmp,
+        "TEMP": os.environ.get("TEMP") or tmp,
+        "TMP": os.environ.get("TMP") or tmp,
+    }
     while i < n:
         c, q = w[i], kinds[i]
         if c == "$" and q in "udl":
@@ -1348,9 +1521,7 @@ def _canonical_cli_subcmd(sub: Optional[str]) -> Optional[str]:
 
 def _parse_transition_args(argv: Sequence[str]) -> Tuple[Optional[str], Optional[str]]:
     """Return (phase_id, target_status) from a sanctioned transition-phase argv."""
-    idx = 1 if argv else 0
-    if argv and _PYTHON_RE.fullmatch(argv[0]):
-        idx = 2
+    idx = (_sanctioned_script_offset(argv) + 1) if argv else 0
     # Skip --cwd before subcommand and the subcommand word itself.
     while idx < len(argv):
         tok = argv[idx]
@@ -1458,16 +1629,17 @@ def ledger_cli_ticket_info(
 
             kind = sanctioned(seg.argv)
             if kind is not None:
-                script = 1 if (_PYTHON_RE.fullmatch(seg.argv[0])
-                               or seg.argv[0] in ("bash", "sh", "zsh")) else 0
+                script = _sanctioned_script_offset(seg.argv)
+                py_env_ok = _is_plan_engine_py_ref(seg.argv[0])
                 for i, (w, k) in enumerate(zip(seg.argv, seg.argv_kinds)):
-                    if i != script and _has_unsafe_cli_var(w, k):
+                    allow_py_ref = i == 0 and py_env_ok
+                    if i != script and not allow_py_ref and _has_unsafe_cli_var(w, k):
                         return None, None, None
                     if i != script and _cli_token_has_disallowed_tilde(w, k):
                         return None, None, None
                     if _token_mentions_verify_state(w, cur_cwds, state_dir):
                         return None, None, None
-                    if i != script and _cli_glob_hits_verify_state(w, k, cur_cwds, state_dir):
+                    if i != script and not allow_py_ref and _cli_glob_hits_verify_state(w, k, cur_cwds, state_dir):
                         return None, None, None
                 if kind[0] == "cli":
                     sub = _canonical_cli_subcmd(kind[1])
@@ -1490,7 +1662,7 @@ def ledger_cli_ticket_info(
                 if len(seg.argv) > 2:
                     return None, None, None
                 if len(seg.argv) == 1:
-                    h_dir = os.path.realpath(home())
+                    h_dir = _canon(home())
                     if h_dir not in cur_cwds:
                         cur_cwds.append(h_dir)
                 elif len(seg.argv) == 2:
@@ -1506,7 +1678,10 @@ def ledger_cli_ticket_info(
                         exp_cd = _expand_cli_arg(arg, c)
                         if any(ch in exp_cd for ch in "$`*?[{}\n"):
                             return None, None, None
-                        cand_c = os.path.realpath(exp_cd if os.path.isabs(exp_cd) else os.path.join(c, exp_cd))
+                        hp = harness_platform()
+                        if hp is not None and _is_win():
+                            exp_cd = hp.msys_to_win_path(exp_cd, force_win32=True)
+                        cand_c = _canon(exp_cd if _is_abs(exp_cd) else os.path.join(c, exp_cd))
                         if cand_c not in cur_cwds:
                             cur_cwds.append(cand_c)
             else:
@@ -1613,7 +1788,7 @@ def _strip_cli_wrappers(argv: Sequence[str], unk: Sequence[bool]) -> Tuple[List[
     out_a = list(argv)
     out_u = list(unk)
     while out_a and not out_u[0]:
-        base = os.path.basename(out_a[0])
+        base = _norm_cmd(out_a[0])
         if base in WRAPPERS:
             out_a.pop(0)
             out_u.pop(0)
@@ -1682,7 +1857,7 @@ def _cli_args_may_mutate(
 def _is_cli_target_word(w: str, cwds: Sequence[Optional[str]]) -> bool:
     if not w or "\0" in w:
         return False
-    if _is_installed(w, "ledger-cli.py") or os.path.basename(w) == "ledger-cli.py":
+    if _is_installed(w, "ledger-cli.py") or _norm_cmd(w) == "ledger-cli.py":
         return True
     installed = _installed_paths("ledger-cli.py")
     for c in cwds:
@@ -1691,7 +1866,7 @@ def _is_cli_target_word(w: str, cwds: Sequence[Optional[str]]) -> bool:
         try:
             if resolve(w, c) in installed:
                 return True
-        except (OSError, ValueError):
+        except _PATH_ERRORS:
             return True
     return False
 
@@ -1764,8 +1939,9 @@ def _is_direct_readonly_sanctioned_cli(argv: Sequence[str], unk: Sequence[bool])
         return False
     if kind[0] == "ack":
         return True
-    base0 = os.path.basename(argv[0])
-    script = 1 if (_PYTHON_RE.fullmatch(base0) or base0 in SHELLS) else 0
+    script = _sanctioned_script_offset(argv)
+    if any(unk[j] for j in range(min(len(argv), script + 1))):
+        return False
     return not _cli_args_may_mutate(argv[script + 1:], unk[script + 1:], from_input=False)
 
 
@@ -1838,17 +2014,17 @@ def _argv_invokes_mutating_cli(
         return False
     if _is_direct_readonly_sanctioned_cli(argv, unk):
         return False
-    base = os.path.basename(argv[0]) if not unk[0] else ""
+    base = _norm_cmd(argv[0]) if not unk[0] else ""
     pos = _program_positions(argv)
     if base not in DATA_ONLY_CMDS and has_cli_marker and any(
-        not unk[i] and os.path.basename(w) in _ARGS_FROM_INPUT for i, w in enumerate(argv)
+        not unk[i] and _norm_cmd(w) in _ARGS_FROM_INPUT for i, w in enumerate(argv)
     ):
         return True
     if base not in DATA_ONLY_CMDS:
         for i in range(len(argv)):
             if unk[i]:
                 continue
-            name = os.path.basename(argv[i])
+            name = _norm_cmd(argv[i])
             if name == "eval":
                 if all(not u for u in unk[i + 1:]):
                     code = " ".join(argv[i + 1:])
@@ -1880,10 +2056,12 @@ def _argv_invokes_mutating_cli(
                 if saw_unk and has_cli_marker:
                     return True
                 continue
-            is_py = _PYTHON_RE.fullmatch(name) is not None
+            is_py = _PYTHON_RE.fullmatch(name) is not None or name == "py"
             base_no_ver = name.rstrip("0123456789.")
             if is_py:
                 j = i + 1
+                if name == "py" and j < len(argv) and not unk[j] and _PY_ANY_LAUNCHER_VER_RE.fullmatch(argv[j]):
+                    j += 1
                 saw_unk = False
                 first_unk: Optional[int] = None
                 saw_c_or_m = False
@@ -2007,7 +2185,7 @@ def _argv_invokes_mutating_cli(
             continue
         w = argv[idx]
         has_py = any(
-            not unk[j] and _PYTHON_RE.fullmatch(os.path.basename(argv[j])) is not None
+            not unk[j] and (_PYTHON_RE.fullmatch(_norm_cmd(argv[j])) is not None or _norm_cmd(argv[j]) == "py")
             for j in range(idx)
         )
         m_mod: Optional[str] = None
@@ -2078,14 +2256,18 @@ def _mentions_mutating_cli_text(
                 stripped, stripped_unk = _strip_cli_wrappers(argv, unk)
                 if not stripped or _is_direct_readonly_sanctioned_cli(stripped, stripped_unk):
                     continue
-                if not stripped_unk[0] and os.path.basename(stripped[0]) in DATA_ONLY_CMDS:
+                if not stripped_unk[0] and _norm_cmd(stripped[0]) in DATA_ONLY_CMDS:
                     continue
                 argv_non_unk = [w for w, u in zip(argv, unk) if not u]
-                tok_bases = [os.path.basename(w) for w in argv_non_unk]
+                tok_bases = [_norm_cmd(w) for w in argv_non_unk]
                 is_sh = any(tb in SHELLS for tb in tok_bases)
                 is_interp = any(
                     tb not in SHELLS
-                    and (_PYTHON_RE.fullmatch(tb) is not None or tb.rstrip("0123456789.") in INTERPRETERS)
+                    and (
+                        _PYTHON_RE.fullmatch(tb) is not None
+                        or tb == "py"
+                        or tb.rstrip("0123456789.") in INTERPRETERS
+                    )
                     for tb in tok_bases
                 ) or (is_sh and any(_INTERP_WORD_RE.search(w) is not None for w in argv_non_unk))
                 if not (is_sh or is_interp):
@@ -2131,7 +2313,7 @@ def _mentions_mutating_cli_text(
 def mentions_mutating_ledger_cli(cmd: str, cwd: str, state_dir: Optional[str]) -> bool:
     """True if `cmd` invokes `ledger-cli.py` (or `plan_engine`) with a subcommand outside
     `_READONLY_TICKET_SUBS` (including via shell variable aliases or mixed compound commands)."""
-    return _mentions_mutating_cli_text(cmd, [os.path.realpath(cwd)], state_dir, 0)
+    return _mentions_mutating_cli_text(cmd, [_canon(cwd)], state_dir, 0)
 
 
 def sanctioned_command(cmd: str, agent_type: str = "") -> bool:
@@ -2165,10 +2347,10 @@ def sanctioned_command(cmd: str, agent_type: str = "") -> bool:
                 sub = kind[1]
                 if sub is None or _RECORD_VERDICT in sub or _RECORD_VERDICT.startswith(sub):
                     return False
-            script = 1 if (_PYTHON_RE.fullmatch(seg.argv[0])
-                           or seg.argv[0] in ("bash", "sh", "zsh")) else 0
+            script = _sanctioned_script_offset(seg.argv)
+            py_env_ok = _is_plan_engine_py_ref(seg.argv[0])
             for i, (w, k) in enumerate(zip(seg.argv, seg.argv_kinds)):
-                if i != script and any(c in "$`" and q in "udl" for c, q in zip(w, k)):
+                if i != script and not (i == 0 and py_env_ok) and any(c in "$`" and q in "udl" for c, q in zip(w, k)):
                     return False
             for (op, target), k in zip(seg.redirects, seg.redirect_kinds):
                 if not target or any(c in "$`" and q in "udl" for c, q in zip(target, k)):
@@ -2408,15 +2590,18 @@ def _operand_paths(word: str, kinds: str, env: Env,
         return None
     known = [c for c in cwds if c is not None]
     paths: List[str] = []
+    hp = harness_platform()
+    win = _is_win()
     try:
         for w in words:
-            if os.path.isabs(w):
-                paths.append(os.path.realpath(w))
+            w_exp = hp.msys_to_win_path(w, force_win32=True) if (hp is not None and win) else w
+            if _is_abs(w_exp):
+                paths.append(_canon(w_exp))
             elif None in cwds:
                 return None
             else:
-                paths.extend(os.path.realpath(os.path.join(c, w)) for c in known)
-    except (OSError, ValueError):
+                paths.extend(_canon(os.path.join(c, w_exp)) for c in known)
+    except _PATH_ERRORS:
         return None
     return paths
 
@@ -2442,6 +2627,10 @@ def _shell_env(segs: Sequence[Segment], cwds: Sequence[Optional[str]]) -> Env:
     base.setdefault("HOME", [home()])
     base.setdefault("PLAN_ENGINE_CLI", [expand("$PLAN_ENGINE_CLI")])
     base.setdefault("PLAN_ENGINE_ACK", [expand("$PLAN_ENGINE_ACK")])
+    base.setdefault(
+        "PLAN_ENGINE_PY",
+        [os.environ.get("PLAN_ENGINE_PY") or ("python" if _is_win() else "python3")],
+    )
     base["PWD"] = None if None in cwds else [c for c in cwds if c is not None]
     assigned: Dict[str, Optional[Set[str]]] = {}
 
@@ -2477,7 +2666,7 @@ def _shell_env(segs: Sequence[Segment], cwds: Sequence[Optional[str]]) -> Env:
                 bind_word(a, ak or "u" * len(a), env)
             if not seg.argv:
                 continue
-            w0, b0 = seg.argv[0], os.path.basename(seg.argv[0])
+            w0, b0 = seg.argv[0], _norm_cmd(seg.argv[0])
             if w0 == "for" and _unquoted(seg.argv_kinds[0]) and len(seg.argv) > 1:
                 if len(seg.argv) > 2 and seg.argv[2] == "in":
                     vals: Optional[List[str]] = []
@@ -2505,7 +2694,9 @@ def _shell_env(segs: Sequence[Segment], cwds: Sequence[Optional[str]]) -> Env:
                                     bind(tgt_base, None)
                                 else:
                                     for existing_name in list(assigned) + list(env):
-                                        if existing_name in ("HOME", "PWD", "PLAN_ENGINE_CLI", "PLAN_ENGINE_ACK"):
+                                        if existing_name in (
+                                            "HOME", "PWD", "PLAN_ENGINE_CLI", "PLAN_ENGINE_ACK", "PLAN_ENGINE_PY"
+                                        ):
                                             continue
                                         bind(existing_name, None)
                             i_arg += 2
@@ -2516,7 +2707,9 @@ def _shell_env(segs: Sequence[Segment], cwds: Sequence[Optional[str]]) -> Env:
                                 bind(tgt_base, None)
                             else:
                                 for existing_name in list(assigned) + list(env):
-                                    if existing_name in ("HOME", "PWD", "PLAN_ENGINE_CLI", "PLAN_ENGINE_ACK"):
+                                    if existing_name in (
+                                        "HOME", "PWD", "PLAN_ENGINE_CLI", "PLAN_ENGINE_ACK", "PLAN_ENGINE_PY"
+                                    ):
                                         continue
                                     bind(existing_name, None)
                             i_arg += 1
@@ -2550,7 +2743,7 @@ def _cd_candidates(segs: Sequence[Segment], cwds: Sequence[Optional[str]],
     for seg in segs:
         if not seg.argv:
             continue
-        b0 = os.path.basename(seg.argv[0])
+        b0 = _norm_cmd(seg.argv[0])
         args = list(zip(seg.argv[1:], seg.argv_kinds[1:]))
         if b0 not in ("cd", "pushd", "chdir"):
             # zsh AUTO_CD: a lone word naming a directory changes to it.
@@ -2566,7 +2759,7 @@ def _cd_candidates(segs: Sequence[Segment], cwds: Sequence[Optional[str]],
             args.pop(0)
         if not args:
             if b0 != "pushd":
-                add(os.path.realpath(home()))
+                add(_canon(home()))
             continue
         if len(args) > 1:
             add(None)   # zsh `cd old new`
@@ -2575,32 +2768,40 @@ def _cd_candidates(segs: Sequence[Segment], cwds: Sequence[Optional[str]],
         if strs is None:
             add(None)
             continue
+        hp = harness_platform()
+        win = _is_win()
         for v in strs:
+            v_exp = hp.msys_to_win_path(v, force_win32=True) if (hp is not None and win) else v
             if v == "-" or re.fullmatch(r"[+-]\d+", v):
                 add(None)
-            elif os.path.isabs(v):
-                add(os.path.realpath(v))
+            elif _is_abs(v_exp):
+                add(_canon(v_exp))
             elif os.environ.get("CDPATH") and not v.startswith(("./", "../")) and v not in (".", ".."):
                 add(None)
             else:
                 for c in [c for c in out if c is not None]:
-                    add(os.path.realpath(os.path.join(c, v)))
+                    add(_canon(os.path.join(c, v_exp)))
     return out
 
 
 def _mentions_protected(token: str, cwd: str, state_dir: Optional[str]) -> bool:
     low = token.lower()
-    norm_low = os.path.normpath(token).replace("\\", "/").lower() if token else ""
+    norm_low = token.replace("\\", "/").lower() if token else ""
     if any(m in token for m in STATE_FILE_MARKERS) or any(
         m in low or m in norm_low for m in STATE_FILE_MARKERS
     ):
         return True
     exp = expand(token)
-    norm_exp = os.path.normpath(exp).replace("\\", "/").lower() if exp else ""
+    norm_exp = exp.replace("\\", "/").lower() if exp else ""
     if ".claude/verify-state" in norm_exp:
         return True
-    if state_dir and os.path.realpath(state_dir) in exp:
-        return True
+    if state_dir:
+        s_canon = _canon(state_dir).replace("\\", "/")
+        if _is_win():
+            if s_canon.lower() in norm_exp:
+                return True
+        elif s_canon in exp:
+            return True
     if token.startswith("-"):
         return False
     return protected_reason(resolve(token, cwd), state_dir) is not None
@@ -2627,7 +2828,7 @@ def ifs_may_change(cmd: str) -> bool:
 
 def check_bash(cmd: str, cwd: str, state_dir: Optional[str], agent_type: str,
                scope: Optional[Tuple[str, Sequence[str], Optional[str]]] = None) -> Optional[str]:
-    return _check_bash_text(cmd, [os.path.realpath(cwd)], state_dir, agent_type, 0,
+    return _check_bash_text(cmd, [_canon(cwd)], state_dir, agent_type, 0,
                             ifs_may_change(cmd), scope=scope)
 
 
@@ -2727,7 +2928,7 @@ def _strip_word_wrappers(seq: List[Word]) -> List[Word]:
     and NAME=VALUE words, like segments() but on expanded words. A word whose value can't be known
     stops the stripping, so it becomes the command word (and is refused there)."""
     seq = list(seq)
-    while len(seq) > 1 and _resolved(seq[0]) and os.path.basename(seq[0].value) in WRAPPERS:
+    while len(seq) > 1 and _resolved(seq[0]) and _norm_cmd(seq[0].value) in WRAPPERS:
         seq.pop(0)
         while seq:
             w = seq[0]
@@ -2743,13 +2944,16 @@ def _word_paths(w: Word, cwds: Sequence[Optional[str]]) -> Optional[List[str]]:
     """Real paths an expanded operand may name, or None if unknown."""
     if not w.known:
         return None
+    hp = harness_platform()
+    win = _is_win()
+    val = hp.msys_to_win_path(w.value, force_win32=True) if (hp is not None and win) else w.value
     try:
-        if os.path.isabs(w.value):
-            return [os.path.realpath(w.value)]
+        if _is_abs(val):
+            return [_canon(val)]
         if None in cwds:
             return None
-        return [os.path.realpath(os.path.join(c, w.value)) for c in cwds if c is not None]
-    except (OSError, ValueError):
+        return [_canon(os.path.join(c, val)) for c in cwds if c is not None]
+    except _PATH_ERRORS:
         return None
 
 
@@ -2799,12 +3003,22 @@ Scope = Tuple[str, Sequence[str], Optional[str]]
 
 def _scope_violation(abs_path: str, scope: Scope) -> Optional[str]:
     """Return a scope-lock error reason if real path `abs_path` is outside `scope`, else None."""
-    if abs_path == "/dev/null":
+    if abs_path == "/dev/null" or (_is_win() and abs_path.lower() == "nul"):
         return None
     root, allowed, scratchpad = scope
-    real_root = os.path.realpath(root)
+    real_root = _canon(root)
     if under(abs_path, real_root):
-        rel = os.path.relpath(abs_path, real_root).replace(os.sep, "/")
+        norm_abs = abs_path.replace("\\", "/")
+        norm_root = real_root.replace("\\", "/").rstrip("/")
+        if _is_win():
+            if norm_abs.casefold() == norm_root.casefold():
+                rel = "."
+            elif norm_abs.casefold().startswith(norm_root.casefold() + "/"):
+                rel = norm_abs[len(norm_root) + 1:]
+            else:
+                rel = os.path.relpath(norm_abs, norm_root).replace("\\", "/")
+        else:
+            rel = os.path.relpath(abs_path, real_root).replace(os.sep, "/")
         if rel == "." or not path_allowed(rel, allowed):
             return f"'{rel}' is outside allowed_paths {list(allowed)}"
         return None
@@ -2832,17 +3046,20 @@ def _check_target_words(cmd_name: str, targets: Sequence[Word],
 def _check_scope_paths(cmd_name: str, paths_raw: Sequence[str],
                        base_cwds: Sequence[Optional[str]], scope: Scope) -> Optional[str]:
     known = [c for c in base_cwds if c is not None]
+    hp = harness_platform()
+    win = _is_win()
     if not known or None in base_cwds:
-        if any(not os.path.isabs(p) for p in paths_raw):
+        if any(not _is_abs(hp.msys_to_win_path(p, force_win32=True) if (hp is not None and win) else p) for p in paths_raw):
             return f"scope lock: '{cmd_name}' runs in an unknown working directory; cannot verify targets."
     for p in paths_raw:
-        if p == "/dev/null":
+        if p == "/dev/null" or (win and p.lower() == "nul"):
             continue
+        p_exp = hp.msys_to_win_path(p, force_win32=True) if (hp is not None and win) else p
         try:
-            cands = [os.path.realpath(p)] if os.path.isabs(p) else [
-                os.path.realpath(os.path.join(c, p)) for c in known
+            cands = [_canon(p_exp)] if _is_abs(p_exp) else [
+                _canon(os.path.join(c, p_exp)) for c in known
             ]
-        except (OSError, ValueError):
+        except _PATH_ERRORS:
             return f"scope lock: '{cmd_name}' target '{p}' is invalid."
         for cand in cands:
             sv = _scope_violation(cand, scope)
@@ -2992,11 +3209,12 @@ def _tar_scope_problem(rest: List[Word], cwds: Sequence[Optional[str]],
     if arch_paths is None:
         return f"scope lock: 'tar' archive '{archive_word.raw}' can't be resolved."
     import tarfile
+    tar_errors = (OSError, tarfile.TarError)
     for ap in arch_paths:
         try:
             with tarfile.open(ap, "r:*") as tf:
                 members = tf.getmembers()
-        except (OSError, tarfile.TarError):
+        except tar_errors:
             return f"scope lock: 'tar' archive '{ap}' cannot be opened to verify allowed_paths."
         if len(members) > 2000:
             return f"scope lock: 'tar' archive '{ap}' has too many entries ({len(members)}) to verify."
@@ -3005,7 +3223,7 @@ def _tar_scope_problem(rest: List[Word], cwds: Sequence[Optional[str]],
             if c is None:
                 return "scope lock: 'tar' extraction runs in an unknown working directory."
             for nm in names:
-                real_m = os.path.realpath(os.path.join(c, nm))
+                real_m = _canon(os.path.join(c, nm))
                 what = destroys_protected_reason(real_m, state_dir)
                 if what:
                     return f"'tar' would extract over '{real_m}' ({what})."
@@ -3332,7 +3550,7 @@ def _launched_cmds(seq: List[Word], depth: int = 0) -> List[List[Word]]:
     seq = _strip_word_wrappers(seq)
     if not seq or not seq[0].known:
         return []
-    b0 = os.path.basename(seq[0].value)
+    b0 = _norm_cmd(seq[0].value)
     if b0 in ("timeout", "gtimeout"):
         rest = _skip_launcher_opts(seq[1:], "ks", frozenset({"--kill-after", "--signal"}))
         return _launched_cmds(rest[1:], depth + 1) if len(rest) > 1 else []
@@ -3481,11 +3699,12 @@ def _unzip_scope_problem(
                 if extract_cwds is None:
                     return "scope lock: 'unzip -d' target directory can't be resolved."
                 import zipfile
+                zip_errors = (OSError, zipfile.BadZipFile)
                 for ap in existing:
                     try:
                         with zipfile.ZipFile(ap, "r") as zf:
                             names = zf.namelist()
-                    except (OSError, zipfile.BadZipFile):
+                    except zip_errors:
                         return f"scope lock: 'unzip' archive '{ap}' cannot be opened to verify allowed_paths."
                     if len(names) > 2000:
                         return f"scope lock: 'unzip' archive '{ap}' has too many entries ({len(names)}) to verify."
@@ -3493,7 +3712,7 @@ def _unzip_scope_problem(
                         if c is None:
                             return "scope lock: 'unzip' extraction runs in an unknown working directory."
                         for nm in names:
-                            real_m = os.path.realpath(os.path.join(c, nm))
+                            real_m = _canon(os.path.join(c, nm))
                             what = destroys_protected_reason(real_m, state_dir)
                             if what:
                                 return f"'unzip' would extract over '{real_m}' ({what})."
@@ -3721,7 +3940,7 @@ def _curl_scope_problem(
         if out_dir is not None:
             resolved_targets: List[Word] = []
             for t in non_stdout:
-                if t.known and not os.path.isabs(t.value):
+                if t.known and not _is_abs(t.value):
                     resolved_targets.append(t._replace(value=os.path.join(out_dir.value, t.value)))
                 else:
                     resolved_targets.append(t)
@@ -3822,7 +4041,7 @@ def _bash_scope_problem(seg: Segment, seq: List[Word], cwds: Sequence[Optional[s
     """Enforce active-phase allowed_paths on non-git Bash commands when scope lock is active."""
     if not seq or not seq[0].known:
         return None
-    b0 = os.path.basename(seq[0].value)
+    b0 = _norm_cmd(seq[0].value)
     if b0 in DATA_ONLY_CMDS or b0 == "git":
         return None
     if b0 == "find" and any(w.known and w.value == "-delete" for w in seq[1:]):
@@ -3833,7 +4052,7 @@ def _bash_scope_problem(seg: Segment, seq: List[Word], cwds: Sequence[Optional[s
     for cmd_seq in _launched_cmds(seq):
         if not cmd_seq or not cmd_seq[0].known:
             continue
-        name = os.path.basename(cmd_seq[0].value)
+        name = _norm_cmd(cmd_seq[0].value)
         if name in DATA_ONLY_CMDS or name == "git":
             continue
         rest = cmd_seq[1:]
@@ -3998,7 +4217,7 @@ def _check_cli_authority(argv: List[str], cwds: Sequence[Optional[str]]) -> Opti
                 try:
                     with open(pfile, encoding="utf-8") as fh:
                         ops = json.load(fh)
-                except (OSError, ValueError):
+                except _JSON_ERRORS:
                     return ("log-adr with --patch could not be verified at PreToolUse; weakening "
                             "ops require a verified AskUserQuestion answer (do not pass --unverified-verbatim).")
                 if isinstance(ops, list) and any(
@@ -4052,6 +4271,8 @@ def _check_bash_toks(toks: List[Tok], cwds: List[Optional[str]], state_dir: Opti
         for (op, raw_target), tk in zip(seg.redirects, seg.redirect_kinds):
             if ">" not in op or not raw_target or raw_target.isdigit() or raw_target == "-":
                 continue
+            if raw_target == "/dev/null" or (_is_win() and raw_target.lower() == "nul"):
+                continue
             # zsh MULTIOS writes to every word a brace/glob target expands to.
             targets = _word_strings(raw_target, tk, env, cwds)
             for target in targets if targets is not None else [raw_target]:
@@ -4073,7 +4294,7 @@ def _check_bash_toks(toks: List[Tok], cwds: List[Optional[str]], state_dir: Opti
         if not seq:
             continue
         argv = [w.value for w in seq]
-        base = os.path.basename(argv[0])
+        base = _norm_cmd(argv[0])
         if not _resolved(seq[0]):
             return (f"the command word '{seq[0].raw}' can't be resolved to one literal command (an "
                     "unknown variable, a substitution, or a variable with several values), so the "
@@ -4102,7 +4323,7 @@ def _check_bash_toks(toks: List[Tok], cwds: List[Optional[str]], state_dir: Opti
         if base not in DATA_ONLY_CMDS:
             # git run by another program (xargs, timeout, nice -n 5, find -exec, ...).
             for i in range(1, len(argv)):
-                if os.path.basename(argv[i]) == "git" and _resolved(seq[i]):
+                if _norm_cmd(argv[i]) == "git" and _resolved(seq[i]):
                     reason = (_check_git(argv[i:], cwd, state_dir, scope=scope,
                                          redirects=seg.redirects, redirect_kinds=seg.redirect_kinds,
                                          env=env, cwds=cwds)
@@ -4118,7 +4339,7 @@ def _check_bash_toks(toks: List[Tok], cwds: List[Optional[str]], state_dir: Opti
         if base == "find" and FIND_DANGER & set(argv) \
                 and any(_mentions_protected_any(a, known, state_dir) for a in args):
             return "find -delete/-exec on a protected path."
-        if base.rstrip("0123456789.") in INTERPRETERS and any(t in ("-c", "-e") for t in argv):
+        if (base == "py" or base.rstrip("0123456789.") in INTERPRETERS) and any(t in ("-c", "-e") for t in argv):
             if any(_mentions_protected_any(t, known, state_dir) for t in argv[1:] if len(t) > 3) \
                     or any(m in " ".join(argv) for m in STATE_FILE_MARKERS):
                 return (f"inline {base} code touching a protected plan-engine/Claude path. To read "
@@ -4134,11 +4355,11 @@ def _destructive_problem(seq: List[Word], cwds: Sequence[Optional[str]],
     or if a delete/move operand can't be evaluated."""
     if not seq:
         return None
-    b0 = os.path.basename(seq[0].value)
+    b0 = _norm_cmd(seq[0].value)
     if b0 in DATA_ONLY_CMDS or b0 == "git":
         return None
     for i, w in enumerate(seq):
-        name = os.path.basename(w.value)
+        name = _norm_cmd(w.value)
         if not w.known or (name not in WRITE_CMDS and name != "find"):
             continue
         rest = seq[i + 1:]
@@ -4174,7 +4395,7 @@ def _destructive_problem(seq: List[Word], cwds: Sequence[Optional[str]],
                     continue
                 ops.append(x)
             strict, ancestors = name in REMOVE_CMDS, name in ANCESTOR_CMDS
-            if strict and any(os.path.basename(x.value) in _ARGS_FROM_INPUT for x in seq[:i]):
+            if strict and any(_norm_cmd(x.value) in _ARGS_FROM_INPUT for x in seq[:i]):
                 return (f"'{name}' run by xargs/parallel takes its operands from input, which the guard "
                         "can't see; a delete or move of a protected path or an ancestor of one must be "
                         "blocked. Use find ... -delete or list the paths.")
@@ -4201,7 +4422,7 @@ def _unknown_command_problem(seq: List[Word], cwds: Sequence[Optional[str]],
     arguments (xargs "$R" ..., timeout 9 $(...) ..., find -exec "$R" ...), may itself be a command.
     Refuse if what follows it is something a destructive or git command would act on dangerously:
     a protected path or an ancestor of one, or a hook-skip option."""
-    if not seq or os.path.basename(seq[0].value) in DATA_ONLY_CMDS:
+    if not seq or _norm_cmd(seq[0].value) in DATA_ONLY_CMDS:
         return None
     for i, w in enumerate(seq[1:], 1):
         if w.known:
@@ -4225,15 +4446,304 @@ def _unknown_command_problem(seq: List[Word], cwds: Sequence[Optional[str]],
     return None
 
 
+_OPAQUE_WIN_WRAPPERS = frozenset({"cmd", "powershell", "pwsh", "wsl", "cscript", "wscript"})
+_WIN_WRITE_VERBS = frozenset({
+    "del", "erase", "rd", "rmdir", "move", "copy", "ren", "rename", "mkdir", "md",
+    "remove-item", "ri", "set-content", "sc", "add-content", "ac", "out-file",
+    "new-item", "ni", "copy-item", "cpi", "move-item", "mi", "clear-content", "clc",
+    "rename-item", "rni",
+})
+_WIN_PROTECTED_MARKERS = STATE_FILE_MARKERS + (
+    ".claude/verify-state", ".git/hooks", ".git/config", "core.hookspath", "--no-verify",
+)
+
+
+def _split_ps_opt(tok: str) -> Optional[Tuple[str, Optional[str]]]:
+    if not tok or tok[0] not in ("-", "/"):
+        return None
+    body = tok[1:]
+    if ":" in body:
+        opt, val = body.split(":", 1)
+        return opt.lower(), val
+    return body.lower(), None
+
+
+def _is_ps_encoded_opt(tok: str) -> bool:
+    parsed = _split_ps_opt(tok)
+    if parsed is None:
+        return False
+    low = parsed[0]
+    return low in ("e", "ec", "ea") or (
+        len(low) >= 2 and ("encodedcommand".startswith(low) or "encodedarguments".startswith(low))
+    )
+
+
+def _is_ps_command_opt(tok: str) -> bool:
+    parsed = _split_ps_opt(tok)
+    if parsed is None:
+        return False
+    low = parsed[0]
+    return low == "c" or (len(low) >= 2 and "command".startswith(low))
+
+
+def _is_ps_file_opt(tok: str) -> bool:
+    parsed = _split_ps_opt(tok)
+    if parsed is None:
+        return False
+    low = parsed[0]
+    return low == "f" or (len(low) >= 2 and "file".startswith(low))
+
+
+_PS_ZERO_ARG_EXACT = frozenset(("h", "?", "help", "l", "s", "sshs", "mta", "sta", "noni"))
+_PS_ZERO_ARG_PREFIX3 = ("noexit", "nologo", "noprofile", "noninteractive", "interactive", "login")
+_PS_ONE_ARG_EXACT = frozenset(("ep", "w", "wd", "of", "if", "v"))
+_PS_ONE_ARG_PREFIX2 = (
+    "executionpolicy", "windowstyle", "workingdirectory", "outputformat",
+    "version", "settingsfile", "custompipename", "psconsolefile",
+)
+_PS_ONE_ARG_PREFIX3 = ("inputformat", "configurationname", "configurationfile")
+
+
+def _is_ps_zero_arg_opt(opt: str) -> bool:
+    if opt in _PS_ZERO_ARG_EXACT:
+        return True
+    return len(opt) >= 3 and any(p.startswith(opt) for p in _PS_ZERO_ARG_PREFIX3)
+
+
+def _is_ps_one_arg_opt(opt: str) -> bool:
+    if opt in _PS_ONE_ARG_EXACT:
+        return True
+    if len(opt) >= 2 and any(p.startswith(opt) for p in _PS_ONE_ARG_PREFIX2):
+        return True
+    return len(opt) >= 3 and any(p.startswith(opt) for p in _PS_ONE_ARG_PREFIX3)
+
+
+def _win_shell_payload_problem(
+    shell_name: str,
+    code: str,
+    cwds: List[Optional[str]],
+    state_dir: Optional[str],
+    agent_type: str,
+    depth: int,
+    ifs: bool,
+    scope: Optional[Scope],
+) -> Optional[str]:
+    norm_code = code.replace("\\", "/")
+    low_code = norm_code.lower()
+    for m in _WIN_PROTECTED_MARKERS:
+        if m in low_code:
+            return f"in '{shell_name}' code: references protected marker '{m}'."
+    known = [c for c in cwds if c is not None]
+    try:
+        tokens = shlex.split(norm_code)
+    except ValueError:
+        tokens = norm_code.split()
+    has_win_write = False
+    for tok in tokens:
+        clean_tok = tok.strip("\"'")
+        if clean_tok.lower() in _WIN_WRITE_VERBS:
+            has_win_write = True
+        if clean_tok and not clean_tok.startswith("-") and not (clean_tok.startswith("/") and len(clean_tok) <= 3):
+            if any(_mentions_protected(clean_tok, c, state_dir) for c in known):
+                return f"in '{shell_name}' code: '{clean_tok}' targets a protected path."
+            for c in known:
+                try:
+                    resolved = resolve(clean_tok, c)
+                except _PATH_ERRORS:
+                    resolved = ""
+                if resolved:
+                    what = destroys_protected_reason(resolved, state_dir)
+                    if what and has_win_write:
+                        return f"in '{shell_name}' code: '{resolved}' ({what})."
+    if scope is not None and (has_win_write or ">" in norm_code):
+        return (
+            f"scope lock: '{shell_name}' executes a write/redirection whose targets cannot be "
+            "verified against allowed_paths."
+        )
+    if depth >= CHECK_BASH_MAX_DEPTH:
+        return (
+            f"shell code nested more than {CHECK_BASH_MAX_DEPTH} levels deep ({shell_name}) "
+            "can't be checked; run the command directly."
+        )
+    reason = _check_bash_text(norm_code, cwds, state_dir, agent_type, depth + 1, ifs, scope=scope)
+    if reason:
+        return f"in the code run by '{shell_name}': {reason}"
+    return None
+
+
+def _opaque_win_shell_problem(
+    name: str,
+    args: Sequence[Word],
+    cwds: List[Optional[str]],
+    state_dir: Optional[str],
+    agent_type: str,
+    depth: int,
+    ifs: bool,
+    scope: Optional[Scope],
+) -> Optional[str]:
+    known = [c for c in cwds if c is not None]
+    if name in ("cscript", "wscript", "wsl"):
+        if scope is not None:
+            return f"scope lock: '{name}' is an opaque Windows wrapper whose targets cannot be verified."
+        for w in args:
+            if w.known:
+                norm_v = w.value.replace("\\", "/")
+                if any(m in norm_v.lower() for m in _WIN_PROTECTED_MARKERS):
+                    return f"'{name}' argument '{w.value}' references a protected path."
+                if any(_mentions_protected(norm_v, c, state_dir) for c in known):
+                    return f"'{name}' argument '{w.value}' targets a protected path."
+        return None
+    if name == "cmd":
+        saw_c = False
+        code_parts: List[str] = []
+        unk_code = False
+        for w in args:
+            if not w.known:
+                unk_code = True
+                continue
+            norm_w = w.value[1:] if w.value.startswith("//") else w.value
+            low = norm_w.lower()
+            if not saw_c:
+                if low == "/k":
+                    if scope is not None:
+                        return "scope lock: 'cmd /k' is an opaque Windows wrapper whose commands cannot be verified."
+                    continue
+                if low == "/c":
+                    saw_c = True
+                    continue
+                if low.startswith("/c") and len(norm_w) > 2:
+                    saw_c = True
+                    code_parts.append(norm_w[2:])
+                    continue
+                if low.startswith("/k") and len(norm_w) > 2:
+                    if scope is not None:
+                        return "scope lock: 'cmd /k' is an opaque Windows wrapper whose commands cannot be verified."
+                    code_parts.append(norm_w[2:])
+                    continue
+                if low.startswith("/"):
+                    continue
+                if scope is not None:
+                    return "scope lock: 'cmd' without '/c' is an opaque Windows wrapper."
+                code_parts.append(w.value)
+            else:
+                code_parts.append(w.value)
+        if not saw_c and scope is not None:
+            return "scope lock: 'cmd' without '/c' is an opaque Windows wrapper."
+        if unk_code and scope is not None:
+            return "scope lock: 'cmd' code cannot be resolved to verify allowed_paths."
+        if code_parts:
+            return _win_shell_payload_problem(
+                name, " ".join(code_parts), cwds, state_dir, agent_type, depth, ifs, scope
+            )
+        return None
+    # powershell / pwsh
+    saw_enc = False
+    saw_file = False
+    file_vals: List[str] = []
+    cmd_parts: List[str] = []
+    unk_cmd = False
+    unk_opt: Optional[str] = None
+    j = 0
+    while j < len(args):
+        w = args[j]
+        if not w.known:
+            unk_cmd = True
+            j += 1
+            continue
+        v = w.value
+        if v in ("--", "--%"):
+            if j + 1 < len(args):
+                if not saw_file:
+                    cmd_parts.extend(x.value for x in args[j + 1:] if x.known)
+                    if any(not x.known for x in args[j + 1:]):
+                        unk_cmd = True
+            if scope is not None and v == "--%":
+                unk_opt = v
+            break
+        parsed = _split_ps_opt(v)
+        if parsed is not None:
+            opt, colon_val = parsed
+            if _is_ps_encoded_opt(v):
+                saw_enc = True
+                j += 1 if colon_val is not None else 2
+                continue
+            if _is_ps_file_opt(v):
+                saw_file = True
+                if colon_val is not None:
+                    file_vals.append(colon_val)
+                    j += 1
+                else:
+                    if j + 1 < len(args) and args[j + 1].known:
+                        file_vals.append(args[j + 1].value)
+                    j += 2
+                continue
+            if _is_ps_command_opt(v):
+                if colon_val is not None:
+                    if colon_val:
+                        cmd_parts.append(colon_val)
+                    cmd_parts.extend(x.value for x in args[j + 1:] if x.known)
+                    if any(not x.known for x in args[j + 1:]):
+                        unk_cmd = True
+                elif j + 1 < len(args):
+                    if not args[j + 1].known:
+                        unk_cmd = True
+                    else:
+                        cmd_parts.extend(x.value for x in args[j + 1:] if x.known)
+                        if any(not x.known for x in args[j + 1:]):
+                            unk_cmd = True
+                break
+            if _is_ps_zero_arg_opt(opt):
+                j += 1
+                continue
+            if _is_ps_one_arg_opt(opt):
+                if colon_val is None and j + 1 < len(args) and not args[j + 1].known:
+                    unk_cmd = True
+                j += 1 if colon_val is not None else 2
+                continue
+            unk_opt = v
+            j += 1
+            continue
+        cmd_parts.extend(x.value for x in args[j:] if x.known)
+        if any(not x.known for x in args[j:]):
+            unk_cmd = True
+        break
+    if saw_enc and scope is not None:
+        return f"scope lock: '{name}' with -EncodedCommand/-enc cannot be verified against allowed_paths."
+    if saw_file and scope is not None:
+        return f"scope lock: '{name}' with -File cannot be verified against allowed_paths."
+    if unk_opt is not None and scope is not None:
+        return f"scope lock: '{name}' option '{unk_opt}' cannot be safely parsed to verify allowed_paths."
+    if unk_cmd and scope is not None:
+        return f"scope lock: '{name}' command cannot be resolved to verify allowed_paths."
+    for fv in file_vals:
+        norm_fv = fv.replace("\\", "/")
+        if any(m in norm_fv.lower() for m in _WIN_PROTECTED_MARKERS):
+            return f"'{name}' -File target '{fv}' references a protected path."
+        if any(_mentions_protected(norm_fv, c, state_dir) for c in known):
+            return f"'{name}' -File target '{fv}' targets a protected path."
+    if cmd_parts:
+        return _win_shell_payload_problem(
+            name, " ".join(cmd_parts), cwds, state_dir, agent_type, depth, ifs, scope
+        )
+    return None
+
+
 def _nested_shell_problem(seq: List[Word], cwds: List[Optional[str]], state_dir: Optional[str],
                           agent_type: str, depth: int, ifs: bool = False,
                           scope: Optional[Scope] = None) -> Optional[str]:
     """check_bash on the code of `sh/bash/zsh ... -c CODE` and `eval WORDS` anywhere in the expanded
     command (`xargs sh -c`, `find -exec bash -c` included). Code the guard can't know is refused."""
-    if not seq or os.path.basename(seq[0].value) in DATA_ONLY_CMDS:
+    if not seq or _norm_cmd(seq[0].value) in DATA_ONLY_CMDS:
         return None
     for i, w in enumerate(seq):
-        name = os.path.basename(w.value) if w.known else ""
+        name = _norm_cmd(w.value) if w.known else ""
+        if name in _OPAQUE_WIN_WRAPPERS:
+            reason = _opaque_win_shell_problem(
+                name, seq[i + 1:], cwds, state_dir, agent_type, depth, ifs, scope
+            )
+            if reason:
+                return reason
+            continue
         code: Optional[str] = None
         unknown = False
         if name == "eval":
@@ -4310,10 +4820,10 @@ def _git_effective_cwds(opts: List[Tuple[str, Optional[str]]], cwd: str,
         elif t.startswith("-C") and len(t) > 2:
             dir_val = t[2:]
         if dir_val is not None:
-            if os.path.isabs(dir_val):
-                base = [os.path.realpath(dir_val)]
+            if _is_abs(dir_val):
+                base = [_canon(dir_val)]
             else:
-                base = [None if c is None else os.path.realpath(os.path.join(c, dir_val)) for c in base]
+                base = [None if c is None else _canon(os.path.join(c, dir_val)) for c in base]
     return base
 
 
@@ -4395,7 +4905,7 @@ def _check_git_scope(opts: List[Tuple[str, Optional[str]]], sub: Optional[str], 
                 continue
             operands.append(t)
         known_cwds = [c for c in git_cwds if c is not None]
-        path_hits = [op for op in operands if os.path.isabs(op)
+        path_hits = [op for op in operands if _is_abs(op)
                      or any(os.path.lexists(os.path.join(c, op)) for c in known_cwds)]
         if path_hits:
             return _check_scope_paths("git checkout", path_hits, git_cwds, scope)
@@ -4442,8 +4952,8 @@ def _check_git_scope(opts: List[Tuple[str, Optional[str]]], sub: Optional[str], 
         opts_done = False
         for t in args:
             if skip == "dir":
-                eff_cwds = [os.path.realpath(t) if os.path.isabs(t) else (
-                    None if c is None else os.path.realpath(os.path.join(c, t))) for c in git_cwds]
+                eff_cwds = [_canon(t) if _is_abs(t) else (
+                    None if c is None else _canon(os.path.join(c, t))) for c in git_cwds]
                 skip = None
                 continue
             if skip == "p":
@@ -4468,8 +4978,8 @@ def _check_git_scope(opts: List[Tuple[str, Optional[str]]], sub: Optional[str], 
                 continue
             if not opts_done and t.startswith("--directory="):
                 d = t[12:]
-                eff_cwds = [os.path.realpath(d) if os.path.isabs(d) else (
-                    None if c is None else os.path.realpath(os.path.join(c, d))) for c in git_cwds]
+                eff_cwds = [_canon(d) if _is_abs(d) else (
+                    None if c is None else _canon(os.path.join(c, d))) for c in git_cwds]
                 continue
             if not opts_done and t in ("-C", "--whitespace", "--exclude", "--include", "--build-fake-ancestor"):
                 skip = "val"
@@ -5128,6 +5638,7 @@ def git_program_entry(key: str, value: Optional[str]) -> Optional[Tuple[str, str
 def _git_run(args: List[str], cwd: str) -> Optional[bytes]:
     """stdout of a git probe command, or None if it failed."""
     import subprocess
+    git_errors = (OSError, ValueError, subprocess.SubprocessError)
     env = dict(os.environ)
     env["GIT_OPTIONAL_LOCKS"] = "0"
     env.pop("GIT_PAGER", None)
@@ -5135,7 +5646,7 @@ def _git_run(args: List[str], cwd: str) -> Optional[bytes]:
         r = subprocess.run(["git", *args], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                            timeout=GIT_PROBE_TIMEOUT)
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except git_errors:
         return None
     return r.stdout if r.returncode == 0 else None
 
@@ -5156,7 +5667,7 @@ def verifier_writable(path: str, root: Optional[str]) -> bool:
     the case without a project root."""
     if not root or not path:
         return False
-    real = os.path.realpath(path)
+    real = _canon(path)
     return temp_write_problem(real, "s" * len(real), root) is None
 
 
@@ -5169,7 +5680,7 @@ def _config_path_values(key: str, value: str, origin: Optional[str], cwd: str) -
     if not (is_include or low in _GIT_PATH_KEYS) or not value:
         return []
     v = os.path.expanduser(value) if value.startswith("~") else value
-    if os.path.isabs(v):
+    if _is_abs(v):
         return [v]
     bases = [os.path.dirname(origin)] if origin else []
     if not (is_include or low == "core.worktree") or not bases:
@@ -5292,6 +5803,8 @@ def _git_probe_plans(argv: List[str], kinds: Sequence[str], cwd: str
         choices.append([(tok, None)])
         i += 1 + (arity or 0)
     plans: List[Tuple[Optional[str], List[str]]] = []
+    win = _is_win()
+    hp = harness_platform()
     for combo in itertools.product(*choices):
         d: Optional[str] = cwd
         later: List[Tuple[str, str]] = []
@@ -5299,8 +5812,9 @@ def _git_probe_plans(argv: List[str], kinds: Sequence[str], cwd: str
         for name, value in combo:
             if name == "-C" and value is not None:
                 if value and d is not None:
-                    d = os.path.join(d, value)
-                    d = os.path.realpath(d) if os.path.isdir(d) else None
+                    val_p = hp.msys_to_win_path(value, force_win32=True) if (hp is not None and win) else value
+                    d = os.path.join(d, val_p)
+                    d = _canon(d) if os.path.isdir(d) else None
             elif value is not None:
                 later.append((name, value))
             else:
@@ -5311,11 +5825,12 @@ def _git_probe_plans(argv: List[str], kinds: Sequence[str], cwd: str
                 if name == "--namespace":
                     opts.append(f"{name}={value}")
                     continue
-                path = os.path.join(d, value)
+                val_p = hp.msys_to_win_path(value, force_win32=True) if (hp is not None and win) else value
+                path = os.path.join(d, val_p)
                 if not os.path.exists(path):
                     d = None  # created later in the same command? fail closed
                     break
-                opts.append(f"{name}={os.path.realpath(path)}")
+                opts.append(f"{name}={_canon(path)}")
         plans.append((d, opts))
     return plans
 
@@ -5624,7 +6139,7 @@ def awk_program_problem(prog: str) -> Optional[str]:
 
 
 def _awk_policy(argv: List[str]) -> Optional[str]:
-    cmd = os.path.basename(argv[0])
+    cmd = _norm_cmd(argv[0])
     i = 1
     program: Optional[str] = None
     while i < len(argv):
@@ -6067,10 +6582,14 @@ def substitutions(cmd: str, level: int = 0, lenient: bool = False) -> Tuple[str,
 # TMPDIR from the hook's environment) under realpath(/tmp) or realpath($TMPDIR), and never under the
 # project root, the plan home, or a protected path. Without a project root nothing may be written.
 _TEMP_PREFIXES = ("$TMPDIR/", "${TMPDIR}/")
+_WIN_TEMP_PREFIXES = ("$TEMP/", "${TEMP}/", "$TMP/", "${TMP}/")
 _TEMP_BAD_CHARS = "$`*?[]{}^#~\\"
 
 
 def _temp_bases() -> List[str]:
+    hp = harness_platform()
+    if hp is not None:
+        return hp.temp_dirs(force_win32=_is_win())
     bases = [os.path.realpath("/tmp")]
     tmp = os.environ.get("TMPDIR")
     if tmp and os.path.isabs(tmp):
@@ -6085,16 +6604,24 @@ def temp_write_problem(target: str, kinds: str, root: Optional[str]) -> Optional
     if SUBST_WORD in target:
         return "a substitution in a write target can name any file; write the path out."
     kinds = kinds or "u" * len(target)
+    win = _is_win()
+    hp = harness_platform()
     base: Optional[str] = None
     rest = target
-    for p in _TEMP_PREFIXES:
+    prefixes = _TEMP_PREFIXES + (_WIN_TEMP_PREFIXES if win else ())
+    for p in prefixes:
         if target.startswith(p) and set(kinds[:len(p)]) == {"d"}:  # "$TMPDIR/...": double-quoted
-            tmp = os.environ.get("TMPDIR")
-            if not tmp or not os.path.isabs(tmp):
-                return "TMPDIR is not set to an absolute path in the hook's environment."
+            var_name = p.strip("${}/")
+            tmp = os.environ.get(var_name)
+            if not tmp and win and var_name == "TMPDIR":
+                tmp = os.environ.get("TEMP") or os.environ.get("TMP")
+            if tmp and hp is not None and win:
+                tmp = hp.msys_to_win_path(tmp, force_win32=True)
+            if not tmp or not _is_abs(tmp):
+                return f"{var_name} is not set to an absolute path in the hook's environment."
             base, rest = tmp, target[len(p):]
             break
-    if base is None and not target.startswith("/"):
+    if base is None and not (target.startswith("/") or (win and _WIN_ABS_RE.match(target))):
         return ("the read-only verifier may write only to \"$TMPDIR/...\" or an absolute path under "
                 "/tmp or $TMPDIR, never into the project.")
     bad = sorted(set(rest) & set(_TEMP_BAD_CHARS))
@@ -6103,11 +6630,12 @@ def temp_write_problem(target: str, kinds: str, root: Optional[str]) -> Optional
                 "allowed after $TMPDIR/; write the path out.")
     if ".." in rest.split("/"):
         return "a '..' component in the write target is not allowed."
-    real = os.path.realpath(os.path.join(base, rest) if base else rest)
+    joined = os.path.join(base, rest) if base else rest
+    real = _canon(joined)
     # The specific reasons first: where the system temp dir lives must not change which one is given.
-    if under(real, os.path.realpath(root)):
+    if under(real, _canon(root)):
         return f"{real} is inside the project root {root}."
-    if under(real, os.path.realpath(plan_home())):
+    if under(real, _canon(plan_home())):
         return f"{real} is inside the plan state home."
     what = protected_reason(real, None)
     if what:
@@ -6199,7 +6727,7 @@ def _strip_keywords(seg: Segment) -> None:
             break
         seg.assignments.append(seg.argv.pop(0))
         seg.assignment_kinds.append(seg.argv_kinds.pop(0))
-    while seg.argv and os.path.basename(seg.argv[0]) in WRAPPERS and len(seg.argv) > 1:
+    while seg.argv and _norm_cmd(seg.argv[0]) in WRAPPERS and len(seg.argv) > 1:
         seg.wrappers.append(seg.argv.pop(0))
         seg.wrapper_kinds.append(seg.argv_kinds.pop(0))
         while seg.argv and (seg.argv[0].startswith("-") or "=" in seg.argv[0]):
@@ -6250,7 +6778,7 @@ _BOUND_REF_RE = re.compile(r"[a-z][a-z0-9_]*")
 # value, so "$l"[1] counts too). Every other '$' (unquoted $l, $HOME, $1, $@, $=x, ...) is refused, and
 # '${' or '$NAME[' are refused in any quoting.
 EXPANSION_FOLLOW_BAD = "[:({#%/^=~"
-_TRUSTED_ENV_REFS = frozenset({"PLAN_ENGINE_CLI", "PLAN_ENGINE_ACK"})
+_TRUSTED_ENV_REFS = frozenset({"PLAN_ENGINE_CLI", "PLAN_ENGINE_ACK", "PLAN_ENGINE_PY"})
 _SUBSCRIPT_RE = re.compile(r"\$\{|\$\[|\$[A-Za-z_][A-Za-z0-9_]*\[")  # ${...}, $[...], $NAME[...]
 _ANY_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
@@ -6333,7 +6861,7 @@ def verifier_check(cmd: str, declared: Sequence[str], cwd: Optional[str] = None,
     command's working directory and root the project root: writes are allowed only into temp dirs
     outside root (temp_write_problem), and not at all without root."""
     facts: Dict[str, bool] = {}
-    reason = _verifier_check(cmd, declared, [os.path.realpath(cwd or os.getcwd())], root, 0, facts)
+    reason = _verifier_check(cmd, declared, [_canon(cwd or os.getcwd())], root, 0, facts)
     if reason is None and facts.get("git") and facts.get("write"):
         # Defence in depth (P4 verification round 2): git reads files, so nothing else in the same
         # command may write one. git's own output redirection (git log > "$TMPDIR/x") stays allowed.
@@ -6446,7 +6974,9 @@ def _verifier_check(cmd: str, declared: Sequence[str], cwds: List[Optional[str]]
                     "read-only verifier; use plain single or double quotes.")
         for j, (ch, k) in enumerate(zip(t.value, t.kinds)):
             if ch == "$" and k in ("u", "d") and j + 1 < len(t.value) and t.value[j + 1] in "{[(":
-                if t.value.startswith("${TMPDIR}", j):
+                if t.value.startswith("${TMPDIR}", j) or (
+                    _is_win() and (t.value.startswith("${TEMP}", j) or t.value.startswith("${TMP}", j))
+                ):
                     continue  # the plain braced name, for "${TMPDIR}/..." write targets
                 return (f"'${t.value[j + 1]}' expansion in '{t.value}' is not allowed for the "
                         "read-only verifier; write the value out.")
@@ -6473,7 +7003,7 @@ def _verifier_check(cmd: str, declared: Sequence[str], cwds: List[Optional[str]]
             if problem:
                 return (f"output redirection '{op} {target}' writes a file; the verifier is read-only "
                         f"except for temp files: {problem}")
-            if not (seg.argv and os.path.basename(seg.argv[0]) == "git"):
+            if not (seg.argv and _norm_cmd(seg.argv[0]) == "git"):
                 facts["write"] = True
         if _seg_signature(seg) in decl_segs:
             continue  # the whole segment, assignments and wrappers included, is a declared command
@@ -6506,7 +7036,7 @@ def _verifier_check(cmd: str, declared: Sequence[str], cwds: List[Optional[str]]
                 return problem
         # Every expansion in every word, for words included (mkdir operands: temp_write_problem).
         temp_ops: Set[int] = set()
-        if os.path.basename(argv[0]) == "mkdir":
+        if _norm_cmd(argv[0]) == "mkdir":
             problem, ops = mkdir_operands(argv)
             if problem:
                 return problem
@@ -6526,7 +7056,7 @@ def _verifier_check(cmd: str, declared: Sequence[str], cwds: List[Optional[str]]
         if SUBST_WORD in argv[0]:
             return ("a substitution in command position runs whatever it prints; the read-only "
                     "verifier needs the command name written out.")
-        base = os.path.basename(argv[0])
+        base = _norm_cmd(argv[0])
         mkdir_ops: Set[int] = set()
         if base == "mkdir":
             problem, ops = mkdir_operands(argv)
@@ -6568,12 +7098,12 @@ def _verifier_check(cmd: str, declared: Sequence[str], cwds: List[Optional[str]]
                     return problem
                 continue
             return f"ledger-cli.py {sanc[1]} is not available to the verifier ({sorted(VERIFIER_CLI)})."
-        if "/" in argv[0]:
+        if "/" in argv[0] or ("\\" in argv[0] and _is_win()):
             # `./sort` or `src/ls` runs a file from the repo, not the read-only system command.
             return (f"'{argv[0]}' runs a program by path; call allowlisted commands by name "
                     f"('{base}').")
         if base not in READONLY_CMDS:
-            if base.rstrip("0123456789.") in INTERPRETERS:
+            if base == "py" or base.rstrip("0123456789.") in INTERPRETERS or base in _OPAQUE_WIN_WRAPPERS:
                 return (f"'{base}' is not on the verifier's read-only allowlist; interpreters are "
                         "never allowed. Read the ledger with jq instead, e.g. "
                         "jq '.phases[] | select(.id==\"P2\")' \"<state_dir>/plan-ledger.json\" "
@@ -6615,7 +7145,9 @@ def _verifier_check(cmd: str, declared: Sequence[str], cwds: List[Optional[str]]
                 if SUBST_WORD in word:
                     return (f"'{base}' is a zsh builtin, which may re-evaluate an argument, so it may "
                             "not take a substitution's output (only echo may). Write the value out.")
-        problem = _literal_words_problem(argv)
+        problem = _literal_words_problem(
+            [w for idx, w in enumerate(argv) if idx not in mkdir_ops]
+        )
         if problem:
             return problem
     return None

@@ -29,6 +29,7 @@ Options (harden):
   --base <file>               Merge user settings.base.json beneath hardening profile
   --rotate-key                Purge caches/stops, mark active plans needs_reseal, and rotate hmac.key
   --reseal-plans              Re-sign inspected active plans with active hmac.key
+  --allow-uncontained-windows Explicitly allow hardening on native Windows without OS sandbox containment
   --dry-run                   Preview actions without modifying disk
   --force                     Override version gate, drop-refusal, and invalid JSON
   --json                      Emit machine-readable JSON output
@@ -65,6 +66,7 @@ EOF
 resolve_self_dir() {
   local self="${BASH_SOURCE[0]:-${0:-}}"
   local dir
+  self="${self//\\//}"
   if [ -z "$self" ] || [ ! -e "$self" ]; then
     return 1
   fi
@@ -74,6 +76,7 @@ resolve_self_dir() {
 }
 
 BIN_DIR="${CLAUDE_HARNESS_BIN_DIR:-$HOME/.local/bin}"
+BIN_DIR="${BIN_DIR//\\//}"
 BIN_DIR="${BIN_DIR%/}"
 
 CHECKOUT_DIR=""
@@ -83,23 +86,27 @@ if [ -n "$_self_dir" ] && [ -f "$_self_dir/../core/harden.py" ]; then
 fi
 
 if [ -n "${CLAUDE_HARNESS_SHARE_DIR:-}" ]; then
-  HARNESS_DIR="${CLAUDE_HARNESS_SHARE_DIR%/}"
+  HARNESS_DIR="${CLAUDE_HARNESS_SHARE_DIR//\\//}"
+  HARNESS_DIR="${HARNESS_DIR%/}"
 elif [ -n "$CHECKOUT_DIR" ]; then
   HARNESS_DIR="$CHECKOUT_DIR"
 else
-  HARNESS_DIR="$HOME/.local/share/claude-harness"
+  HARNESS_DIR="${HOME//\\//}/.local/share/claude-harness"
 fi
 
 HARNESS_VERSION="0.3.0"
 if [ -f "$HARNESS_DIR/VERSION" ]; then
   IFS= read -r HARNESS_VERSION <"$HARNESS_DIR/VERSION" || HARNESS_VERSION="0.3.0"
+  HARNESS_VERSION=${HARNESS_VERSION%$'\r'}
 fi
 HARNESS_REF="local"
 if [ -f "$HARNESS_DIR/.harness-ref" ]; then
   IFS= read -r HARNESS_REF <"$HARNESS_DIR/.harness-ref" || HARNESS_REF="local"
+  HARNESS_REF=${HARNESS_REF%$'\r'}
 fi
 
 CLAUDE_DIR="${CLAUDE_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}}"
+CLAUDE_DIR="${CLAUDE_DIR//\\//}"
 case "$CLAUDE_DIR" in
   /* | [A-Za-z]:*) ;;
   *) CLAUDE_DIR="$PWD/$CLAUDE_DIR" ;;
@@ -108,30 +115,83 @@ CLAUDE_DIR="${CLAUDE_DIR%/}"
 
 MAX_BACKUPS="${CLAUDE_HARNESS_MAX_BACKUPS:-${BOOTSTRAP_MAX_BACKUPS:-3}}"
 
-check_python() {
-  if ! command -v python3 >/dev/null 2>&1; then
-    die "python3 is required but was not found on PATH (need python3 >= 3.9)"
+PYTHON_CMD=()
+resolve_python() {
+  PYTHON_CMD=()
+  local cand=""
+  local saw_windowsapps=0
+  local bad_py3_ver=""
+
+  cand=$(command -v python3 2>/dev/null || true)
+  if [ -n "$cand" ]; then
+    case "$cand" in
+      *WindowsApps* | *windowsapps*)
+        saw_windowsapps=1
+        ;;
+      *)
+        if "$cand" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' >/dev/null 2>&1; then
+          PYTHON_CMD=("$cand")
+          return 0
+        fi
+        bad_py3_ver=$("$cand" --version 2>&1 || echo "not runnable")
+        bad_py3_ver=${bad_py3_ver%$'\r'}
+        ;;
+    esac
   fi
-  case "$(uname -s 2>/dev/null || echo unknown)" in
-    MINGW* | MSYS* | CYGWIN*)
-      case "$(command -v python3)" in
-        *WindowsApps*)
-          warn "python3 resolves to the Microsoft Store WindowsApps stub ($(command -v python3)); hooks run 'python3 ...' and will fail. Install Python 3 from python.org and put a real python3 shim earlier on PATH."
-          ;;
-      esac
-      ;;
-  esac
-  if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' >/dev/null 2>&1; then
-    die "python3 >= 3.9 is required (found: $(python3 --version 2>&1 || echo 'not runnable'))"
+
+  cand=$(command -v python 2>/dev/null || true)
+  if [ -n "$cand" ]; then
+    case "$cand" in
+      *WindowsApps* | *windowsapps*)
+        saw_windowsapps=1
+        ;;
+      *)
+        if "$cand" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' >/dev/null 2>&1; then
+          PYTHON_CMD=("$cand")
+          return 0
+        fi
+        ;;
+    esac
   fi
+
+  cand=$(command -v py 2>/dev/null || true)
+  if [ -n "$cand" ]; then
+    if "$cand" -3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' >/dev/null 2>&1; then
+      PYTHON_CMD=("$cand" -3)
+      return 0
+    fi
+  fi
+
+  if [ -n "$bad_py3_ver" ]; then
+    die "python3 >= 3.9 is required (found: $bad_py3_ver)"
+  fi
+  if [ "$saw_windowsapps" = 1 ]; then
+    die "python3/python resolved only to the Microsoft Store WindowsApps stub and no Python >= 3.9 fallback (python or py -3) was found on PATH"
+  fi
+  die "python >= 3.9 is required (tried python3, python, py -3)"
 }
 
 check_d7_guard() {
   if [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then
-    local cfg_real def_real
-    cfg_real=$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$CLAUDE_CONFIG_DIR")
-    def_real=$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$HOME/.claude")
-    if [ "$cfg_real" != "$def_real" ]; then
+    local home_base="${HOME:-${USERPROFILE:-}}"
+    local match
+    match=$("${PYTHON_CMD[@]}" -X utf8 - "$HARNESS_DIR/core/runtime" "$CLAUDE_CONFIG_DIR" "$home_base/.claude" <<'EOF'
+import os, sys
+rt_dir, cfg, default_dir = sys.argv[1:4]
+if rt_dir and os.path.isdir(rt_dir) and rt_dir not in sys.path:
+    sys.path.insert(0, rt_dir)
+try:
+    import _harness_platform
+    k_cfg = _harness_platform.path_key_str(cfg)
+    k_def = _harness_platform.path_key_str(os.path.join(_harness_platform.resolve_home(), ".claude"))
+except ImportError:
+    k_cfg = os.path.realpath(cfg)
+    k_def = os.path.realpath(default_dir)
+print("1" if k_cfg == k_def else "0")
+EOF
+    )
+    match=${match%$'\r'}
+    if [ "$match" != "1" ]; then
       printf 'claude-harness: refusing CLAUDE_CONFIG_DIR=%s (resolves outside %s): hook and state paths require $HOME/.claude. Unset CLAUDE_CONFIG_DIR or point it at %s.\n' \
         "$CLAUDE_CONFIG_DIR" "$HOME/.claude" "$HOME/.claude" >&2
       exit 1
@@ -157,6 +217,7 @@ check_claude_version() {
   if [ -z "$claude_ver" ] && command -v claude >/dev/null 2>&1; then
     claude_ver=$(claude --version 2>/dev/null || true)
   fi
+  claude_ver=${claude_ver%$'\r'}
   if [ -z "$claude_ver" ]; then
     if [ "$json_mode" = 0 ]; then
       warn "claude is not on PATH; skipping version check (need >= 2.1.295 for onFailure:block)"
@@ -169,7 +230,7 @@ check_claude_version() {
       ;;
   esac
   local ver_msg
-  ver_msg=$(python3 - "$claude_ver" <<'EOF'
+  ver_msg=$("${PYTHON_CMD[@]}" -X utf8 - "$claude_ver" <<'EOF'
 import re, sys
 raw = sys.argv[1].strip()
 m = re.search(r"(\d+)\.(\d+)\.(\d+)", raw)
@@ -183,6 +244,7 @@ else:
     print("OK")
 EOF
   )
+  ver_msg=${ver_msg%$'\r'}
   case "$ver_msg" in
     OK)
       ;;
@@ -212,7 +274,7 @@ require_harness_dir() {
 validate_base_file() {
   local base_file=$1
   [ -f "$base_file" ] || die "--base file not found: $base_file"
-  python3 - "$base_file" <<'EOF'
+  "${PYTHON_CMD[@]}" -X utf8 - "$base_file" <<'EOF'
 import json, sys
 try:
     with open(sys.argv[1], encoding="utf-8") as fh:
@@ -227,7 +289,7 @@ EOF
 }
 
 run_harden() {
-  local base_file="" rotate_key=0 reseal_plans=0 dry_run=0 force=0 json_mode=0
+  local base_file="" rotate_key=0 reseal_plans=0 allow_uncontained_windows=0 dry_run=0 force=0 json_mode=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --base)
@@ -237,6 +299,7 @@ run_harden() {
         base_file=${1#*=}; shift ;;
       --rotate-key) rotate_key=1; shift ;;
       --reseal-plans) reseal_plans=1; shift ;;
+      --allow-uncontained-windows) allow_uncontained_windows=1; shift ;;
       --dry-run) dry_run=1; shift ;;
       --force) force=1; shift ;;
       --json) json_mode=1; shift ;;
@@ -245,7 +308,7 @@ run_harden() {
     esac
   done
 
-  check_python
+  resolve_python
   require_harness_dir
   if [ -n "$base_file" ]; then
     validate_base_file "$base_file"
@@ -267,11 +330,12 @@ run_harden() {
   [ -n "$base_file" ] && args+=(--base "$base_file")
   [ "$rotate_key" = 1 ] && args+=(--rotate-key)
   [ "$reseal_plans" = 1 ] && args+=(--reseal-plans)
+  [ "$allow_uncontained_windows" = 1 ] && args+=(--allow-uncontained-windows)
   [ "$dry_run" = 1 ] && args+=(--dry-run)
   [ "$force" = 1 ] && args+=(--force)
   [ "$json_mode" = 1 ] && args+=(--json)
 
-  python3 "$HARNESS_DIR/core/harden.py" "${args[@]}"
+  "${PYTHON_CMD[@]}" -X utf8 "$HARNESS_DIR/core/harden.py" "${args[@]}"
 }
 
 run_unharden() {
@@ -287,7 +351,7 @@ run_unharden() {
     esac
   done
 
-  check_python
+  resolve_python
   require_harness_dir
   check_d7_guard
 
@@ -305,7 +369,7 @@ run_unharden() {
   [ "$force" = 1 ] && args+=(--force)
   [ "$json_mode" = 1 ] && args+=(--json)
 
-  python3 "$HARNESS_DIR/core/harden.py" "${args[@]}"
+  "${PYTHON_CMD[@]}" -X utf8 "$HARNESS_DIR/core/harden.py" "${args[@]}"
 }
 
 run_migrate() {
@@ -320,7 +384,7 @@ run_migrate() {
     esac
   done
 
-  check_python
+  resolve_python
   require_harness_dir
   check_d7_guard
 
@@ -337,7 +401,7 @@ run_migrate() {
   [ "$force" = 1 ] && args+=(--force)
   [ "$json_mode" = 1 ] && args+=(--json)
 
-  python3 "$HARNESS_DIR/core/harden.py" "${args[@]}"
+  "${PYTHON_CMD[@]}" -X utf8 "$HARNESS_DIR/core/harden.py" "${args[@]}"
 }
 
 run_check() {
@@ -355,7 +419,7 @@ run_check() {
     esac
   done
 
-  check_python
+  resolve_python
   require_harness_dir
   if [ -n "$base_file" ]; then
     validate_base_file "$base_file"
@@ -372,7 +436,7 @@ run_check() {
   [ -n "$base_file" ] && args+=(--base "$base_file")
   [ "$json_mode" = 1 ] && args+=(--json)
 
-  python3 "$HARNESS_DIR/core/harden.py" "${args[@]}"
+  "${PYTHON_CMD[@]}" -X utf8 "$HARNESS_DIR/core/harden.py" "${args[@]}"
 }
 
 run_status() {
@@ -385,7 +449,7 @@ run_status() {
     esac
   done
 
-  check_python
+  resolve_python
   require_harness_dir
   check_d7_guard
   check_git_dir status
@@ -397,7 +461,7 @@ run_status() {
   )
   [ "$json_mode" = 1 ] && args+=(--json)
 
-  python3 "$HARNESS_DIR/core/harden.py" "${args[@]}"
+  "${PYTHON_CMD[@]}" -X utf8 "$HARNESS_DIR/core/harden.py" "${args[@]}"
 }
 
 resolve_kit_dir() {
@@ -407,9 +471,15 @@ resolve_kit_dir() {
   # 3) $HARNESS_DIR/kit/ ($CLAUDE_HARNESS_SHARE_DIR/kit/)
   local from_plugin=""
   if [ -f "$CLAUDE_DIR/plugins/installed_plugins.json" ]; then
-    from_plugin=$(python3 - "$CLAUDE_DIR/plugins/installed_plugins.json" <<'EOF'
+    from_plugin=$("${PYTHON_CMD[@]}" -X utf8 - "$CLAUDE_DIR/plugins/installed_plugins.json" "$HARNESS_DIR/core/runtime" <<'EOF'
 import json, os, sys
-p = sys.argv[1]
+p, rt_dir = sys.argv[1:3]
+if rt_dir and os.path.isdir(rt_dir) and rt_dir not in sys.path:
+    sys.path.insert(0, rt_dir)
+try:
+    import _harness_platform
+except ImportError:
+    _harness_platform = None
 try:
     data = json.loads(open(p, encoding="utf-8").read())
 except Exception:
@@ -425,12 +495,20 @@ for key in ("verification@claude-harness", "verification"):
             continue
         ip = entry.get("installPath")
         if isinstance(ip, str) and ip:
-            cand = os.path.join(os.path.expanduser(ip), "kit")
+            ip_norm = ip.replace("\\", "/")
+            if ip_norm == "~" or ip_norm.startswith("~/"):
+                home = _harness_platform.resolve_home() if _harness_platform else os.path.expanduser("~")
+                ip_norm = home + ip_norm[1:]
+            elif _harness_platform is not None:
+                ip_norm = _harness_platform.msys_to_win_path(ip_norm)
+            cand = os.path.join(ip_norm, "kit").replace("\\", "/")
             if os.path.isfile(os.path.join(cand, "install.sh")):
                 print(cand)
                 sys.exit(0)
 EOF
     )
+    from_plugin=${from_plugin%$'\r'}
+    from_plugin=${from_plugin//\\//}
   fi
   if [ -n "$from_plugin" ] && [ -f "$from_plugin/install.sh" ]; then
     printf '%s\n' "$from_plugin"
@@ -470,7 +548,7 @@ run_init_repo() {
   [ -n "$target_dir" ] || target_dir="."
   [ -d "$target_dir" ] || die "target directory does not exist: $target_dir"
 
-  check_python
+  resolve_python
   local target_real
   target_real=$(cd "$target_dir" && pwd -P)
 
@@ -524,7 +602,7 @@ run_uninstall() {
     esac
   done
 
-  check_python
+  resolve_python
   require_harness_dir
   check_d7_guard
 
@@ -542,8 +620,39 @@ run_uninstall() {
   [ "$dry_run" = 1 ] && unharden_args+=(--dry-run)
   [ "$force" = 1 ] && unharden_args+=(--force)
 
-  local unharden_out
-  unharden_out=$(python3 "$HARNESS_DIR/core/harden.py" "${unharden_args[@]}") || exit $?
+  local unharden_out unharden_rc=0
+  unharden_out=$("${PYTHON_CMD[@]}" -X utf8 "$HARNESS_DIR/core/harden.py" "${unharden_args[@]}") || unharden_rc=$?
+  unharden_out=${unharden_out%$'\r'}
+
+  if [ "$unharden_rc" -ne 0 ]; then
+    if [ "$json_mode" = 1 ]; then
+      if [ -n "$unharden_out" ]; then
+        printf '%s\n' "$unharden_out"
+      else
+        printf '{"status":"error","error":"unharden failed (exit %d)"}\n' "$unharden_rc"
+      fi
+    else
+      local msg="exit $unharden_rc"
+      if [ -n "$unharden_out" ]; then
+        msg=$("${PYTHON_CMD[@]}" -X utf8 - "$unharden_out" <<'EOF'
+import json, sys
+
+_JSON_ERR = (ValueError, KeyError, TypeError)
+raw = sys.argv[1]
+try:
+    data = json.loads(raw)
+    err = data["error"]
+    print(err if isinstance(err, str) and err else raw)
+except _JSON_ERR:
+    print(raw)
+EOF
+        ) || msg="$unharden_out"
+        msg=${msg%$'\r'}
+      fi
+      printf 'claude-harness: uninstall refused: %s\n' "$msg" >&2
+    fi
+    exit "$unharden_rc"
+  fi
 
   local bin_path="$BIN_DIR/claude-harness"
   local remove_bin=0
@@ -558,7 +667,7 @@ run_uninstall() {
     [ "$remove_share" = 1 ] && rm -rf "$HARNESS_DIR"
   fi
 
-  python3 - "$CLAUDE_DIR" "$unharden_out" "$bin_path" "$remove_bin" "$HARNESS_DIR" "$remove_share" "$dry_run" "$json_mode" <<'EOF'
+  "${PYTHON_CMD[@]}" -X utf8 - "$CLAUDE_DIR" "$unharden_out" "$bin_path" "$remove_bin" "$HARNESS_DIR" "$remove_share" "$dry_run" "$json_mode" <<'EOF'
 import json, os, sys
 
 claude_dir, unharden_raw, bin_path, rem_bin, share_dir, rem_share, dry_s, json_s = sys.argv[1:9]

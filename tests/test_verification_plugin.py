@@ -22,6 +22,18 @@ AGENTS_MD = PLUGIN_DIR / "agents" / "blind-reviewer.md"
 SKILL_GATE_MD = PLUGIN_DIR / "skills" / "run-verify-gate" / "SKILL.md"
 SKILL_BOOT_MD = PLUGIN_DIR / "skills" / "verify-bootstrap" / "SKILL.md"
 SELFTEST_SH = PLUGIN_DIR / "selftest.sh"
+CORE_RUNTIME_DIR = REPO_ROOT / "core" / "runtime"
+if str(CORE_RUNTIME_DIR) not in sys.path:
+    sys.path.insert(0, str(CORE_RUNTIME_DIR))
+import _harness_platform  # noqa: E402
+
+SHELL_BIN = _harness_platform.resolve_git_bash() or shutil.which("bash") or shutil.which("sh") or "/bin/sh"
+
+
+def _empty_gitconfig(parent: Path) -> str:
+    cfg = parent / ".empty-gitconfig"
+    cfg.touch(exist_ok=True)
+    return str(cfg)
 
 
 def _hardened_settings_dict(prefix: str = "~/.claude") -> dict[str, Any]:
@@ -59,7 +71,7 @@ def _hardened_settings_dict(prefix: str = "~/.claude") -> dict[str, Any]:
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_GLOBAL": _empty_gitconfig(repo.parent),
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CEILING_DIRECTORIES": str(repo.parent),
         "LC_ALL": "C",
@@ -109,7 +121,9 @@ class TestVerificationHooksJsonAndRM1(unittest.TestCase):
             self.assertNotIn("exec ", cmd, f"Fail-closed wrapper must not use exec: {matcher}")
             self.assertNotIn("[ ! -f ", cmd, f"Fail-closed wrapper must not fail-open: {matcher}")
             self.assertIn("${CLAUDE_PLUGIN_ROOT}/hooks/", cmd)
-            self.assertIn("python3 -I", cmd)
+            self.assertIn("command -v python3", cmd)
+            self.assertIn("WindowsApps", cmd)
+            self.assertIn("-I -X utf8", cmd)
 
         self.assertEqual(pre_by_matcher["Bash"]["timeout"], 10)
         self.assertEqual(pre_by_matcher["Edit|Write|MultiEdit|NotebookEdit"]["timeout"], 10)
@@ -127,7 +141,10 @@ class TestVerificationHooksJsonAndRM1(unittest.TestCase):
             hk = groups[0]["hooks"][0]
             self.assertEqual(hk["timeout"], timeout)
             self.assertIn(f'[ ! -f "${{CLAUDE_PLUGIN_ROOT}}/hooks/{script}" ] && exit 0;', hk["command"])
-            self.assertIn("exec python3 -I", hk["command"])
+            self.assertIn("command -v python3", hk["command"])
+            self.assertIn("WindowsApps", hk["command"])
+            self.assertIn("exec ", hk["command"])
+            self.assertIn("-I -X utf8", hk["command"])
 
     def test_rm1_fail_closed_wrappers_trap_missing_python_and_crashing_script(self) -> None:
         data = self._load_hooks()
@@ -143,7 +160,11 @@ class TestVerificationHooksJsonAndRM1(unittest.TestCase):
             empty_bin.mkdir()
             cat_bin = shutil.which("cat")
             if cat_bin:
-                os.symlink(cat_bin, empty_bin / "cat")
+                cat_dst = empty_bin / Path(cat_bin).name
+                try:
+                    os.symlink(cat_bin, cat_dst)
+                except OSError:
+                    shutil.copy2(cat_bin, cat_dst)
             for matcher, payload in (
                 ("Bash", '{"tool_input":{"command":"ls"}}'),
                 ("Edit|Write|MultiEdit|NotebookEdit", '{"tool_input":{"file_path":"a.py"}}'),
@@ -153,11 +174,12 @@ class TestVerificationHooksJsonAndRM1(unittest.TestCase):
                 ),
             ):
                 res = subprocess.run(
-                    ["/bin/sh", "-c", pre_by_matcher[matcher]],
+                    [SHELL_BIN, "-c", pre_by_matcher[matcher]],
                     cwd=str(tmp),
                     env={
                         "PATH": str(empty_bin),
                         "HOME": str(home),
+                        "USERPROFILE": str(home),
                         "CLAUDE_PLUGIN_ROOT": str(PLUGIN_DIR),
                     },
                     input=payload,
@@ -183,11 +205,12 @@ class TestVerificationHooksJsonAndRM1(unittest.TestCase):
                 ),
             ):
                 res = subprocess.run(
-                    ["/bin/sh", "-c", pre_by_matcher[matcher]],
+                    [SHELL_BIN, "-c", pre_by_matcher[matcher]],
                     cwd=str(tmp),
                     env={
-                        "PATH": f"{bad_bin}:/bin:/usr/bin",
+                        "PATH": f"{bad_bin}{os.pathsep}/bin{os.pathsep}/usr/bin",
                         "HOME": str(home),
+                        "USERPROFILE": str(home),
                         "CLAUDE_PLUGIN_ROOT": str(PLUGIN_DIR),
                     },
                     input=payload,
@@ -215,11 +238,12 @@ class TestVerificationHooksJsonAndRM1(unittest.TestCase):
                 ),
             ):
                 res = subprocess.run(
-                    ["/bin/sh", "-c", pre_by_matcher[matcher]],
+                    [SHELL_BIN, "-c", pre_by_matcher[matcher]],
                     cwd=str(tmp),
                     env={
-                        "PATH": f"{Path(sys.executable).parent}:/bin:/usr/bin",
+                        "PATH": f"{Path(sys.executable).parent}{os.pathsep}/bin{os.pathsep}/usr/bin",
                         "HOME": str(home),
+                        "USERPROFILE": str(home),
                         "CLAUDE_PLUGIN_ROOT": str(staged),
                     },
                     input=payload,
@@ -230,6 +254,27 @@ class TestVerificationHooksJsonAndRM1(unittest.TestCase):
                 self.assertEqual(res.returncode, 2, f"{matcher}: {res.stderr}")
                 self.assertIn("BLOCKED:", res.stderr)
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX preexec_fn os.close(0) test")
+    def test_rm1_guard_blind_reviewer_closed_stdin_fails_closed_without_hanging(self) -> None:
+        data = self._load_hooks()
+        pre_by_matcher = {g["matcher"]: g["hooks"][0]["command"] for g in data["hooks"]["PreToolUse"]}
+        cmd = pre_by_matcher["Read|Grep|Glob"]
+        res = subprocess.run(
+            ["/bin/sh", "-c", cmd],
+            cwd=str(REPO_ROOT),
+            env={
+                "PATH": f"{Path(sys.executable).parent}:/bin:/usr/bin",
+                "HOME": str(REPO_ROOT),
+                "CLAUDE_PLUGIN_ROOT": str(PLUGIN_DIR),
+            },
+            preexec_fn=lambda: os.close(0),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertEqual(res.returncode, 2, f"Closed stdin must fail closed: {res.stdout} {res.stderr}")
+        self.assertIn("BLOCKED:", res.stderr)
+
     def test_fail_open_hooks_exit_0_when_missing(self) -> None:
         data = self._load_hooks()
         with tempfile.TemporaryDirectory() as td:
@@ -237,11 +282,12 @@ class TestVerificationHooksJsonAndRM1(unittest.TestCase):
             for ev in ("Stop", "SessionStart", "UserPromptSubmit"):
                 cmd = data["hooks"][ev][0]["hooks"][0]["command"]
                 res = subprocess.run(
-                    ["/bin/sh", "-c", cmd],
+                    [SHELL_BIN, "-c", cmd],
                     cwd=str(tmp),
                     env={
-                        "PATH": f"{Path(sys.executable).parent}:/bin:/usr/bin",
+                        "PATH": f"{Path(sys.executable).parent}{os.pathsep}/bin{os.pathsep}/usr/bin",
                         "HOME": str(tmp),
+                        "USERPROFILE": str(tmp),
                         "CLAUDE_PLUGIN_ROOT": str(tmp / "missing-plugin"),
                     },
                     input="{}",
@@ -250,6 +296,82 @@ class TestVerificationHooksJsonAndRM1(unittest.TestCase):
                     timeout=15,
                 )
                 self.assertEqual(res.returncode, 0, f"{ev}: {res.stderr}")
+
+    def test_hooks_json_skips_windowsapps_and_supports_utf8_stdin(self) -> None:
+        data = self._load_hooks()
+        pre_by_matcher = {g["matcher"]: g["hooks"][0]["command"] for g in data["hooks"]["PreToolUse"]}
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            home = tmp / "home"
+            home.mkdir()
+            wa_dir = tmp / "Microsoft" / "WindowsApps"
+            wa_dir.mkdir(parents=True)
+            wa_py3 = wa_dir / "python3"
+            wa_py3.write_text("#!/bin/sh\nexit 9009\n", encoding="utf-8")
+            wa_py3.chmod(0o755)
+
+            fallback_dir = tmp / "fallback-bin"
+            fallback_dir.mkdir()
+            py_exe = fallback_dir / "python"
+            py_exe.write_text(f'#!/bin/sh\nexec "{Path(sys.executable).as_posix()}" "$@"\n', encoding="utf-8")
+            py_exe.chmod(0o755)
+
+            env = {
+                "PATH": f"{wa_dir}{os.pathsep}{fallback_dir}{os.pathsep}/bin{os.pathsep}/usr/bin",
+                "HOME": str(home),
+                "USERPROFILE": str(home),
+                "CLAUDE_PLUGIN_ROOT": str(PLUGIN_DIR),
+                "CLAUDE_PROJECT_DIR": str(tmp),
+            }
+            payload_utf8 = '{"tool_input":{"command":"echo ❌ && git commit --no-verify"}}'.encode()
+            res = subprocess.run(
+                [SHELL_BIN, "-c", pre_by_matcher["Bash"]],
+                cwd=str(tmp),
+                env=env,
+                input=payload_utf8,
+                capture_output=True,
+                timeout=15,
+            )
+            self.assertEqual(res.returncode, 2, res.stderr.decode("utf-8", "replace"))
+            self.assertIn("BLOCKED", res.stderr.decode("utf-8", "replace"))
+
+            ok_utf8 = '{"tool_input":{"command":"echo ❌ ok"}}'.encode()
+            res_ok = subprocess.run(
+                [SHELL_BIN, "-c", pre_by_matcher["Bash"]],
+                cwd=str(tmp),
+                env=env,
+                input=ok_utf8,
+                capture_output=True,
+                timeout=15,
+            )
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr.decode("utf-8", "replace"))
+
+            # Also verify fallback to `py -3` when both python3 (WindowsApps) and python are absent
+            py_only_dir = tmp / "py-only-bin"
+            py_only_dir.mkdir()
+            py_launcher = py_only_dir / "py"
+            py_launcher.write_text(
+                f'#!/bin/sh\nif [ "$1" = "-3" ]; then shift; fi\nexec "{Path(sys.executable).as_posix()}" "$@"\n',
+                encoding="utf-8",
+            )
+            py_launcher.chmod(0o755)
+            env_py = {
+                "PATH": f"{wa_dir}{os.pathsep}{py_only_dir}{os.pathsep}/bin{os.pathsep}/usr/bin",
+                "HOME": str(home),
+                "USERPROFILE": str(home),
+                "CLAUDE_PLUGIN_ROOT": str(PLUGIN_DIR),
+                "CLAUDE_PROJECT_DIR": str(tmp),
+            }
+            res_py = subprocess.run(
+                [SHELL_BIN, "-c", pre_by_matcher["Bash"]],
+                cwd=str(tmp),
+                env=env_py,
+                input=payload_utf8,
+                capture_output=True,
+                timeout=15,
+            )
+            self.assertEqual(res_py.returncode, 2, res_py.stderr.decode("utf-8", "replace"))
+            self.assertIn("BLOCKED", res_py.stderr.decode("utf-8", "replace"))
 
 
 class TestGuardBlindReviewerRM3RM4(unittest.TestCase):
@@ -261,21 +383,25 @@ class TestGuardBlindReviewerRM3RM4(unittest.TestCase):
         cwd: Path | None = None,
         extra_env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
+        home_val = str(home or Path(tempfile.gettempdir()))
         env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            "HOME": str(home or Path(tempfile.gettempdir())),
+            "HOME": home_val,
+            "USERPROFILE": home_val,
             "LC_ALL": "C",
             "LANG": "C",
         }
         if extra_env:
             env.update(extra_env)
         return subprocess.run(
-            [sys.executable, "-I", str(HOOKS_DIR / "guard_blind_reviewer.py")],
+            [sys.executable, "-I", "-X", "utf8", str(HOOKS_DIR / "guard_blind_reviewer.py")],
             cwd=str(cwd or REPO_ROOT),
             env=env,
             input=payload,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=15,
         )
 
@@ -358,6 +484,44 @@ class TestGuardBlindReviewerRM3RM4(unittest.TestCase):
                 res = self._run_guard(payload, home=home, cwd=repo)
                 self.assertEqual(res.returncode, 0, f"{call}: {res.stderr}")
 
+    def test_blocks_win32_backslash_msys_and_utf8_stdin(self) -> None:
+        from unittest import mock
+
+        hooks_str = str(HOOKS_DIR)
+        if hooks_str not in sys.path:
+            sys.path.insert(0, hooks_str)
+        import _harness_platform
+        import guard_blind_reviewer
+
+        with (
+            mock.patch.object(_harness_platform, "IS_WINDOWS", True),
+            mock.patch.dict(os.environ, {"CLAUDE_PLAN_STATE_HOME": r"C:\Users\Alice\custom-plan"}, clear=False),
+        ):
+            bases = guard_blind_reviewer._forbidden_bases("C:/Users/Alice")
+            for target in (
+                r"C:\repo\CLAUDE.md",
+                r"subdir\claude.local.md",
+                "/c/Users/Alice/.claude/plan-state/p/plan-ledger.json",
+                "/c/Users/Alice/.claude/verify-state/hmac.key",
+                "/c/Users/Alice/custom-plan/notes.md",
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    guard_blind_reviewer.check_target(target, "C:/Users/Alice", "C:/repo", bases)
+                self.assertEqual(ctx.exception.code, 2, target)
+
+        # UTF-8 ❌ in stdin does not crash even under LC_ALL=C
+        res_utf8 = self._run_guard(
+            json.dumps(
+                {
+                    "agent_type": "verification:blind-reviewer",
+                    "tool_name": "Read",
+                    "tool_input": {"file_path": "docs/❌-notes.md"},
+                },
+                ensure_ascii=False,
+            )
+        )
+        self.assertEqual(res_utf8.returncode, 0, res_utf8.stderr)
+
 
 class TestGuardFilesAndBashSchema3AndPluginRoots(unittest.TestCase):
     def _run_hook(
@@ -372,6 +536,7 @@ class TestGuardFilesAndBashSchema3AndPluginRoots(unittest.TestCase):
         env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "HOME": str(home),
+            "USERPROFILE": str(home),
             "CLAUDE_PROJECT_DIR": str(cwd),
             "LC_ALL": "C",
             "LANG": "C",
@@ -379,12 +544,14 @@ class TestGuardFilesAndBashSchema3AndPluginRoots(unittest.TestCase):
         if extra_env:
             env.update(extra_env)
         return subprocess.run(
-            [sys.executable, "-I", str(HOOKS_DIR / script)],
+            [sys.executable, "-I", "-X", "utf8", str(HOOKS_DIR / script)],
             cwd=str(cwd),
             env=env,
             input=json.dumps(payload),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=15,
         )
 
@@ -436,8 +603,8 @@ class TestGuardFilesAndBashSchema3AndPluginRoots(unittest.TestCase):
                 "echo '{}' > ~/.claude/plugins/installed_plugins.json",
                 "echo '{}' > ~/.claude/plugins/known_marketplaces.json",
                 "rm ~/.claude/.claude-harness-hardening.json",
-                f"rm {PLUGIN_DIR}/hooks/guard_bash.py",
-                f"echo x > {dev_plugin}/hooks/evil.py",
+                f'rm "{PLUGIN_DIR.as_posix()}/hooks/guard_bash.py"',
+                f'echo x > "{dev_plugin.as_posix()}/hooks/evil.py"',
                 'rm "${CLAUDE_PLUGIN_ROOT}/hooks/guard_bash.py"',
             ]
             for cmd in blocked_cmds:
@@ -454,12 +621,113 @@ class TestGuardFilesAndBashSchema3AndPluginRoots(unittest.TestCase):
             # guard_bash.py allows writing to ~/.claude/plugins/data/**
             res_bash_ok = self._run_hook(
                 "guard_bash.py",
-                {"tool_input": {"command": f"echo '{{}}' > {allowed_data}"}},
+                {"tool_input": {"command": f'echo \'{{}}\' > "{Path(allowed_data).as_posix()}"'}},
                 home=home,
                 cwd=repo,
                 extra_env={"CLAUDE_PLUGIN_ROOT": str(dev_plugin)},
             )
             self.assertEqual(res_bash_ok.returncode, 0, res_bash_ok.stderr)
+
+    def test_guard_files_win32_backslash_msys_and_drive_absolute_paths(self) -> None:
+        from unittest import mock
+
+        hooks_str = str(HOOKS_DIR)
+        if hooks_str not in sys.path:
+            sys.path.insert(0, hooks_str)
+        import _harness_platform
+        import guard_files
+
+        with (
+            mock.patch.object(_harness_platform, "IS_WINDOWS", True),
+            mock.patch.dict(
+                os.environ,
+                {
+                    "PROTECTED_TEST_GLOBS": "tests/*",
+                    "CLAUDE_PLAN_STATE_HOME": r"C:\Users\Alice\custom-plan-state",
+                },
+                clear=False,
+            ),
+        ):
+            for blocked in (
+                r"C:\repo\justfile",
+                r"C:\repo\tests\test_app.py",
+                r"C:\Users\Alice\custom-plan-state\active.json",
+                "/c/Users/Alice/.local/bin/claude-harness",
+                "/c/Users/Alice/.claude/settings.json",
+                "~/.local/bin/claude-harness",
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    guard_files.check(blocked, "C:/repo", "C:/Users/Alice", opted=True)
+                self.assertEqual(ctx.exception.code, 2, f"guard_files missed {blocked}")
+
+            # C:/outside/justfile is absolute outside C:/repo, NOT relative to C:/repo
+            guard_files.check("C:/outside/justfile", "C:/repo", "C:/Users/Alice", opted=True)
+
+    def test_guard_bash_win32_exes_py_launcher_opaque_shells_and_msys(self) -> None:
+        from unittest import mock
+
+        hooks_str = str(HOOKS_DIR)
+        if hooks_str not in sys.path:
+            sys.path.insert(0, hooks_str)
+        import _harness_platform
+        import guard_bash
+
+        with tempfile.TemporaryDirectory() as td:
+            dev_plugin = Path(td) / "dev-plugin"
+            dev_plugin.mkdir()
+            with (
+                mock.patch.object(_harness_platform, "IS_WINDOWS", True),
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "HOME": "C:/Users/Alice",
+                        "CLAUDE_PLUGIN_ROOT": str(dev_plugin),
+                    },
+                    clear=False,
+                ),
+            ):
+                import base64
+
+                ps_b64 = base64.b64encode("rm .claude/settings.json".encode("utf-16-le")).decode("ascii")
+                ps_git_b64 = base64.b64encode("git commit --no-verify".encode("utf-16-le")).decode("ascii")
+                blocked_cmds = [
+                    "git.exe commit --no-verify",
+                    "python.exe -c \"open('.claude/settings.json','w')\"",
+                    "py -3 -c \"open('.claude/settings.json','w')\"",
+                    "py.exe -3.12 -c \"open('.claude/settings.json','w')\"",
+                    'powershell -c "rm .claude/settings.json"',
+                    'pwsh.exe -Command "Remove-Item ~/.claude/CLAUDE.md"',
+                    f"powershell -EncodedCommand {ps_b64}",
+                    f"pwsh -enc {ps_b64}",
+                    f"powershell -EncodedCommand:{ps_git_b64}",
+                    f"powershell -enc:{ps_b64}",
+                    f"pwsh -e:{ps_git_b64}",
+                    'powershell -Command:"git commit --no-verify"',
+                    'powershell -c:"rm .claude/settings.json"',
+                    "powershell -File:.claude/settings.json",
+                    f"powershell -ExecutionPolicy Bypass -EncodedCommand:{ps_git_b64}",
+                    'powershell -ExecutionPolicy -c -Command "rm .claude/settings.json"',
+                    'powershell -WindowStyle Hidden "git commit --no-verify"',
+                    r'cmd /c "del .git\hooks\pre-commit"',
+                    r'cmd //c "git commit --no-verify"',
+                    r'cmd //k "del .git\hooks\pre-commit"',
+                    r'cmd.exe /k "echo x > .claude\settings.json"',
+                    'wsl bash -c "rm .claude/settings.json"',
+                    r'cscript //nologo ".claude\hooks\evil.vbs"',
+                    r'wscript ".claude\settings.json"',
+                    "rm /c/Users/Alice/.claude/settings.json",
+                ]
+                for cmd in blocked_cmds:
+                    with self.assertRaises(SystemExit) as ctx:
+                        guard_bash._check_command(cmd, optin=True, history_blocked=False)
+                    self.assertEqual(ctx.exception.code, 2, f"guard_bash missed {cmd!r}")
+
+                for allowed in (
+                    'powershell -c "Get-Date"',
+                    'cmd /c "echo hello"',
+                    r'cmd /c "echo C:\Users\Alice\project\app.py"',
+                ):
+                    guard_bash._check_command(allowed, optin=True, history_blocked=False)
 
 
 class TestVerifySessionRM5RM7(unittest.TestCase):
@@ -474,6 +742,7 @@ class TestVerifySessionRM5RM7(unittest.TestCase):
         env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "HOME": str(home),
+            "USERPROFILE": str(home),
             "LC_ALL": "C",
             "LANG": "C",
         }
@@ -564,6 +833,11 @@ class TestVerifySessionRM5RM7(unittest.TestCase):
                 json.dumps(_hardened_settings_dict("~/.claude")),
                 encoding="utf-8",
             )
+            if sys.platform == "win32":
+                (cdir / ".claude-harness-hardening.json").write_text(
+                    json.dumps({"schema": 3, "allow_uncontained_windows": True}),
+                    encoding="utf-8",
+                )
             res = self._run_session(
                 {"hook_event_name": "SessionStart", "session_id": "s1"},
                 home=home,
@@ -571,8 +845,11 @@ class TestVerifySessionRM5RM7(unittest.TestCase):
                 extra_env={"CLAUDE_PROJECT_DIR": str(home)},
             )
             self.assertEqual(res.returncode, 0, res.stderr)
-            self.assertEqual(res.stdout.strip(), "")
-            self.assertEqual(res.stderr.strip(), "")
+            if sys.platform == "win32":
+                self.assertIn("NOTICE", res.stderr)
+            else:
+                self.assertEqual(res.stdout.strip(), "")
+                self.assertEqual(res.stderr.strip(), "")
 
             # Unhardened UserPromptSubmit must NEVER emit additionalContext
             unhardened_home = tmp / "uhome"
@@ -585,6 +862,48 @@ class TestVerifySessionRM5RM7(unittest.TestCase):
             )
             self.assertEqual(res_ups.returncode, 0, res_ups.stderr)
             self.assertEqual(res_ups.stdout.strip(), "")
+
+    def test_hardened_no_sandbox_emits_notice_to_stderr_and_context(self) -> None:
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from unittest import mock
+
+        hooks_str = str(HOOKS_DIR)
+        if hooks_str not in sys.path:
+            sys.path.insert(0, hooks_str)
+        import verify_session
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            (home / ".claude").mkdir(parents=True)
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home), "CLAUDE_PROJECT_DIR": str(home)}, clear=False),
+                mock.patch.object(
+                    verify_session._harness_state,
+                    "host_hardening_status",
+                    return_value=("hardened_no_sandbox", []),
+                ),
+                mock.patch.object(verify_session._harness_state, "detect_legacy_v2", return_value=[]),
+                mock.patch.object(
+                    sys,
+                    "stdin",
+                    io.StringIO(json.dumps({"hook_event_name": "SessionStart", "session_id": "s1"})),
+                ),
+                redirect_stdout(out_buf),
+                redirect_stderr(err_buf),
+            ):
+                rc = verify_session.main()
+            self.assertEqual(rc, 0)
+            self.assertIn("NOTICE", err_buf.getvalue())
+            self.assertIn("WSL2", err_buf.getvalue())
+            self.assertIn("bwrap", err_buf.getvalue())
+            out = json.loads(out_buf.getvalue())
+            ctx = out["hookSpecificOutput"]["additionalContext"]
+            self.assertIn("NOTICE", ctx)
+            self.assertIn("WSL2", ctx)
+            self.assertIn("bwrap", ctx)
 
 
 class TestVerifyOnStopRM5(unittest.TestCase):
@@ -677,6 +996,62 @@ class TestVerifyOnStopRM5(unittest.TestCase):
                 timeout=30,
             )
             self.assertEqual(res_drift.returncode, 2, "degraded_drift must ignore stop-*.json verified cache")
+
+    def test_win32_helpers_norm_cmd_which_trusted_venv_scripts_and_strict_hardened(self) -> None:
+        from unittest import mock
+
+        hooks_str = str(HOOKS_DIR)
+        if hooks_str not in sys.path:
+            sys.path.insert(0, hooks_str)
+        import _harness_platform
+        import verify_on_stop
+
+        self.assertTrue(
+            verify_on_stop.not_runnable(
+                [r"C:\tools\uv.EXE", "run", "pytest"],
+                subprocess.CompletedProcess(["uv"], 1, stdout="", stderr="error: no uv"),
+            )
+        )
+        self.assertTrue(
+            verify_on_stop.not_runnable(
+                [r"C:\tools\poetry.cmd", "run", "pytest"],
+                subprocess.CompletedProcess(["poetry"], 1, stdout="", stderr="Command not found"),
+            )
+        )
+
+        with (
+            mock.patch.object(_harness_platform, "IS_WINDOWS", True),
+            mock.patch.object(os, "pathsep", ";"),
+            mock.patch.dict(
+                os.environ,
+                {"PATH": r"C:\repo\bin;c:\REPO\tools;C:\Tools"},
+                clear=False,
+            ),
+            mock.patch.object(verify_on_stop.shutil, "which", return_value=r"C:\Tools\ruff.exe") as m_which,
+        ):
+            got = verify_on_stop.which_trusted("ruff", Path("C:/repo"))
+            self.assertEqual(got, r"C:\Tools\ruff.exe")
+            m_which.assert_called_once_with("ruff", path=r"C:\Tools")
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            scripts = repo / ".venv" / "Scripts"
+            scripts.mkdir(parents=True)
+            pytest_exe = scripts / "pytest.exe"
+            pytest_exe.write_text("", encoding="utf-8")
+            with (
+                mock.patch.object(_harness_platform, "IS_WINDOWS", True),
+                mock.patch.object(_harness_platform, "is_windows", return_value=True),
+            ):
+                runners = verify_on_stop.PythonRunners(repo, repo)
+                self.assertEqual(verify_on_stop.python_tool(runners, "pytest"), [str(pytest_exe)])
+
+        with mock.patch.object(
+            verify_on_stop._harness_state,
+            "host_hardening_status",
+            return_value=("hardened_no_sandbox", []),
+        ):
+            self.assertFalse(verify_on_stop._is_host_hardened("/tmp/home"))
 
 
 class TestVerificationAgentSkillsKitAndSelftest(unittest.TestCase):
