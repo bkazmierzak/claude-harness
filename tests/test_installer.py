@@ -18,8 +18,69 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+CORE_RUNTIME_DIR = REPO_ROOT / "core" / "runtime"
+if str(CORE_RUNTIME_DIR) not in sys.path:
+    sys.path.insert(0, str(CORE_RUNTIME_DIR))
+import _harness_platform  # noqa: E402
+
 INSTALL_SH = REPO_ROOT / "install.sh"
 CLI_BIN = REPO_ROOT / "bin" / "claude-harness"
+GIT_BASH = _harness_platform.resolve_git_bash() or shutil.which("bash") or "bash"
+_WIN_GIT_USR_BIN = str(Path(GIT_BASH).parent) if sys.platform == "win32" else ""
+
+_MINIMAL_POSIX_TOOLS: tuple[str, ...] = (
+    "sh",
+    "bash",
+    "cat",
+    "mkdir",
+    "rm",
+    "cp",
+    "mv",
+    "chmod",
+    "grep",
+    "sed",
+    "tr",
+    "dirname",
+    "basename",
+    "mktemp",
+    "date",
+    "printf",
+    "uname",
+    "env",
+    "head",
+    "tail",
+    "wc",
+    "sort",
+    "uniq",
+    "touch",
+    "ln",
+    "awk",
+    "tar",
+    "gzip",
+    "curl",
+)
+
+
+def _link_or_shim_tools(dst_dir: Path, names: tuple[str, ...]) -> None:
+    """Populate an isolated bin dir with selected real POSIX tools (never python/python3/py)."""
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        if name == "bash":
+            found = GIT_BASH
+        else:
+            found = shutil.which(name) or (shutil.which(name, path=_WIN_GIT_USR_BIN) if _WIN_GIT_USR_BIN else None)
+        if not found:
+            continue
+        dst = dst_dir / name
+        if dst.exists():
+            continue
+        if sys.platform == "win32":
+            _make_executable(dst, f'#!/bin/sh\nexec "{Path(found).as_posix()}" "$@"\n')
+        else:
+            try:
+                os.symlink(found, dst)
+            except OSError:
+                _make_executable(dst, f'#!/bin/sh\nexec "{found}" "$@"\n')
 
 
 def _make_executable(path: Path, content: str) -> None:
@@ -129,6 +190,8 @@ class BaseInstallerTest(unittest.TestCase):
             path_parts.insert(0, str(self.bin_dir))
         py_dir = str(Path(sys.executable).resolve().parent)
         path_parts.append(py_dir)
+        if _WIN_GIT_USR_BIN:
+            path_parts.append(_WIN_GIT_USR_BIN)
         path_parts.append(sys_path)
 
         empty_cfg = self.tmp_root / ".empty-gitconfig"
@@ -160,13 +223,20 @@ class BaseInstallerTest(unittest.TestCase):
         stdin_text: str | None = None,
         cwd: Path | None = None,
     ) -> subprocess.CompletedProcess[str]:
+        actual_cmd = list(cmd)
+        if actual_cmd and actual_cmd[0] == "bash":
+            actual_cmd[0] = GIT_BASH
+        elif sys.platform == "win32" and actual_cmd and Path(actual_cmd[0]).name == "claude-harness":
+            actual_cmd = [GIT_BASH, *actual_cmd]
         return subprocess.run(
-            cmd,
+            actual_cmd,
             cwd=str(cwd or REPO_ROOT),
             env=env or self.base_env(),
             input=stdin_text,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=90,
         )
 
@@ -192,10 +262,12 @@ class TestPrereqsAndGuards(BaseInstallerTest):
             fake_bin / "python3",
             "#!/bin/sh\nif [ \"${1:-}\" = \"--version\" ]; then echo \"Python 3.8.10\"; exit 0; fi\nexit 1\n",
         )
+        clean_bin = self.tmp_root / "clean-bin-oldpy"
+        _link_or_shim_tools(clean_bin, _MINIMAL_POSIX_TOOLS)
         env = self.base_env()
-        env["PATH"] = f"{fake_bin}{os.pathsep}/usr/bin{os.pathsep}/bin"
+        env["PATH"] = f"{fake_bin}{os.pathsep}{clean_bin}"
         res = self.run_cmd(["bash", str(CLI_BIN), "harden"], env=env)
-        self.assertEqual(res.returncode, 2)
+        self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
         self.assertIn("3.9", res.stderr)
 
     def test_windowsapps_python3_warning(self) -> None:
@@ -211,19 +283,20 @@ class TestPrereqsAndGuards(BaseInstallerTest):
         )
         fake_uname = self.tmp_root / "fake-bin"
         _make_executable(fake_uname / "uname", "#!/bin/sh\necho MINGW64_NT-10.0\n")
+        clean_bin = self.tmp_root / "clean-bin-winapps"
+        _link_or_shim_tools(clean_bin, _MINIMAL_POSIX_TOOLS)
 
         # With WindowsApps/python3 failing and valid python later on PATH, status succeeds cleanly.
         env_ok = self.base_env()
-        env_ok["PATH"] = f"{fake_uname}{os.pathsep}{win_dir}{os.pathsep}{real_py_dir}{os.pathsep}{self.stub_bin}{os.pathsep}/usr/bin{os.pathsep}/bin"
+        env_ok["PATH"] = f"{fake_uname}{os.pathsep}{win_dir}{os.pathsep}{real_py_dir}{os.pathsep}{self.stub_bin}{os.pathsep}{clean_bin}"
         res = self.run_cmd(["bash", str(CLI_BIN), "status"], env=env_ok)
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
         # Without any valid python/py fallback, WindowsApps stub is rejected with exit 2.
         env_fail = self.base_env()
-        env_fail["PATH"] = f"{fake_uname}{os.pathsep}{win_dir}{os.pathsep}{self.stub_bin}{os.pathsep}/usr/bin{os.pathsep}/bin"
-        # Ensure /usr/bin/python3 does not hide the WindowsApps test if present
+        env_fail["PATH"] = f"{fake_uname}{os.pathsep}{win_dir}{os.pathsep}{self.stub_bin}{os.pathsep}{clean_bin}"
         res_fail = self.run_cmd(["bash", str(CLI_BIN), "status"], env=env_fail)
-        self.assertEqual(res_fail.returncode, 2)
+        self.assertEqual(res_fail.returncode, 2, res_fail.stdout + res_fail.stderr)
         self.assertIn("WindowsApps", res_fail.stderr)
 
     def test_resolve_python_skips_windowsapps_stub(self) -> None:
@@ -237,8 +310,10 @@ class TestPrereqsAndGuards(BaseInstallerTest):
             real_py_dir / "python",
             f"#!/bin/sh\nexec \"{Path(sys.executable).as_posix()}\" \"$@\"\n",
         )
+        clean_bin = self.tmp_root / "clean-bin-skip-winapps"
+        _link_or_shim_tools(clean_bin, _MINIMAL_POSIX_TOOLS)
         env = self.base_env()
-        env["PATH"] = f"{win_dir}{os.pathsep}{real_py_dir}{os.pathsep}{self.stub_bin}{os.pathsep}/usr/bin{os.pathsep}/bin"
+        env["PATH"] = f"{win_dir}{os.pathsep}{real_py_dir}{os.pathsep}{self.stub_bin}{os.pathsep}{clean_bin}"
 
         res_inst = self.run_cmd(["bash", str(INSTALL_SH), "--dry-run"], env=env)
         self.assertEqual(res_inst.returncode, 0, res_inst.stdout + res_inst.stderr)
@@ -255,7 +330,7 @@ class TestPrereqsAndGuards(BaseInstallerTest):
             f"#!/bin/sh\nif [ \"${{1:-}}\" = \"-3\" ]; then shift; exec \"{Path(sys.executable).as_posix()}\" \"$@\"; fi\nexit 1\n",
         )
         env_py = self.base_env()
-        env_py["PATH"] = f"{win_dir}{os.pathsep}{py_launcher_dir}{os.pathsep}{self.stub_bin}{os.pathsep}/usr/bin{os.pathsep}/bin"
+        env_py["PATH"] = f"{win_dir}{os.pathsep}{py_launcher_dir}{os.pathsep}{self.stub_bin}{os.pathsep}{clean_bin}"
         res_py = self.run_cmd(["bash", str(CLI_BIN), "status", "--json"], env=env_py)
         self.assertEqual(res_py.returncode, 0, res_py.stdout + res_py.stderr)
         self.assertEqual(json.loads(res_py.stdout)["action"], "status")
@@ -342,7 +417,7 @@ class TestInstallScriptV03(BaseInstallerTest):
     def test_local_checkout_install_is_non_mutating_to_claude_dir_and_path_hint(self) -> None:
         res_hint = self.run_cmd(["bash", str(INSTALL_SH)], env=self.base_env(include_bin_dir=False))
         self.assertEqual(res_hint.returncode, 0, res_hint.stdout + res_hint.stderr)
-        self.assertIn(f'export PATH="{self.bin_dir}:$PATH"', res_hint.stdout)
+        self.assertIn(f'export PATH="{self.bin_dir.as_posix()}:$PATH"', res_hint.stdout)
         self.assertTrue((self.bin_dir / "claude-harness").is_file())
         self.assertTrue(os.access(self.bin_dir / "claude-harness", os.X_OK))
         self.assertTrue((self.share_dir / "core" / "harden.py").is_file())
@@ -479,7 +554,7 @@ class TestInstallScriptV03(BaseInstallerTest):
         _make_executable(
             crlf_py_dir / "python3",
             f"""#!/bin/sh
-"{Path(sys.executable).as_posix()}" "$@" | awk '{{printf "%s\\r\\n", $0}}'
+"{Path(sys.executable).as_posix()}" "$@" | awk '{{sub(/\\r$/, ""); printf "%s\\r\\n", $0}}'
 """,
         )
         env = self.base_env()
@@ -713,7 +788,7 @@ class TestCliLifecycleAndInitRepo(BaseInstallerTest):
         _make_executable(
             crlf_py_dir / "python3",
             f"""#!/bin/sh
-"{Path(sys.executable).as_posix()}" "$@" | awk '{{printf "%s\\r\\n", $0}}'
+"{Path(sys.executable).as_posix()}" "$@" | awk '{{sub(/\\r$/, ""); printf "%s\\r\\n", $0}}'
 """,
         )
         repo = self._make_uv_git_repo("repo-backslash")

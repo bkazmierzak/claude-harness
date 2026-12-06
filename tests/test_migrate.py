@@ -115,7 +115,7 @@ class TestMigrateV2ToV3(unittest.TestCase):
             created[script] = p
 
         if modify_owned_hook:
-            (self.claude_dir / "hooks" / "guard_bash.py").write_text("# user edited\n", encoding="utf-8")
+            (self.claude_dir / "hooks" / "guard_bash.py").write_text("# user edited\n", encoding="utf-8", newline="\n")
 
         # Legacy agents
         agents_dir = self.claude_dir / "agents"
@@ -138,7 +138,7 @@ class TestMigrateV2ToV3(unittest.TestCase):
         }
         for name, body in agent_payloads.items():
             ap = agents_dir / name
-            ap.write_text(body, encoding="utf-8")
+            ap.write_text(body, encoding="utf-8", newline="\n")
             owned_files[f"agents/{name}"] = _sha256_bytes(body.encode("utf-8"))
 
         # Legacy skills
@@ -151,7 +151,7 @@ class TestMigrateV2ToV3(unittest.TestCase):
         for sname, body in skill_payloads.items():
             sp = self.claude_dir / "skills" / sname / "SKILL.md"
             sp.parent.mkdir(parents=True, exist_ok=True)
-            sp.write_text(body, encoding="utf-8")
+            sp.write_text(body, encoding="utf-8", newline="\n")
             owned_files[f"skills/{sname}/SKILL.md"] = _sha256_bytes(body.encode("utf-8"))
 
         # Custom user agent & skill (must ALWAYS be preserved)

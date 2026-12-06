@@ -13,11 +13,18 @@ import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+CORE_RUNTIME_DIR = REPO_ROOT / "core" / "runtime"
+if str(CORE_RUNTIME_DIR) not in sys.path:
+    sys.path.insert(0, str(CORE_RUNTIME_DIR))
+import _harness_platform  # noqa: E402
+
 KIT_DIR = REPO_ROOT / "plugins" / "verification" / "kit"
 JUSTFILE_TMPL = KIT_DIR / "justfile.template"
 KIT_INSTALL_SH = KIT_DIR / "install.sh"
 BLIND_REVIEW_SH = KIT_DIR / "scripts" / "blind-diff-review.sh"
 VERIFY_SELFTEST_SH = KIT_DIR / "verify-selftest.sh"
+SHELL_BIN = _harness_platform.resolve_git_bash() or shutil.which("bash") or "bash"
+_WIN_GIT_USR_BIN = str(Path(SHELL_BIN).parent) if sys.platform == "win32" else ""
 
 
 def _make_executable(path: Path, content: str) -> None:
@@ -73,15 +80,25 @@ def _git_commit_all(repo: Path, msg: str, global_gitconfig: Path) -> None:
     )
 
 
+def _find_tool(name: str) -> str | None:
+    if name == "bash":
+        return SHELL_BIN
+    return shutil.which(name) or (shutil.which(name, path=_WIN_GIT_USR_BIN) if _WIN_GIT_USR_BIN else None)
+
+
 def _link_or_shim(dst_dir: Path, names: tuple[str, ...]) -> None:
     """Expose selected real tools into an isolated bin dir without leaking unrelated PATH binaries."""
     dst_dir.mkdir(parents=True, exist_ok=True)
     for name in names:
-        found = shutil.which(name)
+        found = _find_tool(name)
         if not found:
             continue
-        dst = dst_dir / Path(found).name
-        if not dst.exists():
+        dst = dst_dir / name
+        if dst.exists():
+            continue
+        if sys.platform == "win32":
+            _make_executable(dst, f'#!/bin/sh\nexec "{Path(found).as_posix()}" "$@"\n')
+        else:
             try:
                 os.symlink(found, dst)
             except OSError:
@@ -139,7 +156,7 @@ class TestKitInstallShWindows(unittest.TestCase):
             _make_executable(
                 stub_bin / "uv",
                 f"""#!/usr/bin/env bash
-printf '%s\\n' "$*" >> "{uv_log}"
+printf '%s\\n' "$*" >> "{uv_log.as_posix()}"
 if [ "${{1:-}}" = "add" ]; then
   echo "ERROR: uv add should not be called when deps exist in uv.lock" >&2
   exit 91
@@ -164,8 +181,12 @@ exit 0
 
             home = tmp / "home"
             home.mkdir()
+            path_parts = [str(stub_bin)]
+            if _WIN_GIT_USR_BIN:
+                path_parts.append(_WIN_GIT_USR_BIN)
+            path_parts.append(os.environ.get("PATH", "/usr/bin:/bin"))
             env = {
-                "PATH": f"{stub_bin}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "PATH": os.pathsep.join(path_parts),
                 "HOME": str(home),
                 "USERPROFILE": str(home),
                 "TMPDIR": str(tmp),
@@ -176,11 +197,13 @@ exit 0
                 "LANG": "C",
             }
             res = subprocess.run(
-                ["bash", str(KIT_INSTALL_SH)],
+                [SHELL_BIN, str(KIT_INSTALL_SH)],
                 cwd=str(repo),
                 env=env,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=30,
             )
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
@@ -208,16 +231,16 @@ exit 0
             (repo / "uv.lock").write_text("version = 1\n", encoding="utf-8")
 
             tool_bin = tmp / "tool-bin"
-            _link_or_shim(tool_bin, ("git", "dirname", "mkdir", "printf"))
+            _link_or_shim(tool_bin, ("bash", "sh", "git", "dirname", "mkdir", "printf", "cat", "tr", "grep", "sed", "rm", "cp", "chmod"))
             _make_executable(tool_bin / "uname", "#!/bin/sh\necho MINGW64_NT-10.0\n")
             _make_executable(tool_bin / "uv", "#!/bin/sh\nexit 0\n")
             # Intentionally omit 'just' so missing-tool die() triggers
 
             res = subprocess.run(
-                ["bash", str(KIT_INSTALL_SH)],
+                [SHELL_BIN, str(KIT_INSTALL_SH)],
                 cwd=str(repo),
                 env={
-                    "PATH": f"{tool_bin}{os.pathsep}/usr/bin{os.pathsep}/bin",
+                    "PATH": str(tool_bin),
                     "HOME": str(tmp),
                     "USERPROFILE": str(tmp),
                     "GIT_CONFIG_GLOBAL": str(empty_gc),
@@ -226,6 +249,8 @@ exit 0
                 },
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=30,
             )
             self.assertNotEqual(res.returncode, 0)
@@ -257,7 +282,7 @@ class TestBlindDiffReviewShWindows(unittest.TestCase):
         return repo, empty_gc
 
     def test_skips_system32_timeout_falls_back_to_perl_and_isolates_userprofile(self) -> None:
-        if shutil.which("perl") is None or shutil.which("jq") is None:
+        if _find_tool("perl") is None or _find_tool("jq") is None:
             self.skipTest("perl and jq required for blind-diff-review.sh test")
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -268,7 +293,7 @@ class TestBlindDiffReviewShWindows(unittest.TestCase):
             _make_executable(
                 sys32 / "timeout",
                 f"""#!/bin/sh
-echo "called $*" > "{sys32_marker}"
+echo "called $*" > "{sys32_marker.as_posix()}"
 echo "ERROR: Invalid syntax." >&2
 exit 99
 """,
@@ -278,6 +303,8 @@ exit 99
             _link_or_shim(
                 clean_bin,
                 (
+                    "bash",
+                    "sh",
                     "git",
                     "jq",
                     "perl",
@@ -302,7 +329,7 @@ exit 99
             mock_claude = tmp / "mock-claude"
             _make_executable(
                 mock_claude,
-                f"""#!{sys.executable}
+                f"""#!{Path(sys.executable).as_posix()}
 import json, os, sys
 
 args = sys.argv[1:]
@@ -318,11 +345,11 @@ sys.exit(0)
             )
 
             env = {
-                "PATH": f"{sys32}{os.pathsep}{clean_bin}{os.pathsep}/usr/bin{os.pathsep}/bin",
+                "PATH": f"{sys32}{os.pathsep}{clean_bin}",
                 "HOME": str(outer_home),
                 "USERPROFILE": str(outer_home),
                 "TMPDIR": str(tmp),
-                "REVIEW_CLAUDE_BIN": str(mock_claude),
+                "REVIEW_CLAUDE_BIN": mock_claude.as_posix(),
                 "GIT_CONFIG_GLOBAL": str(empty_gc),
                 "GIT_CONFIG_NOSYSTEM": "1",
                 "GIT_CEILING_DIRECTORIES": str(tmp),
@@ -330,11 +357,13 @@ sys.exit(0)
                 "LANG": "C",
             }
             res = subprocess.run(
-                ["bash", str(BLIND_REVIEW_SH), "--staged", "--reviewer", "claude"],
+                [SHELL_BIN, str(BLIND_REVIEW_SH), "--staged", "--reviewer", "claude"],
                 cwd=str(repo),
                 env=env,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=30,
             )
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
@@ -343,11 +372,17 @@ sys.exit(0)
             self.assertTrue(retry_env_log.is_file(), "Auth retry was not executed")
             retry_env = json.loads(retry_env_log.read_text(encoding="utf-8"))
             self.assertIsNotNone(retry_env["HOME"])
-            self.assertEqual(retry_env["USERPROFILE"], retry_env["HOME"])
-            self.assertNotEqual(retry_env["USERPROFILE"], str(outer_home))
+            self.assertEqual(
+                _harness_platform.path_key_str(retry_env["USERPROFILE"]),
+                _harness_platform.path_key_str(retry_env["HOME"]),
+            )
+            self.assertNotEqual(
+                _harness_platform.path_key_str(retry_env["USERPROFILE"]),
+                _harness_platform.path_key_str(str(outer_home)),
+            )
 
     def test_prefers_gnu_timeout_after_system32_stub(self) -> None:
-        if shutil.which("jq") is None:
+        if _find_tool("jq") is None:
             self.skipTest("jq required for blind-diff-review.sh test")
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -357,7 +392,7 @@ sys.exit(0)
             sys32_marker = tmp / "sys32-timeout-called"
             _make_executable(
                 sys32 / "timeout",
-                f'#!/bin/sh\ntouch "{sys32_marker}"\nexit 99\n',
+                f'#!/bin/sh\ntouch "{sys32_marker.as_posix()}"\nexit 99\n',
             )
 
             gnu_bin = tmp / "gnu-bin"
@@ -369,7 +404,7 @@ if [ "${{1:-}}" = "--version" ]; then
   echo "timeout (GNU coreutils) 9.4"
   exit 0
 fi
-printf '%s\\n' "$*" > "{gnu_marker}"
+printf '%s\\n' "$*" > "{gnu_marker.as_posix()}"
 shift
 exec "$@"
 """,
@@ -378,13 +413,13 @@ exec "$@"
             clean_bin = tmp / "clean-bin"
             _link_or_shim(
                 clean_bin,
-                ("git", "jq", "cat", "mktemp", "tr", "grep", "sed", "mkdir", "rm", "cp", "date", "ln"),
+                ("bash", "sh", "git", "jq", "cat", "mktemp", "tr", "grep", "sed", "mkdir", "rm", "cp", "date", "ln"),
             )
 
             mock_claude = tmp / "mock-claude"
             _make_executable(
                 mock_claude,
-                f"""#!{sys.executable}
+                f"""#!{Path(sys.executable).as_posix()}
 import json, sys
 print(json.dumps({{"is_error": False, "result": "NO_FINDINGS\\n", "permission_denials": []}}))
 sys.exit(0)
@@ -392,21 +427,23 @@ sys.exit(0)
             )
 
             res = subprocess.run(
-                ["bash", str(BLIND_REVIEW_SH), "--staged", "--reviewer", "claude"],
+                [SHELL_BIN, str(BLIND_REVIEW_SH), "--staged", "--reviewer", "claude"],
                 cwd=str(repo),
                 env={
-                    "PATH": f"{sys32}{os.pathsep}{gnu_bin}{os.pathsep}{clean_bin}{os.pathsep}/usr/bin{os.pathsep}/bin",
+                    "PATH": f"{sys32}{os.pathsep}{gnu_bin}{os.pathsep}{clean_bin}",
                     "HOME": str(tmp),
                     "USERPROFILE": str(tmp),
                     "TMPDIR": str(tmp),
                     "ANTHROPIC_API_KEY": "sk-test-123",
-                    "REVIEW_CLAUDE_BIN": str(mock_claude),
+                    "REVIEW_CLAUDE_BIN": mock_claude.as_posix(),
                     "GIT_CONFIG_GLOBAL": str(empty_gc),
                     "GIT_CONFIG_NOSYSTEM": "1",
                     "GIT_CEILING_DIRECTORIES": str(tmp),
                 },
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=30,
             )
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
@@ -435,7 +472,7 @@ class TestVerifySelftestShWindows(unittest.TestCase):
             _make_executable(
                 ver_dir / "selftest.sh",
                 f"""#!/usr/bin/env bash
-printf '%s|%s\\n' "$1" "$2" > "{selftest_log}"
+printf '%s|%s\\n' "$1" "$2" > "{selftest_log.as_posix()}"
 echo "selftest: 1/1 passed"
 exit 0
 """,
@@ -450,11 +487,11 @@ exit 0
             winapps_marker = tmp / "winapps-called"
             _make_executable(
                 winapps / "python3",
-                f'#!/bin/sh\ntouch "{winapps_marker}"\nexit 9009\n',
+                f'#!/bin/sh\ntouch "{winapps_marker.as_posix()}"\nexit 9009\n',
             )
 
             py_bin = tmp / "py-bin"
-            _make_executable(py_bin / "python", f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+            _make_executable(py_bin / "python", f'#!/bin/sh\nexec "{Path(sys.executable).as_posix()}" "$@"\n')
             _make_executable(
                 py_bin / "ast-grep",
                 """#!/usr/bin/env bash
@@ -501,11 +538,11 @@ exit 0
             tool_bin = tmp / "tool-bin"
             _link_or_shim(
                 tool_bin,
-                ("bash", "git", "cat", "mkdir", "rm", "grep", "dirname", "tr", "printf", "mktemp", "chmod"),
+                ("bash", "sh", "git", "cat", "mkdir", "rm", "grep", "dirname", "tr", "printf", "mktemp", "chmod", "touch"),
             )
 
             res = subprocess.run(
-                ["bash", str(VERIFY_SELFTEST_SH)],
+                [SHELL_BIN, str(VERIFY_SELFTEST_SH)],
                 cwd=str(repo),
                 env={
                     "PATH": f"{winapps}{os.pathsep}{py_bin}{os.pathsep}{tool_bin}",
@@ -519,14 +556,22 @@ exit 0
                 },
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=30,
             )
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertFalse(winapps_marker.exists(), "WindowsApps/python3 stub must be skipped")
             self.assertTrue(selftest_log.is_file(), "verification plugin selftest.sh was not invoked")
             hooks_arg, py_arg = selftest_log.read_text(encoding="utf-8").strip().split("|", 1)
-            self.assertEqual(hooks_arg, str(ver_dir / "hooks"))
-            self.assertEqual(py_arg, str(py_bin / "python"))
+            self.assertEqual(
+                _harness_platform.path_key_str(hooks_arg),
+                _harness_platform.path_key_str(str(ver_dir / "hooks")),
+            )
+            self.assertEqual(
+                _harness_platform.path_key_str(py_arg),
+                _harness_platform.path_key_str(str(py_bin / "python")),
+            )
 
     def test_falls_back_to_py_launcher_when_python3_and_python_absent(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -540,7 +585,7 @@ exit 0
             _make_executable(
                 ver_dir / "selftest.sh",
                 f"""#!/usr/bin/env bash
-printf '%s|%s\\n' "$1" "$2" > "{selftest_log}"
+printf '%s|%s\\n' "$1" "$2" > "{selftest_log.as_posix()}"
 echo "selftest: 1/1 passed"
 exit 0
 """,
@@ -557,7 +602,7 @@ exit 0
                 f"""#!/bin/sh
 if [ "${{1:-}}" = "-3" ]; then
   shift
-  exec "{sys.executable}" "$@"
+  exec "{Path(sys.executable).as_posix()}" "$@"
 fi
 exit 99
 """,
@@ -582,7 +627,7 @@ exit 0
                 py_bin / "jq",
                 f"""#!/usr/bin/env bash
 case "$*" in
-  *installPath*) printf '%s\\n' {str(ver_dir)!r} ;;
+  *installPath*) printf '%s\\n' {shlex.quote(ver_dir.as_posix())} ;;
   *ruleId*) printf '1\\n' ;;
   *length*) printf '0\\n' ;;
 esac
@@ -593,12 +638,12 @@ exit 0
             tool_bin = tmp / "tool-bin"
             _link_or_shim(
                 tool_bin,
-                ("bash", "git", "cat", "mkdir", "rm", "grep", "dirname", "tr", "printf", "mktemp", "chmod"),
+                ("bash", "sh", "git", "cat", "mkdir", "rm", "grep", "dirname", "tr", "printf", "mktemp", "chmod"),
             )
 
             # Isolate PATH so no system python3/python leaks in
             res = subprocess.run(
-                ["/bin/bash", str(VERIFY_SELFTEST_SH)],
+                [SHELL_BIN, str(VERIFY_SELFTEST_SH)],
                 cwd=str(repo),
                 env={
                     "PATH": f"{py_bin}{os.pathsep}{tool_bin}",
@@ -612,6 +657,8 @@ exit 0
                 },
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=30,
             )
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
@@ -619,8 +666,14 @@ exit 0
                 selftest_log.is_file(), "verification plugin selftest.sh was not invoked via py -3"
             )
             hooks_arg, py_arg = selftest_log.read_text(encoding="utf-8").strip().split("|", 1)
-            self.assertEqual(hooks_arg, str(ver_dir / "hooks"))
-            self.assertEqual(py_arg, str(Path(sys.executable)))
+            self.assertEqual(
+                _harness_platform.path_key_str(hooks_arg),
+                _harness_platform.path_key_str(str(ver_dir / "hooks")),
+            )
+            self.assertEqual(
+                _harness_platform.path_key_str(py_arg),
+                _harness_platform.path_key_str(str(Path(sys.executable))),
+            )
 
     def test_py_launcher_without_sys_executable_uses_single_token_wrapper_and_cleans_up(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -636,7 +689,7 @@ exit 0
                 ver_dir / "selftest.sh",
                 f"""#!/usr/bin/env bash
 out=$("$2" -c 'import sys; print(sys.version_info[0])' 2>&1) || exit 1
-printf '%s|%s|%s\\n' "$1" "$2" "$out" > "{selftest_log}"
+printf '%s|%s|%s\\n' "$1" "$2" "$out" > "{selftest_log.as_posix()}"
 echo "selftest: 1/1 passed"
 exit 0
 """,
@@ -660,7 +713,7 @@ if [ "${{1:-}}" = "-3" ]; then
       exit 0
       ;;
   esac
-  exec "{sys.executable}" "$@"
+  exec "{Path(sys.executable).as_posix()}" "$@"
 fi
 exit 99
 """,
@@ -683,7 +736,7 @@ exit 0
                 py_bin / "jq",
                 f"""#!/usr/bin/env bash
 case "$*" in
-  *installPath*) printf '%s\\n' {str(ver_dir)!r} ;;
+  *installPath*) printf '%s\\n' {shlex.quote(ver_dir.as_posix())} ;;
   *ruleId*) printf '1\\n' ;;
   *length*) printf '0\\n' ;;
 esac
@@ -694,13 +747,13 @@ exit 0
             tool_bin = tmp / "tool-bin"
             _link_or_shim(
                 tool_bin,
-                ("bash", "git", "cat", "mkdir", "rm", "grep", "dirname", "tr", "printf", "mktemp", "chmod"),
+                ("bash", "sh", "git", "cat", "mkdir", "rm", "grep", "dirname", "tr", "printf", "mktemp", "chmod"),
             )
 
             shim_dir = tmp / "shim-tmp"
             shim_dir.mkdir()
             res = subprocess.run(
-                ["/bin/bash", str(VERIFY_SELFTEST_SH)],
+                [SHELL_BIN, str(VERIFY_SELFTEST_SH)],
                 cwd=str(repo),
                 env={
                     "PATH": f"{py_bin}{os.pathsep}{tool_bin}",
@@ -714,12 +767,17 @@ exit 0
                 },
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=30,
             )
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertTrue(selftest_log.is_file())
             hooks_arg, py_arg, py_out = selftest_log.read_text(encoding="utf-8").strip().split("|", 2)
-            self.assertEqual(hooks_arg, str(ver_dir / "hooks"))
+            self.assertEqual(
+                _harness_platform.path_key_str(hooks_arg),
+                _harness_platform.path_key_str(str(ver_dir / "hooks")),
+            )
             self.assertNotIn(" ", py_arg)
             self.assertEqual(py_out.strip(), "3")
             self.assertEqual(list(shim_dir.glob("verify-selftest-py.*")), [])

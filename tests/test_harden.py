@@ -479,7 +479,8 @@ class TestHardenEngine(unittest.TestCase):
         if sys.platform == "win32":
             self.assertEqual(d1["hardening_state"], "hardened_no_sandbox")
             self.assertFalse(d1["hmac_key"]["present"])
-            self.assertEqual(d1["hmac_key"]["mode"], "ntfs-default")
+            self.assertFalse(d1["hmac_key"]["expected"])
+            self.assertIsNone(d1["hmac_key"]["mode"])
         else:
             self.assertEqual(d1["hardening_state"], "hardened")
             self.assertTrue(d1["hmac_key"]["present"])

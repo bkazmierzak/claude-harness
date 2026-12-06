@@ -138,6 +138,7 @@ EOF
       else
         local shim _tmp
         _tmp=${TMPDIR:-/tmp}
+        _tmp=${_tmp//\\//}
         _tmp=${_tmp%/}
         shim=$(mktemp "$_tmp/verify-selftest-py.XXXXXX" 2>/dev/null || printf '%s' "$_tmp/verify-selftest-py.$$")
         printf '#!/usr/bin/env bash\nexec %q -3 "$@"\n' "$cand" >"$shim"

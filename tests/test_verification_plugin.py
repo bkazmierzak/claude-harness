@@ -22,7 +22,12 @@ AGENTS_MD = PLUGIN_DIR / "agents" / "blind-reviewer.md"
 SKILL_GATE_MD = PLUGIN_DIR / "skills" / "run-verify-gate" / "SKILL.md"
 SKILL_BOOT_MD = PLUGIN_DIR / "skills" / "verify-bootstrap" / "SKILL.md"
 SELFTEST_SH = PLUGIN_DIR / "selftest.sh"
-SHELL_BIN = shutil.which("bash") or shutil.which("sh") or "/bin/sh"
+CORE_RUNTIME_DIR = REPO_ROOT / "core" / "runtime"
+if str(CORE_RUNTIME_DIR) not in sys.path:
+    sys.path.insert(0, str(CORE_RUNTIME_DIR))
+import _harness_platform  # noqa: E402
+
+SHELL_BIN = _harness_platform.resolve_git_bash() or shutil.which("bash") or shutil.which("sh") or "/bin/sh"
 
 
 def _empty_gitconfig(parent: Path) -> str:
@@ -389,12 +394,14 @@ class TestGuardBlindReviewerRM3RM4(unittest.TestCase):
         if extra_env:
             env.update(extra_env)
         return subprocess.run(
-            [sys.executable, "-I", str(HOOKS_DIR / "guard_blind_reviewer.py")],
+            [sys.executable, "-I", "-X", "utf8", str(HOOKS_DIR / "guard_blind_reviewer.py")],
             cwd=str(cwd or REPO_ROOT),
             env=env,
             input=payload,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=15,
         )
 
@@ -537,12 +544,14 @@ class TestGuardFilesAndBashSchema3AndPluginRoots(unittest.TestCase):
         if extra_env:
             env.update(extra_env)
         return subprocess.run(
-            [sys.executable, "-I", str(HOOKS_DIR / script)],
+            [sys.executable, "-I", "-X", "utf8", str(HOOKS_DIR / script)],
             cwd=str(cwd),
             env=env,
             input=json.dumps(payload),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=15,
         )
 
@@ -594,8 +603,8 @@ class TestGuardFilesAndBashSchema3AndPluginRoots(unittest.TestCase):
                 "echo '{}' > ~/.claude/plugins/installed_plugins.json",
                 "echo '{}' > ~/.claude/plugins/known_marketplaces.json",
                 "rm ~/.claude/.claude-harness-hardening.json",
-                f"rm {PLUGIN_DIR}/hooks/guard_bash.py",
-                f"echo x > {dev_plugin}/hooks/evil.py",
+                f'rm "{PLUGIN_DIR.as_posix()}/hooks/guard_bash.py"',
+                f'echo x > "{dev_plugin.as_posix()}/hooks/evil.py"',
                 'rm "${CLAUDE_PLUGIN_ROOT}/hooks/guard_bash.py"',
             ]
             for cmd in blocked_cmds:
@@ -612,7 +621,7 @@ class TestGuardFilesAndBashSchema3AndPluginRoots(unittest.TestCase):
             # guard_bash.py allows writing to ~/.claude/plugins/data/**
             res_bash_ok = self._run_hook(
                 "guard_bash.py",
-                {"tool_input": {"command": f"echo '{{}}' > {allowed_data}"}},
+                {"tool_input": {"command": f'echo \'{{}}\' > "{Path(allowed_data).as_posix()}"'}},
                 home=home,
                 cwd=repo,
                 extra_env={"CLAUDE_PLUGIN_ROOT": str(dev_plugin)},

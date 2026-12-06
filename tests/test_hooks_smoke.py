@@ -22,7 +22,12 @@ PYTHON_HOOKS_PLUGIN = REPO_ROOT / "plugins" / "python-hooks"
 BLIND_REVIEWER_MD = VERIFICATION_PLUGIN / "agents" / "blind-reviewer.md"
 PHASE_VERIFIER_MD = PLAN_ENGINE_PLUGIN / "agents" / "phase-verifier.md"
 BLIND_DIFF_REVIEW_SH = VERIFICATION_PLUGIN / "kit" / "scripts" / "blind-diff-review.sh"
-SHELL_BIN = shutil.which("bash") or shutil.which("sh") or "/bin/sh"
+if str(CORE_RUNTIME_DIR) not in sys.path:
+    sys.path.insert(0, str(CORE_RUNTIME_DIR))
+import _harness_platform  # noqa: E402
+
+SHELL_BIN = _harness_platform.resolve_git_bash() or shutil.which("bash") or shutil.which("sh") or "/bin/sh"
+_WIN_GIT_USR_BIN = str(Path(SHELL_BIN).parent) if sys.platform == "win32" else ""
 
 
 def _empty_gitconfig(parent: Path) -> str:
@@ -209,15 +214,18 @@ json.dump({{
 print(json.dumps({{"type": "turn.completed"}}))
 """,
             encoding="utf-8",
+            newline="\n",
         )
         stub.chmod(0o755)
 
         res = subprocess.run(
-            ["bash", str(BLIND_DIFF_REVIEW_SH), "--base", "main", "--reviewer", "codex"],
+            [SHELL_BIN, str(BLIND_DIFF_REVIEW_SH), "--base", "main", "--reviewer", "codex"],
             cwd=str(self.repo),
-            env=self._base_env({"REVIEW_CODEX_BIN": str(stub)}),
+            env=self._base_env({"REVIEW_CODEX_BIN": stub.as_posix()}),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=30,
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
@@ -249,15 +257,18 @@ with open({str(log_path)!r}, "a", encoding="utf-8") as fh:
 print(json.dumps({{"is_error": False, "result": "NO_FINDINGS", "permission_denials": []}}))
 """,
             encoding="utf-8",
+            newline="\n",
         )
         stub.chmod(0o755)
 
         res = subprocess.run(
-            ["bash", str(BLIND_DIFF_REVIEW_SH), "--base", "main", "--reviewer", "claude"],
+            [SHELL_BIN, str(BLIND_DIFF_REVIEW_SH), "--base", "main", "--reviewer", "claude"],
             cwd=str(self.repo),
-            env=self._base_env({"REVIEW_CLAUDE_BIN": str(stub)}),
+            env=self._base_env({"REVIEW_CLAUDE_BIN": stub.as_posix()}),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=30,
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
@@ -293,15 +304,18 @@ if "--bare" in argv:
 print(json.dumps({{"is_error": False, "result": "NO_FINDINGS", "permission_denials": []}}))
 """,
             encoding="utf-8",
+            newline="\n",
         )
         stub.chmod(0o755)
 
         res = subprocess.run(
-            ["bash", str(BLIND_DIFF_REVIEW_SH), "--base", "main", "--reviewer", "claude"],
+            [SHELL_BIN, str(BLIND_DIFF_REVIEW_SH), "--base", "main", "--reviewer", "claude"],
             cwd=str(self.repo),
-            env=self._base_env({"REVIEW_CLAUDE_BIN": str(stub)}),
+            env=self._base_env({"REVIEW_CLAUDE_BIN": stub.as_posix()}),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=30,
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
@@ -335,15 +349,18 @@ if "--bare" in argv:
 print(json.dumps({{"is_error": False, "result": "NO_FINDINGS", "permission_denials": []}}))
 """,
             encoding="utf-8",
+            newline="\n",
         )
         stub.chmod(0o755)
 
         res = subprocess.run(
-            ["bash", str(BLIND_DIFF_REVIEW_SH), "--base", "main", "--reviewer", "claude"],
+            [SHELL_BIN, str(BLIND_DIFF_REVIEW_SH), "--base", "main", "--reviewer", "claude"],
             cwd=str(self.repo),
-            env=self._base_env({"REVIEW_CLAUDE_BIN": str(stub)}),
+            env=self._base_env({"REVIEW_CLAUDE_BIN": stub.as_posix()}),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=30,
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
@@ -354,11 +371,13 @@ print(json.dumps({{"is_error": False, "result": "NO_FINDINGS", "permission_denia
         # With ANTHROPIC_API_KEY set, must NOT retry even on auth error
         log_path.unlink()
         res_key = subprocess.run(
-            ["bash", str(BLIND_DIFF_REVIEW_SH), "--base", "main", "--reviewer", "claude"],
+            [SHELL_BIN, str(BLIND_DIFF_REVIEW_SH), "--base", "main", "--reviewer", "claude"],
             cwd=str(self.repo),
-            env=self._base_env({"REVIEW_CLAUDE_BIN": str(stub), "ANTHROPIC_API_KEY": "sk-ant-test"}),
+            env=self._base_env({"REVIEW_CLAUDE_BIN": stub.as_posix(), "ANTHROPIC_API_KEY": "sk-ant-test"}),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=30,
         )
         self.assertEqual(res_key.returncode, 3)
@@ -655,12 +674,17 @@ class TestMissingHookFileAndPythonIsolatedMode(unittest.TestCase):
             fail_py.write_text(
                 f"#!/bin/sh\necho called >> '{py_hit.as_posix()}'\nexit 99\n",
                 encoding="utf-8",
+                newline="\n",
             )
             fail_py.chmod(0o755)
+        fast_path_parts = [str(stub_dir)]
+        if _WIN_GIT_USR_BIN:
+            fast_path_parts.append(_WIN_GIT_USR_BIN)
+        fast_path_parts.extend(["/usr/bin", "/bin"])
         fast_env = _portable_env(
             self.home_dir,
             self.tmp_root,
-            path=f"{stub_dir}{os.pathsep}/usr/bin{os.pathsep}/bin",
+            path=os.pathsep.join(fast_path_parts),
             extra={
                 "CLAUDE_DIR": str(self.claude_dir),
                 "CLAUDE_PLUGIN_ROOT": str(PYTHON_HOOKS_PLUGIN),

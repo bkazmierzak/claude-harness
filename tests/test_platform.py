@@ -113,9 +113,11 @@ class TestPlatformBasics(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         has_ctypes, has_msvcrt, has_fcntl = proc.stdout.strip().split(",")
         self.assertEqual(has_ctypes, "False")
-        self.assertEqual(has_msvcrt, "False")
         if sys.platform == "win32":
+            # Python's stdlib subprocess imports msvcrt at module import time on win32.
             self.assertEqual(has_fcntl, "False")
+        else:
+            self.assertEqual(has_msvcrt, "False")
 
     def test_resolve_home(self) -> None:
         with mock.patch.object(_harness_platform, "IS_WINDOWS", False):
@@ -466,7 +468,7 @@ class TestSubprocessAndGit(unittest.TestCase):
     def test_run_with_tree_kill_success(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             proc = _harness_platform.run_with_tree_kill(
-                [sys.executable, "-c", "print('hello-⚠')"],
+                [sys.executable, "-X", "utf8", "-c", "print('hello-⚠')"],
                 tmp,
                 timeout=5.0,
             )

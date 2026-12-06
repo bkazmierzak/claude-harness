@@ -18,7 +18,13 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.realp
 from plan_engine import core, gitops, guards, hooks, ledger, render  # noqa: E402
 from plan_engine.core import EngineError  # noqa: E402
 
-SHELL_BIN = shutil.which("bash") or shutil.which("sh") or "/bin/sh"
+_SHARED_DIR = os.path.join(core.HOOKS_DIR, "_shared")
+if _SHARED_DIR not in sys.path:
+    sys.path.insert(0, _SHARED_DIR)
+import _harness_platform  # noqa: E402
+
+SHELL_BIN = _harness_platform.resolve_git_bash() or shutil.which("bash") or shutil.which("sh") or "/bin/sh"
+_WIN_GIT_USR_BIN = os.path.dirname(SHELL_BIN) if sys.platform == "win32" else ""
 _SYMLINK_ERRORS = (OSError, NotImplementedError)
 
 
@@ -46,12 +52,12 @@ def _can_symlink(base_dir: str) -> bool:
                 pass
 
 def w(path, text):
-    with open(path, "w") as fh:
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(text)
 
 
 def r(path):
-    with open(path) as fh:
+    with open(path, encoding="utf-8") as fh:
         return fh.read()
 
 
@@ -1024,7 +1030,14 @@ class TestVerifierArgPolicy(unittest.TestCase):
         # shells decode alike), backslash escapes, backslash-newline, '#', tab/VT/CR/NBSP.
         import random
         import shutil
-        shells = [sh for sh in ("bash", "zsh") if shutil.which(sh)]
+        shells = []
+        if SHELL_BIN and os.path.isfile(SHELL_BIN):
+            shells.append(SHELL_BIN)
+        elif shutil.which("bash"):
+            shells.append(shutil.which("bash"))
+        zsh_bin = shutil.which("zsh")
+        if zsh_bin:
+            shells.append(zsh_bin)
         if not shells:
             self.skipTest("no bash/zsh")
         rnd = random.Random(11)
@@ -2487,7 +2500,7 @@ class TestGuardGapsP5(unittest.TestCase):
                 self.assertEqual(guards.verifier_check(cmd, [], d, d) is not None, runs, name)
                 self.assertEqual(guards.check_bash(cmd, d, None, "") is not None, runs, name)
                 for sh in ("bash", "zsh"):
-                    exe = shutil.which(sh)
+                    exe = SHELL_BIN if sh == "bash" else shutil.which(sh)
                     if not exe:
                         continue
                     if os.path.exists(target):
@@ -3651,15 +3664,15 @@ class TestPhase2ContainmentAndHmac(unittest.TestCase):
                         pre_d["agent_type"] = agent
                     if tuid:
                         pre_d["tool_use_id"] = tuid
-                    r_pre = subprocess.run(["bash", pre_sh], input=json.dumps(pre_d), env=env,
-                                           capture_output=True, text=True, check=False)
+                    r_pre = subprocess.run([SHELL_BIN, pre_sh], input=json.dumps(pre_d), env=env,
+                                           capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
                     self.assertEqual(r_pre.returncode, 0, f"pre-tool failed for {cmd}: {r_pre.stderr}")
                     r_cli = subprocess.run(exec_argv, cwd=d, input=stdin_txt, env=env,
-                                           capture_output=True, text=True, check=False)
+                                           capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
                     self.assertEqual(r_cli.returncode, 0, f"cli failed for {cmd}: {r_cli.stdout}{r_cli.stderr}")
                     post_d = dict(pre_d, tool_response={"exitCode": r_cli.returncode})
-                    r_post = subprocess.run(["bash", post_sh], input=json.dumps(post_d), env=env,
-                                            capture_output=True, text=True, check=False)
+                    r_post = subprocess.run([SHELL_BIN, post_sh], input=json.dumps(post_d), env=env,
+                                            capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
                     self.assertEqual(r_post.returncode, 0, f"post-bash failed for {cmd}: {r_post.stderr}")
 
                 w(os.path.join(d, "src", "feature", "ok.py"), "x = 2\n")
@@ -3706,8 +3719,8 @@ class TestPhase2ContainmentAndHmac(unittest.TestCase):
                     "cwd": d, "tool_name": "Edit",
                     "tool_input": {"file_path": os.path.join(d, "src", "feature", "ok.py")},
                 })
-                r_edit = subprocess.run(["bash", pre_sh], input=edit_payload, env=env,
-                                        capture_output=True, text=True, check=False)
+                r_edit = subprocess.run([SHELL_BIN, pre_sh], input=edit_payload, env=env,
+                                        capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
                 self.assertEqual(r_edit.returncode, 0, r_edit.stderr)
 
 
@@ -4883,19 +4896,19 @@ class TestChainedTicketsAndMutatingCliGuard(unittest.TestCase):
                         "PYTHONDONTWRITEBYTECODE": "1",
                     }
                     r_pre = subprocess.run(
-                        ["bash", pre_sh],
+                        [SHELL_BIN, pre_sh],
                         input=json.dumps({
                             "cwd": d, "session_id": "s-sh", "tool_name": "Bash",
                             "tool_use_id": "tu-sh-ptuf", "agent_type": "phase-implementer",
                             "tool_input": {"command": mc_chain},
                         }),
-                        env=sh_env, capture_output=True, text=True, check=False,
+                        env=sh_env, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
                     )
                     self.assertEqual(r_pre.returncode, 0, r_pre.stderr)
                     with contextlib.redirect_stdout(io.StringIO()):
                         self.assertEqual(cli.main(["mark-criterion", "P1-AC1", "--cwd", d]), 0)
                     r_post = subprocess.run(
-                        ["bash", post_sh],
+                        [SHELL_BIN, post_sh],
                         input=json.dumps({
                             "cwd": d, "session_id": "s-sh",
                             "hook_event_name": "PostToolUseFailure",
@@ -4906,7 +4919,7 @@ class TestChainedTicketsAndMutatingCliGuard(unittest.TestCase):
                             "is_interrupt": False,
                             "agent_type": "phase-implementer",
                         }),
-                        env=sh_env, capture_output=True, text=True, check=False,
+                        env=sh_env, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
                     )
                     self.assertEqual(r_post.returncode, 0, r_post.stderr)
                     self.assertTrue(hs.verify_ledger_hmac(h, p.state_dir, core.read_ledger_bytes(p)))
@@ -5623,17 +5636,17 @@ class TestPluginV030AndMitigations(unittest.TestCase):
                 os.remove(os.path.join(hcopy, "ledger-cli.py"))
                 env = dict(os.environ, HOME=h, USERPROFILE=h, CLAUDE_PLAN_STATE_HOME=os.path.join(h, ".claude", "plan-state"))
                 r_pre = subprocess.run(
-                    ["bash", os.path.join(hcopy, "pre-tool-scope-and-integrity.sh")],
+                    [SHELL_BIN, os.path.join(hcopy, "pre-tool-scope-and-integrity.sh")],
                     input=json.dumps({"cwd": d, "tool_name": "Edit", "tool_input": {"file_path": os.path.join(d, "src", "app.py")}}),
-                    text=True, capture_output=True, env=env, check=False,
+                    text=True, encoding="utf-8", errors="replace", capture_output=True, env=env, check=False,
                 )
                 self.assertEqual(r_pre.returncode, 2)
                 self.assertIn("BLOCKED:", r_pre.stderr)
 
                 r_ver = subprocess.run(
-                    ["bash", os.path.join(hcopy, "verifier-readonly-bash.sh")],
+                    [SHELL_BIN, os.path.join(hcopy, "verifier-readonly-bash.sh")],
                     input=json.dumps({"cwd": d, "tool_name": "Bash", "agent_type": "plan-engine:phase-verifier", "tool_input": {"command": "ls"}}),
-                    text=True, capture_output=True, env=env, check=False,
+                    text=True, encoding="utf-8", errors="replace", capture_output=True, env=env, check=False,
                 )
                 self.assertEqual(r_ver.returncode, 2)
                 self.assertIn("BLOCKED:", r_ver.stderr)
@@ -5641,15 +5654,15 @@ class TestPluginV030AndMitigations(unittest.TestCase):
                 # Non-0/non-2 exit from python inside fastpath.sh (e.g. broken python3) -> exit 2
                 bin_dir = os.path.join(h, "fakebin")
                 os.makedirs(bin_dir)
-                for py_name in ("python3", "python"):
+                for py_name in ("python3", "python", "py"):
                     fake_py = os.path.join(bin_dir, py_name)
                     w(fake_py, "#!/bin/sh\nexit 7\n")
                     os.chmod(fake_py, 0o755)
                 bad_env = dict(env, PATH=f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}")
                 r_crash = subprocess.run(
-                    ["bash", os.path.join(core.HOOKS_DIR, "pre-tool-scope-and-integrity.sh")],
+                    [SHELL_BIN, os.path.join(core.HOOKS_DIR, "pre-tool-scope-and-integrity.sh")],
                     input=json.dumps({"cwd": d, "tool_name": "Edit", "tool_input": {"file_path": os.path.join(d, "src", "app.py")}}),
-                    text=True, capture_output=True, env=bad_env, check=False,
+                    text=True, encoding="utf-8", errors="replace", capture_output=True, env=bad_env, check=False,
                 )
                 self.assertEqual(r_crash.returncode, 2)
                 self.assertIn("BLOCKED:", r_crash.stderr)
@@ -5783,9 +5796,9 @@ class TestPluginV030AndMitigations(unittest.TestCase):
 
                 # session-reinject.sh in unhardened non-git dir emits WARNING + exports env + mints zero hmac.key
                 res_ss = subprocess.run(
-                    ["bash", os.path.join(core.HOOKS_DIR, "session-reinject.sh")],
+                    [SHELL_BIN, os.path.join(core.HOOKS_DIR, "session-reinject.sh")],
                     input=json.dumps({"cwd": non_git, "source": "startup"}),
-                    text=True, capture_output=True,
+                    text=True, encoding="utf-8", errors="replace", capture_output=True,
                     env=dict(os.environ, HOME=h, USERPROFILE=h, CLAUDE_ENV_FILE=envf, CLAUDE_PLAN_STATE_HOME=os.path.join(h, ".claude", "plan-state")),
                     check=False,
                 )
@@ -6025,19 +6038,26 @@ class TestWindowsPortability(unittest.TestCase):
                 os.path.join(hooks_dir, "ledger-cli.py"),
                 f"import pathlib, sys\npathlib.Path({marker!r}).write_text(' '.join(sys.argv[1:]), encoding='utf-8')\n",
             )
+            fp_path_parts = [os.path.dirname(sys.executable)]
+            if _WIN_GIT_USR_BIN:
+                fp_path_parts.append(_WIN_GIT_USR_BIN)
+            fp_path_parts.extend(["/usr/bin", "/bin"])
             env = {
-                "PATH": f"{os.path.dirname(sys.executable)}:/usr/bin:/bin",
+                "PATH": os.pathsep.join(fp_path_parts),
                 "USERPROFILE": home_dir,
                 "CLAUDE_PLAN_STATE_HOME": state_home,
             }
+            hooks_dir_posix = hooks_dir.replace("\\", "/")
             for cwd_val in ("C:/Users/dev/repo", "C:\\Users\\dev\\repo", "/c/Users/dev/repo"):
                 if os.path.exists(marker):
                     os.remove(marker)
                 payload = json.dumps({"cwd": cwd_val, "tool_name": "Edit", "tool_input": {"file_path": f"{cwd_val}/a.py"}})
                 res = subprocess.run(
-                    ["bash", "-c", f'. "{hooks_dir}/lib/fastpath.sh" && plan_fastpath pre-tool'],
+                    [SHELL_BIN, "-c", f'. "{hooks_dir_posix}/lib/fastpath.sh" && plan_fastpath pre-tool'],
                     input=payload,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     capture_output=True,
                     env=env,
                     check=False,
@@ -6050,9 +6070,11 @@ class TestWindowsPortability(unittest.TestCase):
             if os.path.exists(marker):
                 os.remove(marker)
             res_miss = subprocess.run(
-                ["bash", "-c", f'. "{hooks_dir}/lib/fastpath.sh" && plan_fastpath pre-tool'],
+                [SHELL_BIN, "-c", f'. "{hooks_dir_posix}/lib/fastpath.sh" && plan_fastpath pre-tool'],
                 input=json.dumps({"cwd": "C:/Users/dev/other"}),
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 capture_output=True,
                 env=env,
                 check=False,
@@ -6312,14 +6334,18 @@ class TestWindowsPortability(unittest.TestCase):
             env_file = os.path.join(d, "claude_env")
             w(env_file, "")
             reinject = os.path.join(core.HOOKS_DIR, "session-reinject.sh")
+            reinject_path_parts = [fake_bin]
+            if _WIN_GIT_USR_BIN:
+                reinject_path_parts.append(_WIN_GIT_USR_BIN)
+            reinject_path_parts.extend(["/usr/bin", "/bin"])
             env = _home_env(
                 d,
-                PATH=f"{fake_bin}{os.pathsep}/usr/bin{os.pathsep}/bin",
+                PATH=os.pathsep.join(reinject_path_parts),
                 CLAUDE_ENV_FILE=env_file,
                 TMP=os.path.join(d, "win_tmp"),
             )
             res = subprocess.run(
-                ["bash", reinject],
+                [SHELL_BIN, reinject],
                 input=json.dumps({"cwd": d, "source": "startup"}).encode("utf-8"),
                 capture_output=True,
                 env=env,
@@ -6362,18 +6388,32 @@ class TestWindowsPortability(unittest.TestCase):
         cmd = data["hooks"]["PreToolUse"][1]["hooks"][0]["command"]
         plugin_root = os.path.dirname(core.HOOKS_DIR)
 
-        def _close_fd0():
-            os.close(0)
+        if sys.platform == "win32":
+            res = subprocess.run(
+                [SHELL_BIN, "-c", f"exec 0<&-; {cmd}"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "CLAUDE_PLUGIN_ROOT": plugin_root},
+                timeout=3,
+                check=False,
+            )
+        else:
+            def _close_fd0():
+                os.close(0)
 
-        res = subprocess.run(
-            ["bash", "-c", cmd],
-            preexec_fn=_close_fd0,
-            capture_output=True,
-            text=True,
-            env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "CLAUDE_PLUGIN_ROOT": plugin_root},
-            timeout=3,
-            check=False,
-        )
+            res = subprocess.run(
+                [SHELL_BIN, "-c", cmd],
+                preexec_fn=_close_fd0,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "CLAUDE_PLUGIN_ROOT": plugin_root},
+                timeout=3,
+                check=False,
+            )
         self.assertEqual(res.returncode, 2)
         self.assertIn("BLOCKED:", res.stderr)
 

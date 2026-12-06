@@ -203,14 +203,20 @@ class TestHarnessContain(unittest.TestCase):
         last_deny_pos = profile.rindex("(deny file-write*")
         self.assertGreater(last_deny_pos, allow_pos)
 
-        param_vals = set(params.values())
+        def _norm_sbpl_val(p: str) -> str:
+            if sys.platform == "win32":
+                return self.contain._harness_platform.path_key_str(p)
+            return p
+
+        param_vals = {_norm_sbpl_val(v) for v in params.values()}
         for must_read_deny in (
             str(self.home / ".ssh"),
             str(self.home / ".claude" / "verify-state"),
             str(self.home / ".custom-secret"),
         ):
             self.assertTrue(
-                must_read_deny in param_vals or os.path.realpath(must_read_deny) in param_vals,
+                _norm_sbpl_val(must_read_deny) in param_vals
+                or _norm_sbpl_val(os.path.realpath(must_read_deny)) in param_vals,
                 f"Missing denyRead {must_read_deny}",
             )
 
@@ -218,7 +224,7 @@ class TestHarnessContain(unittest.TestCase):
         post_allow_keys = []
         for k, v in params.items():
             if f'(param "{k}")' in post_allow_segment and k.startswith("DW"):
-                post_allow_keys.append(v)
+                post_allow_keys.append(_norm_sbpl_val(v))
         post_vals = set(post_allow_keys)
         for must_write_deny in (
             str(self.repo / ".git" / "config"),
@@ -245,14 +251,15 @@ class TestHarnessContain(unittest.TestCase):
             str(self.home / ".local" / "bin" / "claude-harness"),
         ):
             self.assertTrue(
-                must_write_deny in post_vals or os.path.realpath(must_write_deny) in post_vals,
+                _norm_sbpl_val(must_write_deny) in post_vals
+                or _norm_sbpl_val(os.path.realpath(must_write_deny)) in post_vals,
                 f"Missing post-allow denyWrite {must_write_deny}",
             )
         for must_not_deny in (
             str(self.home / ".claude" / "plan-state"),
             str(self.home / ".claude" / "plugins" / "data"),
         ):
-            self.assertNotIn(must_not_deny, post_vals)
+            self.assertNotIn(_norm_sbpl_val(must_not_deny), post_vals)
             self.assertNotIn(os.path.realpath(must_not_deny), post_vals)
 
         # Linked worktree git_common_dir distinct from root/.git
@@ -1282,7 +1289,12 @@ class TestHarnessState(unittest.TestCase):
         win_cdir = Path("C:\\Users\\u\\.claude")
         cands = self.hs._claude_subpath_candidates(win_cdir, "verify-state")
         self.assertIn("C:/Users/u/.claude/verify-state", cands)
-        self.assertEqual(self.hs._norm_path_entry("C:\\Users\\u\\.claude\\verify-state\\"), "C:/Users/u/.claude/verify-state")
+        expected_norm = (
+            "c:/users/u/.claude/verify-state"
+            if sys.platform == "win32"
+            else "C:/Users/u/.claude/verify-state"
+        )
+        self.assertEqual(self.hs._norm_path_entry("C:\\Users\\u\\.claude\\verify-state\\"), expected_norm)
 
         cdir = self.home / ".claude"
         cdir.mkdir(parents=True, exist_ok=True)

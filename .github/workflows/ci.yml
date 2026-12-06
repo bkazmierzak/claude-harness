@@ -43,23 +43,18 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           set -euo pipefail
-          # Ensure Git Bash is prioritized ahead of System32\bash.exe for native Win32 child processes
-          win_bash="$(python -c "import shutil; print(shutil.which('bash') or '')")"
-          case "$win_bash" in
-            "" | *[Ss][Yy][Ss][Tt][Ee][Mm]32* | *[Ss][Yy][Ss][Nn][Aa][Tt][Ii][Vv][Ee]*)
-              for cand_dir in "/usr/bin" "/bin" "C:/Program Files/Git/usr/bin" "C:/Program Files/Git/bin"; do
-                if [ -x "$cand_dir/bash.exe" ] || [ -x "$cand_dir/bash" ]; then
-                  win_dir="$cand_dir"
-                  if command -v cygpath >/dev/null 2>&1; then
-                    win_dir="$(cygpath -w "$cand_dir")"
-                  fi
-                  echo "$win_dir" >> "$GITHUB_PATH"
-                  export PATH="$cand_dir:$PATH"
-                  break
-                fi
-              done
-              ;;
-          esac
+          # Always prioritize Git Bash ahead of System32\bash.exe for native Win32 child processes
+          for cand_dir in "/usr/bin" "/bin" "C:/Program Files/Git/usr/bin" "C:/Program Files/Git/bin"; do
+            if [ -x "$cand_dir/bash.exe" ] || [ -x "$cand_dir/bash" ]; then
+              win_dir="$cand_dir"
+              if command -v cygpath >/dev/null 2>&1; then
+                win_dir="$(cygpath -w "$cand_dir")"
+              fi
+              echo "$win_dir" >> "$GITHUB_PATH"
+              export PATH="$cand_dir:$PATH"
+              break
+            fi
+          done
           bash_exe="$(command -v bash)"
           case "$bash_exe" in
             *[Ss][Yy][Ss][Tt][Ee][Mm]32* | *[Ss][Yy][Ss][Nn][Aa][Tt][Ii][Vv][Ee]*)

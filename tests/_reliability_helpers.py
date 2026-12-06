@@ -183,7 +183,7 @@ def seed_v01_host(
     }
     for name, body in agent_payloads.items():
         ap = agents_dir / name
-        ap.write_text(body, encoding="utf-8")
+        ap.write_text(body, encoding="utf-8", newline="\n")
         owned_files[f"agents/{name}"] = _sha256_bytes(body.encode("utf-8"))
 
     skill_payloads = {
@@ -195,12 +195,12 @@ def seed_v01_host(
     for sname, body in skill_payloads.items():
         sp = claude_dir / "skills" / sname / "SKILL.md"
         sp.parent.mkdir(parents=True, exist_ok=True)
-        sp.write_text(body, encoding="utf-8")
+        sp.write_text(body, encoding="utf-8", newline="\n")
         owned_files[f"skills/{sname}/SKILL.md"] = _sha256_bytes(body.encode("utf-8"))
 
     for rel in modify_files:
         target = claude_dir / rel
-        target.write_text(target.read_text(encoding="utf-8") + "\n# local user edit\n", encoding="utf-8")
+        target.write_text(target.read_text(encoding="utf-8") + "\n# local user edit\n", encoding="utf-8", newline="\n")
 
     custom_agent = agents_dir / "my-custom-agent.md"
     custom_agent.write_text("---\nname: my-custom-agent\n---\nKeep me.\n", encoding="utf-8")

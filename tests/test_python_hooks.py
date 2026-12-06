@@ -12,13 +12,19 @@ from pathlib import Path
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+CORE_RUNTIME_DIR = REPO_ROOT / "core" / "runtime"
 PLUGIN_ROOT = REPO_ROOT / "plugins" / "python-hooks"
 HOOKS_DIR = PLUGIN_ROOT / "hooks"
-if str(HOOKS_DIR) not in sys.path:
-    sys.path.insert(0, str(HOOKS_DIR))
+for _p in (HOOKS_DIR, CORE_RUNTIME_DIR):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
+import _harness_platform  # noqa: E402
 import pip_guard  # noqa: E402
 import ruff_on_edit  # noqa: E402
+
+SHELL_BIN = _harness_platform.resolve_git_bash() or shutil.which("bash") or shutil.which("sh") or "/bin/sh"
+_WIN_GIT_USR_BIN = str(Path(SHELL_BIN).parent) if sys.platform == "win32" else ""
 
 
 def _run_pip_guard_main(raw_stdin: str, env_overrides=None):
@@ -715,10 +721,14 @@ class TestPythonHooksPlugin(unittest.TestCase):
             tmp_plugin = tmp_root / "python-hooks"
             shutil.copytree(PLUGIN_ROOT, tmp_plugin)
 
-            shell_bin = shutil.which("bash") or shutil.which("sh") or "/bin/sh"
+            shell_bin = SHELL_BIN
             py_dir = str(Path(sys.executable).resolve().parent)
+            path_parts = [py_dir]
+            if _WIN_GIT_USR_BIN:
+                path_parts.append(_WIN_GIT_USR_BIN)
+            path_parts.append(os.environ.get("PATH", "/usr/bin:/bin"))
             env = {
-                "PATH": f"{py_dir}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "PATH": os.pathsep.join(path_parts),
                 "HOME": str(tmp_root),
                 "USERPROFILE": str(tmp_root),
                 "TMPDIR": str(tmp_root),
@@ -783,7 +793,7 @@ class TestPythonHooksPlugin(unittest.TestCase):
     def test_pip_guard_fastpath_skips_plain_windows_paths_and_triggers_backslash_escapes(self):
         hooks_json_path = HOOKS_DIR / "hooks.json"
         pip_cmd = json.loads(hooks_json_path.read_text(encoding="utf-8"))["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
-        shell_bin = shutil.which("bash") or shutil.which("sh") or "/bin/sh"
+        shell_bin = SHELL_BIN
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             hit_file = tmp / "py.hit"
@@ -791,10 +801,18 @@ class TestPythonHooksPlugin(unittest.TestCase):
             fake_bin.mkdir()
             for stub_name in ("python3", "python"):
                 stub = fake_bin / stub_name
-                stub.write_text(f'#!/bin/sh\ntouch "{hit_file.as_posix()}"\nexit 0\n', encoding="utf-8")
+                stub.write_text(
+                    f'#!/bin/sh\ntouch "{hit_file.as_posix()}"\nexit 0\n',
+                    encoding="utf-8",
+                    newline="\n",
+                )
                 stub.chmod(0o755)
+            fast_path_parts = [str(fake_bin)]
+            if _WIN_GIT_USR_BIN:
+                fast_path_parts.append(_WIN_GIT_USR_BIN)
+            fast_path_parts.extend(["/bin", "/usr/bin"])
             fast_env = {
-                "PATH": f"{fake_bin}{os.pathsep}/bin{os.pathsep}/usr/bin",
+                "PATH": os.pathsep.join(fast_path_parts),
                 "HOME": str(tmp),
                 "USERPROFILE": str(tmp),
                 "CLAUDE_PLUGIN_ROOT": str(PLUGIN_ROOT),
@@ -810,13 +828,19 @@ class TestPythonHooksPlugin(unittest.TestCase):
                     input=win_path_payload,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=15,
                 )
                 self.assertEqual(res_win_path.returncode, 0, res_win_path.stderr)
                 self.assertFalse(hit_file.exists(), f"plain Windows path must not spawn Python: {win_path_payload}")
 
+            real_path_parts = [str(Path(sys.executable).resolve().parent)]
+            if _WIN_GIT_USR_BIN:
+                real_path_parts.append(_WIN_GIT_USR_BIN)
+            real_path_parts.extend(["/bin", "/usr/bin"])
             real_env = {
-                "PATH": f"{Path(sys.executable).resolve().parent}{os.pathsep}/bin{os.pathsep}/usr/bin",
+                "PATH": os.pathsep.join(real_path_parts),
                 "HOME": str(tmp),
                 "USERPROFILE": str(tmp),
                 "CLAUDE_PLUGIN_ROOT": str(PLUGIN_ROOT),
@@ -838,6 +862,8 @@ class TestPythonHooksPlugin(unittest.TestCase):
                     input=escaped_payload,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=15,
                 )
                 self.assertEqual(res.returncode, 0, res.stderr)
@@ -894,12 +920,14 @@ class TestPythonHooksPlugin(unittest.TestCase):
                 "LANG": "C",
             }
             res = subprocess.run(
-                ["bash", str(script)],
+                [SHELL_BIN, str(script)],
                 cwd=td,
                 env=env,
                 input='{"hook_event_name":"SessionStart","source":"startup"}',
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=10,
             )
             self.assertEqual(res.returncode, 0, res.stderr)
@@ -910,10 +938,12 @@ class TestPythonHooksPlugin(unittest.TestCase):
             self.assertIn("export PIP_REQUIRE_VIRTUALENV=1\n", content)
 
             check_env = subprocess.run(
-                ["bash", "-c", f'. "{env_file}" && printf "%s" "$PIP_REQUIRE_VIRTUALENV"'],
+                [SHELL_BIN, "-c", f'. "{env_file.as_posix()}" && printf "%s" "$PIP_REQUIRE_VIRTUALENV"'],
                 cwd=td,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=10,
             )
             self.assertEqual(check_env.returncode, 0, check_env.stderr)
@@ -934,12 +964,14 @@ class TestPythonHooksPlugin(unittest.TestCase):
                 }
                 env.update(extra)
                 res = subprocess.run(
-                    ["bash", str(script)],
+                    [SHELL_BIN, str(script)],
                     cwd=td,
                     env=env,
                     input='{"hook_event_name":"SessionStart","source":"startup"}',
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=10,
                 )
                 self.assertEqual(res.returncode, 0, res.stderr)

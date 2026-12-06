@@ -73,8 +73,9 @@ def _native_win_temp_base() -> str:
     return _strip_trailing_sep(cleaned)
 
 
-def msys_to_win_path(path: str, *, force_win32: bool = False) -> str:
-    if not (IS_WINDOWS or force_win32) or not path:
+def msys_to_win_path(path: str, *, force_win32: bool | None = None) -> str:
+    win = IS_WINDOWS if force_win32 is None else force_win32
+    if not win or not path:
         return path
 
     cleaned = _strip_win32_extended(path).replace("\\", "/")
@@ -106,8 +107,9 @@ def resolve_home(override: str = "") -> str:
     return os.path.expanduser("~")
 
 
-def canonical_path(path: str, *, force_win32: bool = False) -> str:
-    if not (IS_WINDOWS or force_win32):
+def canonical_path(path: str, *, force_win32: bool | None = None) -> str:
+    win = IS_WINDOWS if force_win32 is None else force_win32
+    if not win:
         return os.path.realpath(path)
 
     expanded = msys_to_win_path(path, force_win32=True)
@@ -128,19 +130,20 @@ def canonical_path(path: str, *, force_win32: bool = False) -> str:
     return _strip_win32_extended(resolved).replace("\\", "/")
 
 
-def path_key_str(path: str, *, force_win32: bool = False) -> str:
-    if IS_WINDOWS or force_win32:
+def path_key_str(path: str, *, force_win32: bool | None = None) -> str:
+    win = IS_WINDOWS if force_win32 is None else force_win32
+    if win:
         import ntpath
 
-        canon = canonical_path(path, force_win32=force_win32).replace("\\", "/")
+        canon = canonical_path(path, force_win32=True).replace("\\", "/")
         return ntpath.normcase(canon).replace("\\", "/")
     return os.path.realpath(path)
 
 
-def is_under(path: str, base: str, *, force_win32: bool = False) -> bool:
+def is_under(path: str, base: str, *, force_win32: bool | None = None) -> bool:
     if not path or not base:
         return False
-    win = IS_WINDOWS or force_win32
+    win = IS_WINDOWS if force_win32 is None else force_win32
     if win:
         p = _strip_trailing_sep(msys_to_win_path(path, force_win32=True).replace("\\", "/")).casefold()
         b = _strip_trailing_sep(msys_to_win_path(base, force_win32=True).replace("\\", "/")).casefold()
@@ -167,8 +170,8 @@ def norm_cmd_name(token: str) -> str:
     return name
 
 
-def temp_dirs(*, force_win32: bool = False) -> list[str]:
-    win = IS_WINDOWS or force_win32
+def temp_dirs(*, force_win32: bool | None = None) -> list[str]:
+    win = IS_WINDOWS if force_win32 is None else force_win32
     raw_candidates: list[str] = []
     for var in ("TMPDIR", "TEMP", "TMP"):
         val = os.environ.get(var, "").strip()
