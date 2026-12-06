@@ -240,12 +240,15 @@ jobs:
 
           # SessionStart must emit CRITICAL warning when v0.2.0 artifacts coexist with v0.3.0 plugins
           "$CI_PY" - "$REPO_ROOT" "$SANDBOX_HOME" <<'EOF'
-          import json, subprocess, sys
+          import json, shutil, subprocess, sys
           repo_root, home = sys.argv[1:3]
+          sys.path.insert(0, f"{repo_root}/core/runtime")
+          import _harness_platform
+          bash_bin = _harness_platform.resolve_git_bash() or shutil.which("bash") or "bash"
           payload = json.dumps({"hook_event_name": "SessionStart", "source": "startup", "session_id": "ci-mig", "cwd": home})
           for cmd in (
               [sys.executable, "-I", "-X", "utf8", f"{repo_root}/plugins/verification/hooks/verify_session.py"],
-              ["bash", f"{repo_root}/plugins/plan-engine/hooks/session-reinject.sh"],
+              [bash_bin, f"{repo_root}/plugins/plan-engine/hooks/session-reinject.sh"],
           ):
               proc = subprocess.run(
                   cmd,
