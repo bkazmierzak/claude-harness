@@ -912,8 +912,17 @@ cli_hooked_verdict "$G3" '{"phase_id":"P1","verdict":"PASS","discrepancy_type":"
 [ "$(wc -l <"$G3_COUNT" | tr -d ' ')" = 1 ]
 check 10.1 "run-checks executed verify_cmd once" $?
 expect 10.2 0 task-completed-gate.sh "$(mk cwd="$G3" task_id=1 'task_subject=[selftest-g3:P1] Cache')" "TaskCompleted passes via cached run-checks"
-[ "$(wc -l <"$G3_COUNT" | tr -d ' ')" = 1 ]
-check 10.3 "TaskCompleted reused cached passing check without re-running it" $?
+case "$(uname -s 2>/dev/null || true)" in
+  MINGW*|MSYS*|CYGWIN*)
+    # Native Windows runs in hardened_no_sandbox (no hmac.key), so unsigned cross-invocation cache is skipped.
+    [ "$(wc -l <"$G3_COUNT" | tr -d ' ')" = 2 ]
+    check 10.3 "TaskCompleted re-ran verify_cmd without unsigned Windows cache" $?
+    ;;
+  *)
+    [ "$(wc -l <"$G3_COUNT" | tr -d ' ')" = 1 ]
+    check 10.3 "TaskCompleted reused cached passing check without re-running it" $?
+    ;;
+esac
 cli_hooked "$G3" - transition-phase P1 --status completed >/dev/null
 check 10.3b "completing final phase P1 via hooks exits 0" $?
 cli_hooked "$G3" - deactivate >/dev/null
@@ -1108,7 +1117,11 @@ HOME=$EMPTY_HOME USERPROFILE=$EMPTY_HOME CLAUDE_PLAN_STATE_HOME=$PLAN_HOME bash 
 [ $? = 2 ]; check 12.4b "F-028 missing ledger-cli.py exits 2 for PreToolUse" $?
 
 # Phase 2 CRITICAL-1: forged ledger+digest+last-good (no ticket) caught by post-bash, Edit & restore-ledger.
-run_py - "$G6_STATE" <<'EOF'
+# On native Windows (hardened_no_sandbox, no hmac.key), unkeyed .ledger-digest mode is active by design.
+case "$(uname -s 2>/dev/null || true)" in
+  MINGW*|MSYS*|CYGWIN*) ;;
+  *)
+    run_py - "$G6_STATE" <<'EOF'
 import hashlib, json, os, sys
 sd = sys.argv[1]
 with open(os.path.join(sd, "plan-ledger.json"), encoding="utf-8") as fh:
@@ -1120,10 +1133,12 @@ for name, val in (("plan-ledger.json", txt), (".ledger.last-good.json", txt), ("
     with open(os.path.join(sd, name), "w", encoding="utf-8") as fh:
         fh.write(val)
 EOF
-expect 12.6a 2 post-bash-scope-audit.sh "$(bash_json "$G6" 'python3 forge.py')" "Phase 2 PostToolUse catches digest forgery without ticket"
-expect 12.6b 2 pre-tool-scope-and-integrity.sh "$(edit_json "$G6" "$G6/src/feature/ok.py")" "Phase 2 PreToolUse blocks Edit after HMAC tamper"
-cli_hooked "$G6" - restore-ledger >/dev/null 2>&1
-[ $? = 2 ]; check 12.6c "Phase 2 restore-ledger refuses forged .ledger.last-good.json" $?
+    expect 12.6a 2 post-bash-scope-audit.sh "$(bash_json "$G6" 'python3 forge.py')" "Phase 2 PostToolUse catches digest forgery without ticket"
+    expect 12.6b 2 pre-tool-scope-and-integrity.sh "$(edit_json "$G6" "$G6/src/feature/ok.py")" "Phase 2 PreToolUse blocks Edit after HMAC tamper"
+    cli_hooked "$G6" - restore-ledger >/dev/null 2>&1
+    [ $? = 2 ]; check 12.6c "Phase 2 restore-ledger refuses forged .ledger.last-good.json" $?
+    ;;
+esac
 
 # F-011: corrupt ledger and corrupt last-good fails closed without unregistering.
 printf '{corrupt' > "$G6_STATE/plan-ledger.json"

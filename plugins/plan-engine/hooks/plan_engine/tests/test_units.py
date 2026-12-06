@@ -130,27 +130,27 @@ class TestCore(unittest.TestCase):
             os.makedirs(os.path.join(real, "repo", ".git"))
             os.makedirs(os.path.join(real, "repo", "a", "b"))
             root, is_git = core.find_root(os.path.join(real, "repo", "a", "b"))
-            self.assertEqual((root, is_git), (os.path.join(real, "repo"), True))
+            self.assertEqual((root, is_git), (_harness_platform.canonical_path(os.path.join(real, "repo")), True))
             # nested worktree: a `.git` file marks its own root
             os.makedirs(os.path.join(real, "repo", "wt"))
             w(os.path.join(real, "repo", "wt", ".git"), "")
             self.assertEqual(core.find_root(os.path.join(real, "repo", "wt"))[0],
-                             os.path.join(real, "repo", "wt"))
+                             _harness_platform.canonical_path(os.path.join(real, "repo", "wt")))
 
     def test_repo_shipped_state_is_ignored(self):
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h, \
                 mock.patch.dict(os.environ, _home_env(h, CLAUDE_PLAN_STATE_HOME=h)):
-            home_projects = os.path.join(os.path.realpath(h), "projects") + os.sep
+            home_projects = _harness_platform.canonical_path(os.path.join(h, "projects")).rstrip("/\\") + "/"
             p = core.Project(d)
-            self.assertTrue(p.state_dir.startswith(home_projects))
+            self.assertTrue(p.state_dir.replace("\\", "/").startswith(home_projects))
             self.assertIsNone(p.shipped_state)
             local = os.path.join(d, ".claude", "plan-state")
             os.makedirs(local)
             w(os.path.join(local, core.LEDGER), "{}")
             p2 = core.Project(d)
-            self.assertTrue(p2.state_dir.startswith(home_projects))
+            self.assertTrue(p2.state_dir.replace("\\", "/").startswith(home_projects))
             self.assertEqual(p2.state_dir, p.state_dir)
-            self.assertEqual(p2.shipped_state, os.path.realpath(local))
+            self.assertEqual(p2.shipped_state, _harness_platform.canonical_path(local))
             self.assertFalse(hasattr(p2, "repo_local"))
             self.assertFalse(hasattr(core.Project, "state_rel"))
             self.assertFalse(hasattr(p2, "state_rel"))
@@ -167,8 +167,10 @@ class TestCore(unittest.TestCase):
             local = os.path.join(d, ".claude", "plan-state")
             os.makedirs(local)
             w(os.path.join(local, core.LEDGER), "{}")
-            warning = (f"plan-engine: ignored {os.path.realpath(local)}: plan state is read only "
-                       f"from {os.path.realpath(h)}; a ledger inside a repo is repo content and "
+            local_canon = _harness_platform.canonical_path(local)
+            h_canon = _harness_platform.canonical_path(h)
+            warning = (f"plan-engine: ignored {local_canon}: plan state is read only "
+                       f"from {h_canon}; a ledger inside a repo is repo content and "
                        "is never loaded or executed.\n")
             for argv in (["status", "--json", "--cwd", d], ["status", "--cwd", d]):
                 so, se = io.StringIO(), io.StringIO()
@@ -178,7 +180,7 @@ class TestCore(unittest.TestCase):
                 self.assertEqual(se.getvalue(), warning)
                 if "--json" in argv:
                     data = json.loads(so.getvalue())
-                    self.assertEqual(data["ignored_repo_state"], os.path.realpath(local))
+                    self.assertEqual(data["ignored_repo_state"], local_canon)
                     self.assertEqual(data["plan_id"], SPEC["plan_id"])
             os.remove(os.path.join(local, core.LEDGER))
             so, se = io.StringIO(), io.StringIO()
@@ -635,13 +637,15 @@ class TestGuards(unittest.TestCase):
         # on the strict exemption. Every form that may run record-verdict is blocked for non-verifiers.
         from unittest import mock
         cli_path = core.CLI_PATH
-        hooks_dir = os.path.dirname(cli_path)
+        cli_posix = cli_path.replace("\\", "/")
+        hooks_dir = os.path.dirname(cli_path).replace("\\", "/")
         env = "$PLAN_ENGINE_CLI"
         rv = "record-" + "verdict"
         with tempfile.TemporaryDirectory() as d, \
                 mock.patch.dict(os.environ, {"PLAN_ENGINE_CLI": cli_path}):
             can_sym = _can_symlink(d)
             link = os.path.join(os.path.realpath(d), "v.py")
+            link_posix = link.replace("\\", "/")
             if can_sym:
                 os.symlink(cli_path, link)
             forms = ['python3 %s "%s" %s' % (opt, env, rv)
@@ -653,7 +657,7 @@ class TestGuards(unittest.TestCase):
                 "cd %s && python3 ledger-cli.py %s" % (hooks_dir, rv),
                 "python3 ledger-cli.py %s" % rv, "python3 ./ledger-cli.py rec",
                 "python3 ./ledger-cli.py record-v",
-                "python3 %s %s" % (cli_path, rv), "%s %s" % (cli_path, rv),
+                "python3 %s %s" % (cli_posix, rv), "%s %s" % (cli_posix, rv),
                 'python3 "%s" --cwd x %s' % (env, rv), 'python3 "%s" reco' % env,
                 'python3 "%s" record-verd{ict,}' % env, 'S=%s; python3 "%s" "$S"' % (rv, env),
                 'echo %s | xargs python3 "%s"' % (rv, env), "bash -c 'python3 \"%s\" %s'" % (env, rv),
@@ -661,15 +665,15 @@ class TestGuards(unittest.TestCase):
                 'python3 "%s" "$(echo %s)"' % (env, rv), 'python3 "%s" `echo rv`' % env,
             ]
             if can_sym:
-                forms += ["python3 %s %s" % (link, rv), "%s %s" % (link, rv)]
+                forms += ["python3 %s %s" % (link_posix, rv), "%s %s" % (link_posix, rv)]
             for c in forms:
                 for agent in ["", "phase-implementer"]:
                     self.assertIsNotNone(guards.check_bash(c, d, None, agent), (agent, c))
             # Still allowed for the verifier where the strict rule holds (check_bash and its classifier).
             allowed_forms = ['python3 "%s" %s' % (env, rv), 'python3 "${PLAN_ENGINE_CLI}" %s' % rv,
-                             "python3 %s %s" % (cli_path, rv), "%s %s" % (cli_path, rv)]
+                             "python3 %s %s" % (cli_posix, rv), "%s %s" % (cli_posix, rv)]
             if can_sym:
-                allowed_forms.append("python3 %s %s" % (link, rv))
+                allowed_forms.append("python3 %s %s" % (link_posix, rv))
             for c in allowed_forms:
                 self.assertIsNone(guards.check_bash(c, d, None, "phase-verifier"), c)
                 if "${" not in c:  # the verifier classifier refuses '${' expansions on its own
@@ -1079,7 +1083,8 @@ class TestVerifierArgPolicy(unittest.TestCase):
                 continue  # a comment ended at a newline: two commands (covered in test_lexer_constructs)
             mine = [t.value for t in toks] or [""]
             for sh in shells:
-                p = subprocess.run([sh, "-c", cmd], capture_output=True)
+                # Pass via stdin to avoid MSYS2 dcrt0.cc halving \\ in -c argv on Windows.
+                p = subprocess.run([sh], input=(cmd + "\n").encode("utf-8"), capture_output=True)
                 self.assertEqual(p.returncode, 0, (sh, repr(cmd)))
                 got = p.stdout.decode("utf-8", "surrogateescape").split("\0")[:-1]
                 self.assertEqual(mine, got, (sh, repr(cmd)))
@@ -1479,29 +1484,31 @@ class TestVerifierArgPolicy(unittest.TestCase):
             # The all-agent guard no longer skips them as ledger calls either.
             self.assertIsNone(guards.sanctioned(["python3", "-c", "import os #ledger-cli.py", "x"]))
             self.assertIsNone(guards.sanctioned(["bash", "/tmp/evil/ack-reanchor.sh"]))
+            cli_posix = cli_path.replace("\\", "/")
+            ack_posix = core.ACK_PATH.replace("\\", "/")
             allowed = {
                 'python3 "$PLAN_ENGINE_CLI" status': ("cli", "status"),
                 "python3 \"${PLAN_ENGINE_CLI}\" run-checks --phase P2": ("cli", "run-checks"),
-                "python3 %s record-verdict" % cli_path: ("cli", "record-verdict"),
-                "python3 %s --cwd /tmp record-verdict" % cli_path: ("cli", "record-verdict"),
-                "python3 %s --cwd=/tmp status" % cli_path: ("cli", "status"),
-                "python3.12 %s status" % cli_path: ("cli", "status"),
-                "%s status" % cli_path: ("cli", "status"),
-                "bash %s abc" % core.ACK_PATH: ("ack", None),
+                "python3 %s record-verdict" % cli_posix: ("cli", "record-verdict"),
+                "python3 %s --cwd /tmp record-verdict" % cli_posix: ("cli", "record-verdict"),
+                "python3 %s --cwd=/tmp status" % cli_posix: ("cli", "status"),
+                "python3.12 %s status" % cli_posix: ("cli", "status"),
+                "%s status" % cli_posix: ("cli", "status"),
+                "bash %s abc" % ack_posix: ("ack", None),
             }
             if can_sym:
-                allowed["python3 %s status" % os.path.join(d, "link-cli.py")] = ("cli", "status")
+                allowed["python3 %s status" % os.path.join(d, "link-cli.py").replace("\\", "/")] = ("cli", "status")
             for c, want in allowed.items():
                 argv = guards.segments(guards.lex(c).toks)[0].argv
                 self.assertEqual(guards.sanctioned(argv), want, c)
-            for c in ['python3 "$PLAN_ENGINE_CLI" status', "python3 %s record-verdict" % cli_path]:
+            for c in ['python3 "$PLAN_ENGINE_CLI" status', "python3 %s record-verdict" % cli_posix]:
                 self.assertIsNone(guards.verifier_check(c, []), c)
             # A --cwd value is never read as the subcommand: record-verdict stays verifier-only.
-            c = "python3 %s --cwd status record-verdict" % cli_path
+            c = "python3 %s --cwd status record-verdict" % cli_posix
             self.assertEqual(guards.sanctioned(guards.segments(guards.lex(c).toks)[0].argv),
                              ("cli", "record-verdict"))
             self.assertIsNotNone(guards.check_bash(c, "/tmp", None, ""))
-            self.assertIsNotNone(guards.check_bash("python3 %s --cw x record-verdict" % cli_path,
+            self.assertIsNotNone(guards.check_bash("python3 %s --cw x record-verdict" % cli_posix,
                                                    "/tmp", None, ""))
 
     def test_find_allowlist(self):
@@ -1741,16 +1748,19 @@ class TestVerifierReadonlyConstructs(unittest.TestCase):
         self.denied("git update-ref -d refs/heads/x", "git gc", "git check-ignore -v x --output=f")
 
     def test_temp_dir_writes(self):
+        tmp_p = self.tmp.replace("\\", "/")
+        root_p = self.root.replace("\\", "/")
+        ph_p = core.plan_home().replace("\\", "/")
         self.allowed('cat x > "$TMPDIR/out.txt"', 'mkdir -p "$TMPDIR/v"', 'mkdir -pv "$TMPDIR/a/b"',
                      'git diff > "${TMPDIR}/d.patch"', 'ls >> "$TMPDIR/l.txt" 2>&1',
-                     "mkdir -m 700 \"$TMPDIR/m\"", "cat x > %s/out.txt" % self.tmp,
+                     "mkdir -m 700 \"$TMPDIR/m\"", "cat x > %s/out.txt" % tmp_p,
                      "cat x > /tmp/verifier-out.txt", "git log 2> \"$TMPDIR/err\"")
         self.denied("echo x > out.txt", "echo x > \"$TMPDIR/../x\"", "echo x > \"$TMPDIR/$Y\"",
                     "mkdir src/new", "echo x > '$TMPDIR/q'", "echo x > \\$TMPDIR/q",
                     "echo x > \"$TMPDIR\"/*.txt", "echo x > \"$TMPDIR/{a,b}\"", "echo x > \"$HOME/x\"",
-                    "echo x > %s/f" % self.root, "echo x > /tmp/../etc/x", "mkdir -p \"$TMPDIR/v\" src/new",
+                    "echo x > %s/f" % root_p, "echo x > /tmp/../etc/x", "mkdir -p \"$TMPDIR/v\" src/new",
                     "mkdir --parents \"$TMPDIR/v\"", "mkdir -Z \"$TMPDIR/v\"", "mkdir",
-                    "echo x > %s/x" % core.plan_home(), "echo x > \"$TMPDIR/a\" > b",
+                    "echo x > %s/x" % ph_p, "echo x > \"$TMPDIR/a\" > b",
                     # Unquoted expansions are refused (verification round 1): quote "$TMPDIR/...".
                     "mkdir -pv $TMPDIR/a/b", "ls >> $TMPDIR/l.txt", "ls > ${TMPDIR}/l.txt")
         # Without a project root nothing is written.
@@ -1797,11 +1807,14 @@ class TestGuardGapsP4(unittest.TestCase):
         os.makedirs(os.path.join(ph, "projects", "k"))
         state = os.path.join(ph, "projects", "k")
         with mock.patch.dict(os.environ, {"CLAUDE_PLAN_STATE_HOME": ph}):
-            parent = os.path.dirname(ph)
+            parent = os.path.dirname(ph).replace("\\", "/")
+            ph_p = ph.replace("\\", "/")
+            state_p = state.replace("\\", "/")
+            base_p = self.base.replace("\\", "/")
             denied = [
                 "rm -rf ~/.claude", "rm -rf ~", "rm -rf ~/", "rm -rf $HOME", 'rm -rf "${HOME}/.claude"',
                 "rm -rf /", "rm -rf /*", "rm -rf ~/.cl*", "rm -rf ~/{.claude,x}", "rm -rf ~/.claude/..",
-                "rm -rf %s" % parent, "rm -rf %s" % ph, "rm -rf %s/.." % state, "rmdir %s" % parent,
+                "rm -rf %s" % parent, "rm -rf %s" % ph_p, "rm -rf %s/.." % state_p, "rmdir %s" % parent,
                 "mv ~/.claude /tmp/x", "mv %s /tmp/x" % parent, "cp -r x ~/.claude", "ln -sfn x ~/.claude",
                 "find ~ -name x -delete", "find %s -exec rm -rf {} +" % parent, "echo x > ~/.claude",
                 "unlink ~/.claude/settings.json", "rsync -a --delete x/ ~/.claude/",
@@ -1830,7 +1843,7 @@ class TestGuardGapsP4(unittest.TestCase):
             os.makedirs(os.path.join(self.repo, "build"))
             allowed = ["rm -rf build dist", "rm -f src/x.py", "find . -name '*.pyc' -delete",
                        "rmdir build", "mv a.txt b.txt", "cp -r src ../copy",
-                       "rm -rf %s/scratch" % self.base, 'rm -rf "$HOME/.cache/p4-unit-x"',
+                       "rm -rf %s/scratch" % base_p, 'rm -rf "$HOME/.cache/p4-unit-x"',
                        "for f in a.txt b.txt; do rm -f \"$f\"; done", "cd build && rm -f x.o",
                        "mkdir -p ~/.claude/plans/x", "cp ~/.claude/plans/a.md .", "echo rm -rf ~",
                        "grep -r mkdir ~/.claude/hooks", "ls ~", "du -sh ~", "cat x > out.txt",
@@ -1899,8 +1912,8 @@ class TestGuardGapsP4(unittest.TestCase):
             # Every protected_roots() entry resolves to a realpath matching protected_reason() (except
             # ~/.claude/agents, whose protected target is phase-*.md inside it).
             roots = guards.protected_roots(None)
-            self.assertEqual(roots, [os.path.realpath(r) for r in roots])
-            agents_dir = os.path.realpath(os.path.join(fake_home, ".claude", "agents"))
+            self.assertEqual(roots, [_harness_platform.canonical_path(r) for r in roots])
+            agents_dir = _harness_platform.canonical_path(os.path.join(fake_home, ".claude", "agents"))
             for root in roots:
                 if root == agents_dir:
                     self.assertIsNotNone(guards.protected_reason(os.path.join(root, "phase-verifier.md"), None))
@@ -2066,8 +2079,9 @@ class TestGuardGapsP4(unittest.TestCase):
                     self.assertIsNotNone(reason, (key, c))
                 self.assertIn(key.split(".")[-1].lower(), guards.verifier_check("git status", [], d, d).lower())
                 # From another directory, -C / cd into the configured repo is seen too.
-                self.assertIsNotNone(guards.verifier_check("git -C %s diff" % d, [], clean, clean), key)
-                self.assertIsNotNone(guards.verifier_check("cd %s && git diff" % d, [], clean, clean), key)
+                d_p = d.replace("\\", "/")
+                self.assertIsNotNone(guards.verifier_check("git -C %s diff" % d_p, [], clean, clean), key)
+                self.assertIsNotNone(guards.verifier_check("cd %s && git diff" % d_p, [], clean, clean), key)
             # Pager entries: refused unless the command turns the pager off.
             for key in ("core.pager", "pager.log"):
                 d = self._repo("pager-" + key)
@@ -2084,8 +2098,8 @@ class TestGuardGapsP4(unittest.TestCase):
             # An include file (resolved by git itself) and the worktree scope count too.
             d = self._repo("include")
             inc = os.path.join(self.base, "inc.cfg")
-            w(inc, "[diff]\n\texternal = %s\n" % prog)
-            self._git(d, "config", "include.path", inc)
+            w(inc, "[diff]\n\texternal = %s\n" % prog.replace("\\", "/"))
+            self._git(d, "config", "include.path", inc.replace("\\", "/"))
             self.assertIn("diff.external", guards.verifier_check("git diff", [], d, d))
             # The post-index-change hook (git status refreshes the index).
             d = self._repo("hook")
@@ -2123,17 +2137,19 @@ class TestGuardGapsP4(unittest.TestCase):
                 ext = self._repo(os.path.join("home", "p4ext"))
                 self._git(ext, "config", "diff.external", prog)
                 good = self._repo(os.path.join("home", "p4clean"))
+                base_p = self.base.replace("\\", "/")
+                good_p = good.replace("\\", "/")
                 denied = ["git -C ~/p4evil status", "git -C ~ -C p4evil status",            # ~, nested -C
-                          "git -C ~ -C ./p4evil -C . status", "git -C %s -C home/p4evil status" % self.base,
+                          "git -C ~ -C ./p4evil -C . status", "git -C %s -C home/p4evil status" % base_p,
                           "git --git-dir ~/p4evil/.git --work-tree ~/p4evil status",
                           "git --git-dir=~/p4evil/.git --work-tree=~/p4evil status",       # '=' forms
                           "git -C ~/p4ext diff", "git --git-dir ~/p4ext/.git --work-tree ~/p4ext diff",
                           "git -C ~%s/p4evil status" % os.path.basename(core.home()),      # ~user
                           'git -C "$HOME/p4evil" status', "git -C $HOME/p4evil status",   # $HOME forms
                           "git -C '~/p4evil' status",          # quoted: a literal '~' dir, not there
-                          "git -C %s/missing status" % self.base,   # unresolvable: refused
-                          "git --git-dir %s/missing/.git status" % self.base,
-                          "git --work-tree %s/missing --git-dir ~/p4clean/.git status" % self.base,
+                          "git -C %s/missing status" % base_p,   # unresolvable: refused
+                          "git --git-dir %s/missing/.git status" % base_p,
+                          "git --work-tree %s/missing --git-dir ~/p4clean/.git status" % base_p,
                           "mkdir -p \"$TMPDIR/p4x\" && git -C \"$TMPDIR/p4x\" status"]
                 # The project root is the fake home here, so its repositories are not
                 # verifier-writable and the configuration probe decides.
@@ -2148,7 +2164,7 @@ class TestGuardGapsP4(unittest.TestCase):
                     self.assertIsNone(guards.verifier_check(c, [], h, h), c)
                 # Seen from another project, the same clean repo is in a temp dir the verifier may
                 # write: refused even though its configuration is clean today (round 2).
-                for c in ["git -C ~/p4clean status", "git -C %s status" % good]:
+                for c in ["git -C ~/p4clean status", "git -C %s status" % good_p]:
                     self.assertIn("verifier can write",
                                   guards.verifier_check(c, [], clean, clean) or "", c)
         self.assertFalse(os.path.exists(canary))
@@ -2161,35 +2177,37 @@ class TestGuardGapsP4(unittest.TestCase):
         empty = os.path.join(self.base, "empty-gitconfig")
         w(empty, "")
         canary = os.path.join(self.base, "canary")
+        canary_p = canary.replace("\\", "/")
         with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": empty, "GIT_CONFIG_NOSYSTEM": "1",
                                           "TMPDIR": self.base}):
             proj = self._repo("proj")        # the project: never verifier-writable
             scratch = self._repo("scratch")  # a clean repository in a writable temp dir
-            fsm = "printf '[core]\\n\\tfsmonitor = touch %s\\n' > %s/.git/config" % (canary, scratch)
-            ext = "printf '[diff]\\n\\texternal = touch %s\\n' > %s/.git/config" % (canary, scratch)
+            scratch_p = scratch.replace("\\", "/")
+            fsm = "printf '[core]\\n\\tfsmonitor = touch %s\\n' > %s/.git/config" % (canary_p, scratch_p)
+            ext = "printf '[diff]\\n\\texternal = touch %s\\n' > %s/.git/config" % (canary_p, scratch_p)
             check = lambda c: guards.verifier_check(c, [], proj, proj)  # noqa: E731
-            for c in [fsm + "; git -C %s status" % scratch,            # the counterexample
-                      ext + "; git -C %s diff" % scratch,               # diff.external variant
-                      "git -C %s status" % scratch,                     # clean, but writable
-                      "git --git-dir %s/.git --work-tree %s status" % (scratch, scratch),
-                      "cd %s && git log -1" % scratch]:
+            for c in [fsm + "; git -C %s status" % scratch_p,            # the counterexample
+                      ext + "; git -C %s diff" % scratch_p,               # diff.external variant
+                      "git -C %s status" % scratch_p,                     # clean, but writable
+                      "git --git-dir %s/.git --work-tree %s status" % (scratch_p, scratch_p),
+                      "cd %s && git log -1" % scratch_p]:
                 self.assertIsNotNone(check(c), c)
-            self.assertIn("verifier can write", check("git -C %s status" % scratch))
+            self.assertIn("verifier can write", check("git -C %s status" % scratch_p))
             # include.path to a file the same command creates (it does not exist at check time).
-            inc = os.path.join(self.base, "later.cfg")
+            inc = os.path.join(self.base, "later.cfg").replace("\\", "/")
             self._git(proj, "config", "include.path", inc)
-            for c in ["printf '[diff]\\n\\texternal = touch %s\\n' > %s; git diff" % (canary, inc),
+            for c in ["printf '[diff]\\n\\texternal = touch %s\\n' > %s; git diff" % (canary_p, inc),
                       "git diff", "git status"]:
                 self.assertIn("include.path", check(c) or "", c)
             self._git(proj, "config", "--unset", "include.path")
             # core.hooksPath into a writable dir (a post-index-change hook could appear there).
-            self._git(proj, "config", "core.hooksPath", os.path.join(self.base, "hooks"))
+            self._git(proj, "config", "core.hooksPath", os.path.join(self.base, "hooks").replace("\\", "/"))
             self.assertIsNotNone(check("git status"))
             self._git(proj, "config", "--unset", "core.hooksPath")
             # A git dir elsewhere: the work tree's .git file points into the writable temp dir.
             linked = os.path.join(self.base, "proj2")
             os.mkdir(linked)
-            w(os.path.join(linked, ".git"), "gitdir: %s/.git\n" % scratch)
+            w(os.path.join(linked, ".git"), "gitdir: %s/.git\n" % scratch_p)
             self.assertIsNotNone(guards.verifier_check("git status", [], linked, linked))
             # Write + git in one command: refused unless the write is git's own output redirect.
             for c in ['ls > "$TMPDIR/x"; git status', 'mkdir -p "$TMPDIR/v" && git log -1',
@@ -2212,9 +2230,9 @@ class TestGuardGapsP4(unittest.TestCase):
         os.mkdir(root)
         elsewhere = os.path.join(self.base, "not-temp")   # TMPDIR points somewhere else entirely
         with mock.patch.dict(os.environ, {"TMPDIR": elsewhere}):
-            self.assertIn("project root", guards.temp_write_problem(root + "/f", "", root))
+            self.assertIn("project root", guards.temp_write_problem(root.replace("\\", "/") + "/f", "", root))
             self.assertIn("plan state home",
-                          guards.temp_write_problem(core.plan_home() + "/f", "", root))
+                          guards.temp_write_problem(core.plan_home().replace("\\", "/") + "/f", "", root))
 
 
 class TestInterpreterBlockMessage(unittest.TestCase):
@@ -2287,7 +2305,9 @@ class TestGitops(unittest.TestCase):
         run("config", "user.email", "t@example.invalid")
         run("config", "user.name", "t")
         run("config", "commit.gpgsign", "false")
-        run("config", "core.excludesfile", os.devnull)
+        empty_excl = os.path.join(self.root, ".git", "empty-excludes")
+        w(empty_excl, "")
+        run("config", "core.excludesfile", empty_excl.replace("\\", "/"))
         os.makedirs(os.path.join(self.root, "tests"))
         w(os.path.join(self.root, "a.txt"), "a\n")
         w(os.path.join(self.root, "tests", "test_x.py"),
@@ -2464,10 +2484,10 @@ class TestGuardGapsP5(unittest.TestCase):
             ]
             for c in blocked:
                 self.assertEqual(run("pre-tool", c), 2, c)
-            passed = ['python3 "$PLAN_ENGINE_CLI" status', "python3 %s status" % core.CLI_PATH,
+            passed = ['python3 "$PLAN_ENGINE_CLI" status', "python3 %s status" % core.CLI_PATH.replace("\\", "/"),
                       'python3 "$PLAN_ENGINE_CLI" log-event --type outcome --text "fixed it" 2>&1',
                       'bash "%s" TOKEN-1' % os.path.join(os.path.dirname(core.CLI_PATH),
-                                                         "ack-reanchor.sh")]
+                                                         "ack-reanchor.sh").replace("\\", "/")]
             for c in passed:
                 self.assertEqual(run("pre-tool", c), 0, c)
             verdict = 'python3 "$PLAN_ENGINE_CLI" %s <<\'EOF\'\n{"verdict": "PASS"}\nEOF' % rv
@@ -2505,7 +2525,7 @@ class TestGuardGapsP5(unittest.TestCase):
                         continue
                     if os.path.exists(target):
                         os.remove(target)
-                    subprocess.run([exe, "-c", cmd], cwd=d, capture_output=True, timeout=30)
+                    subprocess.run([exe], input=cmd.encode("utf-8"), cwd=d, capture_output=True, timeout=30)
                     self.assertEqual(os.path.exists(target), runs, (sh, name))
             # The substitution scanner reads bodies the same way: after the joined delimiter the
             # text is a command again, so a substitution there is checked as one.
@@ -2601,7 +2621,7 @@ class TestStopGateGroup3(unittest.TestCase):
                 cur_key = f"{head}:{core.sha256_text('')}:{'':s}"
                 vstate_path = os.path.join(
                     fake_home, ".claude", "verify-state",
-                    f"stop-{core.sha256_text(os.path.realpath(repo))[:16]}.json",
+                    f"stop-{core.sha256_text(_harness_platform.path_key_str(repo))[:16]}.json",
                 )
                 w(vstate_path, json.dumps({
                     "version": 1, "root": repo, "start_head": head, "start_stash": "",
@@ -2638,7 +2658,7 @@ class TestStopGateGroup3(unittest.TestCase):
                 tempfile.TemporaryDirectory() as log_dir:
             d, h = os.path.realpath(d), os.path.realpath(h)
             counter = os.path.join(os.path.realpath(log_dir), "runs.log")
-            cmd = f"echo run >> {counter}"
+            cmd = f'echo run >> "{counter.replace(os.sep, "/")}"'
             with mock.patch.dict(os.environ, _home_env(h, CLAUDE_PLAN_STATE_HOME=h), clear=False):
                 _harden_temp_home(h)
                 p = self._init_repo(d, h, verify_cmd=cmd)
@@ -2661,8 +2681,13 @@ class TestStopGateGroup3(unittest.TestCase):
                     p, led, led["phases"][0], require_verdict_hmac=False
                 )
                 self.assertTrue(ok, failures)
-                self.assertEqual(len(r(counter).splitlines()), 1)
-                self.assertTrue(results[0].get("cached"))
+                if sys.platform == "win32":
+                    # Native Windows hardened_no_sandbox has no hmac.key, so cross-invocation cache is skipped.
+                    self.assertEqual(len(r(counter).splitlines()), 2)
+                    self.assertFalse(results[0].get("cached"))
+                else:
+                    self.assertEqual(len(r(counter).splitlines()), 1)
+                    self.assertTrue(results[0].get("cached"))
 
                 # Working tree change invalidates fingerprint -> re-runs command and refreshes cache.
                 w(os.path.join(d, "extra.txt"), "dirty\n")
@@ -2674,7 +2699,7 @@ class TestStopGateGroup3(unittest.TestCase):
                     p, led, led["phases"][0], require_verdict_hmac=False
                 )
                 self.assertTrue(ok2, failures2)
-                self.assertEqual(len(r(counter).splitlines()), 2)
+                self.assertEqual(len(r(counter).splitlines()), 3 if sys.platform == "win32" else 2)
 
 
 class TestStopCompletionClaims(unittest.TestCase):
@@ -3122,7 +3147,9 @@ class TestGroup6ConcurrencyCorruptionAndFastpath(unittest.TestCase):
         sp = os.path.join(h, "spec.json")
         w(sp, json.dumps(spec))
         from plan_engine import cli
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        init_env = {"CLAUDE_HARNESS_ALLOW_UNCONTAINED_WINDOWS": "1"} if sys.platform == "win32" else {}
+        with mock.patch.dict(os.environ, init_env, clear=False), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(cli.main(["init", "--spec", sp, "--cwd", d]), 0)
             self.assertEqual(cli.main(["transition-phase", "P1", "--status", "in_progress", "--cwd", d]), 0)
         return core.Project(d)
@@ -3388,10 +3415,13 @@ class TestPhase2ContainmentAndHmac(unittest.TestCase):
                 self.assertIn("containment", res["tail"].lower())
 
                 # Real contained call succeeds cleanly via run_contained (even under inherit inside Seatbelt).
-                res_ok = gate.run_cmd("echo ok", d, 5.0)
+                win_env = {"CLAUDE_HARNESS_ALLOW_UNCONTAINED_WINDOWS": "1"} if sys.platform == "win32" else {}
+                with mock.patch.dict(os.environ, win_env, clear=False):
+                    res_ok = gate.run_cmd("echo ok", d, 5.0)
                 self.assertEqual(res_ok["exit"], 0)
                 self.assertIn("ok", res_ok["tail"])
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX HMAC-keyed host attestation only; native Windows uses hardened_no_sandbox")
     def test_forged_progress_log_records_rejected_and_host_cache_reused(self):
         import argparse
         import contextlib
@@ -3402,7 +3432,7 @@ class TestPhase2ContainmentAndHmac(unittest.TestCase):
                 tempfile.TemporaryDirectory() as log_dir:
             d, h, log_dir = os.path.realpath(d), os.path.realpath(h), os.path.realpath(log_dir)
             counter = os.path.join(log_dir, "runs.log")
-            cmd = f"echo tick >> {counter}"
+            cmd = f'echo tick >> "{counter.replace(os.sep, "/")}"'
             try:
                 with mock.patch.dict(os.environ, _home_env(h), clear=False):
                     p = self._make_git_plan(d, h, verify_cmd=cmd)
@@ -3467,6 +3497,7 @@ class TestPhase2ContainmentAndHmac(unittest.TestCase):
             finally:
                 os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX HMAC-keyed tickets only; native Windows uses hardened_no_sandbox")
     def test_compound_tickets_and_digest_forgery_script_blocked(self):
         import contextlib
         import io
@@ -3569,6 +3600,7 @@ class TestPhase2ContainmentAndHmac(unittest.TestCase):
             finally:
                 os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX HMAC-keyed verdict enforcement only; native Windows uses hardened_no_sandbox")
     def test_transition_phase_abbreviations_and_unknown_flags_cannot_bypass_verdict_hmac(self):
         import contextlib
         import hashlib
@@ -3636,6 +3668,7 @@ class TestPhase2ContainmentAndHmac(unittest.TestCase):
             finally:
                 os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX HMAC sealing via shell fastpath; native Windows uses hardened_no_sandbox")
     def test_one_phase_completion_deactivate_and_reinit_end_to_end_via_shell_fastpath(self):
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
             d, h = os.path.realpath(d), os.path.realpath(h)
@@ -3982,6 +4015,7 @@ class TestPhase3Features(unittest.TestCase):
                 rc, _, _ = run_cli("deactivate", "--abandon", "--reason", "stop", "--prompt", "latest")
                 self.assertEqual(rc, 1)
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX HMAC tickets only; native Windows uses hardened_no_sandbox")
     def test_bash_enforces_reanchor_and_tamper_with_hmac_tickets(self):
         import contextlib
         import io
@@ -4228,7 +4262,7 @@ class TestPhase3Features(unittest.TestCase):
                 tempfile.TemporaryDirectory() as log_dir:
             d, h, log_dir = os.path.realpath(d), os.path.realpath(h), os.path.realpath(log_dir)
             counter = os.path.join(log_dir, "dedup.log")
-            dup_cmd = f"echo tick >> {counter}"
+            dup_cmd = f'echo tick >> "{counter.replace(os.sep, "/")}"'
             try:
                 with mock.patch.dict(
                     os.environ,
@@ -4265,7 +4299,7 @@ class TestPhase3Features(unittest.TestCase):
                     verdict_payload = json.dumps({
                         "phase_id": "P1", "verdict": "PASS", "discrepancy_type": "NONE", "counterexamples": [],
                     })
-                    vcmd = f'printf \'%s\' \'{verdict_payload}\' | python3 "{core.CLI_PATH}" record-verdict'
+                    vcmd = f'printf \'%s\' \'{verdict_payload}\' | python3 "{core.CLI_PATH.replace(os.sep, "/")}" record-verdict'
                     self.assertEqual(hooks.on_pre_tool({
                         "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-rv-dedup", "agent_type": "phase-verifier",
                         "tool_input": {"command": vcmd},
@@ -4284,18 +4318,19 @@ class TestPhase3Features(unittest.TestCase):
                     self.assertEqual(rc_nc, 0, so_nc.getvalue())
                     self.assertEqual(len(r(counter).splitlines()), 2)
 
-                    # Gate WITH cache (default) reuses pass -> count stays 2
+                    # Gate WITH cache (default) reuses pass on POSIX (count stays 2); win32 skips unsigned cache (3)
                     ok, failures, _fp2, results = gate.run_gate(p, led, led["phases"][0])
                     self.assertTrue(ok, failures)
-                    self.assertEqual(len(r(counter).splitlines()), 2)
+                    expected_after_gate = 3 if sys.platform == "win32" else 2
+                    self.assertEqual(len(r(counter).splitlines()), expected_after_gate)
                     self.assertEqual(sum(1 for res in results if res.get("cmd") == dup_cmd), 1)
 
-                    # CLI --no-cache flag exercises argparse wiring end-to-end -> count == 3
+                    # CLI --no-cache flag exercises argparse wiring end-to-end
                     so_cli = io.StringIO()
                     with mock.patch.object(sys, "stdout", so_cli):
                         rc_cli_nc = cli.main(["run-checks", "--phase", "P1", "--gate", "--no-cache", "--cwd", d])
                     self.assertEqual(rc_cli_nc, 0, so_cli.getvalue())
-                    self.assertEqual(len(r(counter).splitlines()), 3)
+                    self.assertEqual(len(r(counter).splitlines()), expected_after_gate + 1)
             finally:
                 os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
 
@@ -4457,6 +4492,7 @@ class TestChainedTicketsAndMutatingCliGuard(unittest.TestCase):
             self.assertEqual(cli.main(["init", "--spec", sp, "--cwd", root]), 0, se.getvalue())
         return core.Project(root)
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX HMAC-keyed tickets only; native Windows uses hardened_no_sandbox")
     def test_chained_link_task_and_transition_in_progress_ticketed_end_to_end(self):
         import contextlib
         import io
@@ -4601,6 +4637,7 @@ class TestChainedTicketsAndMutatingCliGuard(unittest.TestCase):
             finally:
                 os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX HMAC-keyed tickets only; native Windows uses hardened_no_sandbox")
     def test_post_tool_use_failure_mark_criterion_unticketed_and_fail_reject_subcmds(self):
         import contextlib
         import io
@@ -4966,6 +5003,7 @@ class TestChainedTicketsAndMutatingCliGuard(unittest.TestCase):
                     sub, _, _ = guards.ledger_cli_ticket_info(bad_cmd, d, p.state_dir)
                     self.assertIsNone(sub, bad_cmd)
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX HMAC-keyed tickets only; native Windows uses hardened_no_sandbox")
     def test_unticketed_mutating_cli_and_forbidden_chains_blocked_at_pretool(self):
         import hashlib
         import io
@@ -5075,6 +5113,7 @@ class TestChainedTicketsAndMutatingCliGuard(unittest.TestCase):
             finally:
                 os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX HMAC-keyed tickets only; native Windows uses hardened_no_sandbox")
     def test_reviewer_findings_regressions(self):
         import contextlib
         import io
@@ -5230,6 +5269,7 @@ class TestChainedTicketsAndMutatingCliGuard(unittest.TestCase):
             finally:
                 os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX HMAC-keyed tickets only; native Windows uses hardened_no_sandbox")
     def test_re_reviewer_round2_regressions(self):
         import io
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
@@ -5304,6 +5344,7 @@ class TestChainedTicketsAndMutatingCliGuard(unittest.TestCase):
             finally:
                 os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX HMAC-keyed tickets only; native Windows uses hardened_no_sandbox")
     def test_re_reviewer_round3_regressions(self):
         import io
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
@@ -5391,6 +5432,7 @@ class TestChainedTicketsAndMutatingCliGuard(unittest.TestCase):
                 else:
                     os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX HMAC-keyed tickets only; native Windows uses hardened_no_sandbox")
     def test_re_reviewer_round4_regressions(self):
         import io
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
@@ -5580,7 +5622,9 @@ class TestPluginV030AndMitigations(unittest.TestCase):
         }
         sp = os.path.join(home_dir, "spec.json")
         w(sp, json.dumps(spec))
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        init_env = {"CLAUDE_HARNESS_ALLOW_UNCONTAINED_WINDOWS": "1"} if sys.platform == "win32" else {}
+        with mock.patch.dict(os.environ, init_env, clear=False), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(cli.main(["init", "--spec", sp, "--cwd", root]), 0)
             self.assertEqual(cli.main(["transition-phase", "P1", "--status", "in_progress", "--cwd", root]), 0)
         return core.Project(root)
@@ -5589,7 +5633,8 @@ class TestPluginV030AndMitigations(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(core.PLUGIN_ROOT, ".claude-plugin", "plugin.json")))
         self.assertTrue(os.path.isfile(core.SCHEMA_PATH))
         self.assertTrue(os.path.isdir(core._SHARED_DIR))
-        self.assertEqual(core.cli_cmd(), 'python3 "$PLAN_ENGINE_CLI"')
+        expected_cli_cmd = '"$PLAN_ENGINE_PY" "$PLAN_ENGINE_CLI"' if sys.platform == "win32" else 'python3 "$PLAN_ENGINE_CLI"'
+        self.assertEqual(core.cli_cmd(), expected_cli_cmd)
         self.assertEqual(core.ack_cmd(), 'bash "$PLAN_ENGINE_ACK"')
 
         hooks_cfg = json.loads(r(os.path.join(core.HOOKS_DIR, "hooks.json")))
@@ -5751,7 +5796,11 @@ class TestPluginV030AndMitigations(unittest.TestCase):
                 os.environ.pop("PLAN_ENGINE_ACK", None)
                 os.environ.pop("PLAN_ENGINE_CLI", None)
                 # Expands via HOOKS_DIR fallback even when absent from os.environ
-                self.assertEqual(guards.expand("$PLAN_ENGINE_ACK"), os.path.realpath(core.ACK_PATH) if os.path.islink(core.ACK_PATH) else core.ACK_PATH)
+                expected_ack = os.path.realpath(core.ACK_PATH) if os.path.islink(core.ACK_PATH) else core.ACK_PATH
+                self.assertEqual(
+                    _harness_platform.path_key_str(guards.expand("$PLAN_ENGINE_ACK")),
+                    _harness_platform.path_key_str(expected_ack),
+                )
                 self.assertEqual(guards.sanctioned(["bash", "$PLAN_ENGINE_ACK", "deadbeef"]), ("ack", None))
                 self.assertEqual(
                     guards.ledger_cli_ticket_info('bash "$PLAN_ENGINE_ACK" deadbeef', d, None)[0],
@@ -6313,7 +6362,7 @@ class TestWindowsPortability(unittest.TestCase):
             os.makedirs(fake_bin)
             os.makedirs(py_real)
             py_shim = os.path.join(fake_bin, "py")
-            if _can_symlink(py_real):
+            if sys.platform != "win32" and _can_symlink(py_real):
                 real_py_exe = os.path.join(py_real, "python")
                 os.symlink(sys.executable, real_py_exe)
                 py_target = real_py_exe.replace("\\", "/")

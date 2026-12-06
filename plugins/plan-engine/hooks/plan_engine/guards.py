@@ -2999,7 +2999,7 @@ Scope = Tuple[str, Sequence[str], Optional[str]]
 
 def _scope_violation(abs_path: str, scope: Scope) -> Optional[str]:
     """Return a scope-lock error reason if real path `abs_path` is outside `scope`, else None."""
-    if abs_path == "/dev/null":
+    if abs_path == "/dev/null" or (_is_win() and abs_path.lower() == "nul"):
         return None
     root, allowed, scratchpad = scope
     real_root = _canon(root)
@@ -3048,7 +3048,7 @@ def _check_scope_paths(cmd_name: str, paths_raw: Sequence[str],
         if any(not _is_abs(hp.msys_to_win_path(p, force_win32=True) if (hp is not None and win) else p) for p in paths_raw):
             return f"scope lock: '{cmd_name}' runs in an unknown working directory; cannot verify targets."
     for p in paths_raw:
-        if p == "/dev/null":
+        if p == "/dev/null" or (win and p.lower() == "nul"):
             continue
         p_exp = hp.msys_to_win_path(p, force_win32=True) if (hp is not None and win) else p
         try:
@@ -4266,6 +4266,8 @@ def _check_bash_toks(toks: List[Tok], cwds: List[Optional[str]], state_dir: Opti
                             return f"{name} setting '{dpfx}*' can execute arbitrary programs."
         for (op, raw_target), tk in zip(seg.redirects, seg.redirect_kinds):
             if ">" not in op or not raw_target or raw_target.isdigit() or raw_target == "-":
+                continue
+            if raw_target == "/dev/null" or (_is_win() and raw_target.lower() == "nul"):
                 continue
             # zsh MULTIOS writes to every word a brace/glob target expands to.
             targets = _word_strings(raw_target, tk, env, cwds)
@@ -5797,6 +5799,8 @@ def _git_probe_plans(argv: List[str], kinds: Sequence[str], cwd: str
         choices.append([(tok, None)])
         i += 1 + (arity or 0)
     plans: List[Tuple[Optional[str], List[str]]] = []
+    win = _is_win()
+    hp = harness_platform()
     for combo in itertools.product(*choices):
         d: Optional[str] = cwd
         later: List[Tuple[str, str]] = []
@@ -5804,7 +5808,8 @@ def _git_probe_plans(argv: List[str], kinds: Sequence[str], cwd: str
         for name, value in combo:
             if name == "-C" and value is not None:
                 if value and d is not None:
-                    d = os.path.join(d, value)
+                    val_p = hp.msys_to_win_path(value, force_win32=True) if (hp is not None and win) else value
+                    d = os.path.join(d, val_p)
                     d = _canon(d) if os.path.isdir(d) else None
             elif value is not None:
                 later.append((name, value))
@@ -5816,7 +5821,8 @@ def _git_probe_plans(argv: List[str], kinds: Sequence[str], cwd: str
                 if name == "--namespace":
                     opts.append(f"{name}={value}")
                     continue
-                path = os.path.join(d, value)
+                val_p = hp.msys_to_win_path(value, force_win32=True) if (hp is not None and win) else value
+                path = os.path.join(d, val_p)
                 if not os.path.exists(path):
                     d = None  # created later in the same command? fail closed
                     break
