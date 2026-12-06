@@ -126,7 +126,7 @@ PC_REPOS=()  # T8 throwaway repos and their project keys
 PC_KEYS=()
 
 key_of() { run_cli resolve-dir --cwd "$1" | run_py -c 'import json,sys;d=json.load(sys.stdin);print(d["project_key"]+"\t"+d["state_dir"]+"\t"+d["plan_home"])'; }
-canon_py_path() { run_py -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$1"; }
+canon_py_path() { run_py -c 'import os,sys; p=os.path.realpath(sys.argv[1]).replace("\\","/"); print(p[4:] if p.startswith("//?/") else p)' "$1"; }
 fhash() { run_py -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$1"; }
 
 cleanup() {
@@ -864,7 +864,7 @@ git -C "$EV" add -A && git -C "$EV" commit -qm "ship plan state"
   && [ "$(jget "$EV/.claude/plan-state/plan-ledger.json" phases 0 status)" = in_progress ]
 check 9.1 "repo commits a valid .claude/plan-state made by init + transition-phase under another state home" $?
 EV_PY=$(canon_py_path "$EV")
-EV_SHIPPED=$(canon_py_path "$EV/.claude/plan-state")
+EV_SHIPPED="$EV_PY/.claude/plan-state"
 PLAN_HOME_PY=$(canon_py_path "$PLAN_HOME")
 PC_KEYS+=("$(key_of "$EV" 2>/dev/null | cut -f1)")
 (cd "$EV" && run_cli run-checks >/dev/null 2>"$ERRF"); RC=$?; ERR=$(cat "$ERRF")
