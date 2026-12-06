@@ -1043,12 +1043,16 @@ def invokes_ledger_cli(argv: List[str], cwd: Optional[str] = None) -> bool:
     quoting, ledger-cli.py by any path, plan_engine in inline code), or a path that resolves (e.g.
     through a symlink) to an installed plan-engine script."""
     installed = _installed_paths("ledger-cli.py") | _installed_paths("ack-reanchor.sh")
+    hp = harness_platform()
+    win = _is_win()
     for w in argv:
         if any(m in w for m in _CLI_MARKERS):
             return True
         if cwd is not None and w and "\0" not in w:
             try:
-                if resolve(w, cwd) in installed:
+                resolved = resolve(w, cwd)
+                key = hp.path_key_str(resolved, force_win32=True) if (hp is not None and win) else resolved
+                if key in installed:
                     return True
             except _PATH_ERRORS:
                 return True

@@ -1051,8 +1051,11 @@ class TestVerifierArgPolicy(unittest.TestCase):
             for _ in range(rnd.randint(1, 4)):
                 kind = rnd.choice("pqdaeb")
                 if kind == "p":
-                    parts.append(rnd.choice(["a", "-x", ",", ".", "#", "a#b", "%", ":", " ", "\r",
-                                             "\x0b"]))
+                    plain_chars = ["a", "-x", ",", ".", "#", "a#b", "%", ":", "\xa0", "\x0b"]
+                    if sys.platform != "win32":
+                        # MSYS2 Git Bash enables igncr on stdin pipes, stripping raw \r.
+                        plain_chars.append("\r")
+                    parts.append(rnd.choice(plain_chars))
                 elif kind == "q":
                     parts.append("'" + "".join(rnd.choice(["a", " ", "\n", "\\", '"', "$", "#", ";",
                                                            "|", "\t"])
@@ -2504,7 +2507,7 @@ class TestGuardGapsP5(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             d = os.path.realpath(d)
             target = os.path.join(d, "plan-ledger.json")
-            pay = "touch %s" % target          # refused by both guards if it runs as a command
+            pay = "touch %s" % target.replace("\\", "/")          # refused by both guards if it runs as a command
             cases = {   # name: (command, does the payload run as a command?)
                 "odd": ("cat <<EOF\nEO\\\nF\n%s\nEOF\n" % pay, True),
                 "dash": ("cat <<-EOF\n\tEO\\\nF\n%s\nEOF\n" % pay, True),
@@ -2884,7 +2887,7 @@ class TestGroup4GuardsAndAuthority(unittest.TestCase):
                     "npm install lodash",
                     "pytest -k rm",
                     "find src/feature -exec rm {} +",
-                    f"echo ok > {td}/ok.txt",
+                    f"echo ok > {td.replace(os.sep, '/')}/ok.txt",
                 ]
                 with mock.patch.object(sys, "stderr", io.StringIO()):
                     for cmd in allowed:
@@ -3184,7 +3187,8 @@ class TestGroup6ConcurrencyCorruptionAndFastpath(unittest.TestCase):
         from plan_engine import cli
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
             d, h = os.path.realpath(d), os.path.realpath(h)
-            with mock.patch.dict(os.environ, _home_env(h, CLAUDE_PLAN_STATE_HOME=h)):
+            extra = {"CLAUDE_HARNESS_ALLOW_UNCONTAINED_WINDOWS": "1"} if sys.platform == "win32" else {}
+            with mock.patch.dict(os.environ, _home_env(h, CLAUDE_PLAN_STATE_HOME=h, **extra)):
                 p = self._make_git_plan(d, h)
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                     self.assertEqual(cli.main(["mark-criterion", "P1-AC1", "--cwd", d]), 0)
@@ -3234,7 +3238,8 @@ class TestGroup6ConcurrencyCorruptionAndFastpath(unittest.TestCase):
         from plan_engine import cli, gate
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
             d, h = os.path.realpath(d), os.path.realpath(h)
-            with mock.patch.dict(os.environ, _home_env(h, CLAUDE_PLAN_STATE_HOME=h)):
+            extra = {"CLAUDE_HARNESS_ALLOW_UNCONTAINED_WINDOWS": "1"} if sys.platform == "win32" else {}
+            with mock.patch.dict(os.environ, _home_env(h, CLAUDE_PLAN_STATE_HOME=h, **extra)):
                 p = self._make_git_plan(d, h)
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                     self.assertEqual(cli.main(["mark-criterion", "P1-AC1", "--cwd", d]), 0)
@@ -5871,17 +5876,19 @@ class TestPluginV030AndMitigations(unittest.TestCase):
                 self.assertEqual(st_data["hardening_state"], "unhardened")
                 self.assertFalse(st_data["needs_reseal"])
 
-                with contextlib.redirect_stdout(io.StringIO()):
-                    self.assertEqual(cli.main(["link-task", "P1", "1", "--cwd", repo]), 0)
-                    self.assertEqual(cli.main(["mark-criterion", "P1-AC1", "--cwd", repo]), 0)
-                    self.assertEqual(cli.main(["transition-phase", "P1", "--status", "awaiting_verification", "--cwd", repo]), 0)
-                vpayload = json.dumps({"phase_id": "P1", "verdict": "PASS", "discrepancy_type": "NONE", "counterexamples": []})
-                with contextlib.redirect_stdout(io.StringIO()), mock_stdin(vpayload):
-                    self.assertEqual(cli.main(["record-verdict", "--cwd", repo]), 0)
-                with mock.patch.object(sys, "stderr", io.StringIO()):
-                    self.assertEqual(hooks.on_task_completed({"cwd": repo, "task_id": "1", "task_subject": "[v03-plan:P1] Feature"}), 0)
-                with contextlib.redirect_stdout(io.StringIO()):
-                    self.assertEqual(cli.main(["transition-phase", "P1", "--status", "completed", "--cwd", repo]), 0)
+                win_allow = {"CLAUDE_HARNESS_ALLOW_UNCONTAINED_WINDOWS": "1"} if sys.platform == "win32" else {}
+                with mock.patch.dict(os.environ, win_allow, clear=False):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(cli.main(["link-task", "P1", "1", "--cwd", repo]), 0)
+                        self.assertEqual(cli.main(["mark-criterion", "P1-AC1", "--cwd", repo]), 0)
+                        self.assertEqual(cli.main(["transition-phase", "P1", "--status", "awaiting_verification", "--cwd", repo]), 0)
+                    vpayload = json.dumps({"phase_id": "P1", "verdict": "PASS", "discrepancy_type": "NONE", "counterexamples": []})
+                    with contextlib.redirect_stdout(io.StringIO()), mock_stdin(vpayload):
+                        self.assertEqual(cli.main(["record-verdict", "--cwd", repo]), 0)
+                    with mock.patch.object(sys, "stderr", io.StringIO()):
+                        self.assertEqual(hooks.on_task_completed({"cwd": repo, "task_id": "1", "task_subject": "[v03-plan:P1] Feature"}), 0)
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(cli.main(["transition-phase", "P1", "--status", "completed", "--cwd", repo]), 0)
                 self.assertFalse(os.path.exists(os.path.join(h, ".claude", "verify-state", "hmac.key")))
 
     @unittest.skipIf(sys.platform == "win32", "POSIX hmac.key + sandbox denyRead drift flow; win32 tested separately")
