@@ -183,12 +183,12 @@ jobs:
               '    - command: "python3 -I \\"$HOME/.claude/hooks/guard_blind_reviewer.py\\""\n---\n'
               "You are a clean-room code reviewer.\n"
           )
-          br.write_text(br_text, encoding="utf-8")
+          br.write_text(br_text, encoding="utf-8", newline="\n")
           owned["agents/blind-reviewer.md"] = hashlib.sha256(br_text.encode("utf-8")).hexdigest()
 
           pi = cdir / "skills" / "plan-init" / "SKILL.md"
           pi_text = "---\nname: plan-init\n---\nRun python3 \"$PLAN_ENGINE_CLI\" resolve-dir (ledger-cli).\n"
-          pi.write_text(pi_text, encoding="utf-8")
+          pi.write_text(pi_text, encoding="utf-8", newline="\n")
           owned["skills/plan-init/SKILL.md"] = hashlib.sha256(pi_text.encode("utf-8")).hexdigest()
 
           (cdir / "skills" / "my-custom-skill" / "SKILL.md").write_text(

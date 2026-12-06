@@ -1219,10 +1219,11 @@ sgit "$brrepo" -c user.name=t -c user.email=t@t commit -qm on-main --no-verify
 if [ -f "$bdr" ]; then
   printf 'untracked\n' >"$brrepo/untracked.py"
   mkdir -p "$work/brstub"
+  br_call_win=$(cygpath -m "$work/br_call.json" 2>/dev/null || printf '%s' "$work/br_call.json")
   cat >"$work/brstub/claude" <<PY
 #!$pyabs
 import json, os, sys
-json.dump({"argv": sys.argv[1:], "cwd": os.getcwd(), "diff": sys.stdin.read()}, open("$work/br_call.json", "w"))
+json.dump({"argv": sys.argv[1:], "cwd": os.getcwd(), "diff": sys.stdin.read()}, open("$br_call_win", "w", encoding="utf-8"))
 print(json.dumps({"is_error": False, "result": "NO_FINDINGS", "permission_denials": []}))
 PY
   chmod +x "$work/brstub/claude"
