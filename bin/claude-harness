@@ -620,9 +620,39 @@ run_uninstall() {
   [ "$dry_run" = 1 ] && unharden_args+=(--dry-run)
   [ "$force" = 1 ] && unharden_args+=(--force)
 
-  local unharden_out
-  unharden_out=$("${PYTHON_CMD[@]}" -X utf8 "$HARNESS_DIR/core/harden.py" "${unharden_args[@]}") || exit $?
+  local unharden_out unharden_rc=0
+  unharden_out=$("${PYTHON_CMD[@]}" -X utf8 "$HARNESS_DIR/core/harden.py" "${unharden_args[@]}") || unharden_rc=$?
   unharden_out=${unharden_out%$'\r'}
+
+  if [ "$unharden_rc" -ne 0 ]; then
+    if [ "$json_mode" = 1 ]; then
+      if [ -n "$unharden_out" ]; then
+        printf '%s\n' "$unharden_out"
+      else
+        printf '{"status":"error","error":"unharden failed (exit %d)"}\n' "$unharden_rc"
+      fi
+    else
+      local msg="exit $unharden_rc"
+      if [ -n "$unharden_out" ]; then
+        msg=$("${PYTHON_CMD[@]}" -X utf8 - "$unharden_out" <<'EOF'
+import json, sys
+
+_JSON_ERR = (ValueError, KeyError, TypeError)
+raw = sys.argv[1]
+try:
+    data = json.loads(raw)
+    err = data["error"]
+    print(err if isinstance(err, str) and err else raw)
+except _JSON_ERR:
+    print(raw)
+EOF
+        ) || msg="$unharden_out"
+        msg=${msg%$'\r'}
+      fi
+      printf 'claude-harness: uninstall refused: %s\n' "$msg" >&2
+    fi
+    exit "$unharden_rc"
+  fi
 
   local bin_path="$BIN_DIR/claude-harness"
   local remove_bin=0

@@ -28,6 +28,7 @@ if _THIS_DIR not in sys.path:
 import _harness_platform  # noqa: E402
 
 STATE_ERRORS = (OSError, ValueError, TypeError, RecursionError)
+_JSON_DECODE_ERRORS = (UnicodeDecodeError, ValueError, TypeError, RecursionError)
 _LEDGER_READ_ERRORS = (OSError, UnicodeDecodeError, ValueError, RecursionError)
 TICKET_TTL_S = 1800.0
 MAX_VALID_HMACS = 64
@@ -388,16 +389,25 @@ def mint_hmac_key(
     kpath = _hmac_key_path(home, claude_dir=cdir)
     with _locked(kpath):
         if not rotate:
+            key_st: os.stat_result | None
             try:
                 key_st = os.lstat(str(kpath))
-                if stat.S_ISREG(key_st.st_mode):
-                    existing = kpath.read_bytes()
-                    if len(existing) == 32:
-                        if not _harness_platform.IS_WINDOWS:
-                            os.chmod(str(kpath), 0o600)
-                        return existing
-            except OSError:
-                pass
+            except FileNotFoundError:
+                key_st = None
+            if key_st is not None:
+                if stat.S_ISLNK(key_st.st_mode) or not stat.S_ISREG(key_st.st_mode):
+                    raise PermissionError(
+                        f"Refusing to overwrite non-regular or symlink hmac.key at {kpath}"
+                    )
+                existing = kpath.read_bytes()
+                if len(existing) != 32:
+                    raise PermissionError(
+                        f"Existing hmac.key at {kpath} has invalid length ({len(existing)} bytes); "
+                        "run 'claude-harness harden --rotate-key' to rotate"
+                    )
+                if not _harness_platform.IS_WINDOWS:
+                    os.chmod(str(kpath), 0o600)
+                return existing
         key = secrets.token_bytes(32)
         _atomic_write_bytes(kpath, key, mode=0o600)
         return key
@@ -754,18 +764,13 @@ def consume_cli_ticket_and_sign(
         return True
 
 
-def purge_untrusted_state_and_rotate_key(
+def purge_untrusted_state_and_revoke_key(
     home: str = "",
     *,
     claude_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     cdir = resolve_claude_dir(home, claude_dir)
     win32 = _harness_platform.is_windows()
-    hardened, missing = is_host_hardened_win32(cdir) if win32 else is_host_hardened(cdir)
-    if not hardened:
-        raise PermissionError(
-            f"Host is not hardened ({', '.join(missing)}); refusing rotate-key purge"
-        )
     vdir = verify_state_dir(home, claude_dir=cdir)
     deleted_checks: list[str] = []
     cleared_stops: list[str] = []
@@ -773,30 +778,34 @@ def purge_untrusted_state_and_rotate_key(
 
     if vdir.is_dir():
         for cpath in sorted(vdir.glob("checks-*.json")):
-            with contextlib.suppress(OSError):
-                if os.path.lexists(str(cpath)):
-                    cpath.unlink()
-                    deleted_checks.append(str(cpath))
+            if os.path.lexists(str(cpath)):
+                cpath.unlink()
+                deleted_checks.append(str(cpath))
 
         for spath in sorted(vdir.glob("stop-*.json")):
             with _locked(spath):
                 try:
                     sdata = _read_json_dict(spath)
-                except STATE_ERRORS:
+                except _JSON_DECODE_ERRORS:
                     sdata = None
                 if isinstance(sdata, dict):
                     sdata["verified"] = []
-                    _atomic_write_json(spath, sdata)
-                    cleared_stops.append(str(spath))
+                else:
+                    sdata = {"verified": []}
+                _atomic_write_json(spath, sdata)
+                cleared_stops.append(str(spath))
 
         for ppath in sorted(vdir.glob("plan-*.json")):
             with _locked(ppath):
+                corrupt_source = False
                 try:
                     pdata = _read_json_dict(ppath)
-                except STATE_ERRORS:
+                except _JSON_DECODE_ERRORS:
                     pdata = None
+                    corrupt_source = True
                 if not isinstance(pdata, dict):
                     pdata = {}
+                    corrupt_source = True
                 sdir = str(pdata.get("state_dir") or "")
                 proj_root = str(pdata.get("project_root") or "")
                 if not proj_root and sdir:
@@ -809,31 +818,51 @@ def purge_untrusted_state_and_rotate_key(
                 pdata["valid_ledger_hmacs"] = []
                 pdata.pop("ledger_hmac", None)
                 pdata["sealed"] = False
-                mark_reseal = (not win32) or was_sealed or was_needs_reseal
+                mark_reseal = (not win32) or was_sealed or was_needs_reseal or corrupt_source
                 pdata["needs_reseal"] = mark_reseal
+                if corrupt_source:
+                    pdata["corrupt_source"] = True
                 _atomic_write_json(ppath, pdata)
                 if mark_reseal:
                     ledger_path = str(Path(sdir) / "plan-ledger.json") if sdir else ""
                     unresealed_plans.append(
                         {
+                            "plan_state": str(ppath),
                             "project_root": proj_root,
                             "state_dir": sdir,
                             "ledger_path": ledger_path,
                         }
                     )
 
-    if win32:
-        kpath = _hmac_key_path(home, claude_dir=cdir)
-        with _locked(kpath), contextlib.suppress(OSError):
+    kpath = _hmac_key_path(home, claude_dir=cdir)
+    if vdir.is_dir() or os.path.lexists(str(kpath)):
+        with _locked(kpath):
             if os.path.lexists(str(kpath)):
                 kpath.unlink()
-    else:
-        mint_hmac_key(home, rotate=True, claude_dir=cdir)
+
     return {
         "deleted_checks": deleted_checks,
         "cleared_stops": cleared_stops,
         "unresealed_plans": unresealed_plans,
     }
+
+
+def purge_untrusted_state_and_rotate_key(
+    home: str = "",
+    *,
+    claude_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    cdir = resolve_claude_dir(home, claude_dir)
+    win32 = _harness_platform.is_windows()
+    hardened, missing = is_host_hardened_win32(cdir) if win32 else is_host_hardened(cdir)
+    if not hardened:
+        raise PermissionError(
+            f"Host is not hardened ({', '.join(missing)}); refusing rotate-key purge"
+        )
+    res = purge_untrusted_state_and_revoke_key(home, claude_dir=cdir)
+    if not win32:
+        mint_hmac_key(home, rotate=True, claude_dir=cdir)
+    return res
 
 
 def reseal_plans(

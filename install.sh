@@ -344,11 +344,16 @@ if [ "$MIGRATE" = 1 ]; then
   if [ "$JSON_MODE" = 1 ]; then
     mig_args+=(--json)
   fi
+  mig_rc=0
   MIGRATE_OUT=$(
     CLAUDE_HARNESS_SHARE_DIR="$SHARE_DIR" \
     CLAUDE_HARNESS_BIN_DIR="$BIN_DIR" \
       "$BIN_DIR/claude-harness" migrate ${mig_args[@]+"${mig_args[@]}"}
-  )
+  ) || mig_rc=$?
+  if [ "$mig_rc" -ne 0 ]; then
+    [ -n "$MIGRATE_OUT" ] && printf '%s\n' "$MIGRATE_OUT"
+    exit "$mig_rc"
+  fi
 fi
 
 if [ "$JSON_MODE" = 1 ]; then

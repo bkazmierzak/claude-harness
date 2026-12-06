@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import errno
 import io
 import json
 import os
@@ -1437,6 +1438,68 @@ class TestHarnessState(unittest.TestCase):
                     timeout=5.0,
                 )
         self.assertEqual(res3.returncode, 0)
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX hmac.key minting refusal checks")
+    def test_mint_hmac_key_refuses_corrupt_truncated_symlink_or_unreadable_key(self) -> None:
+        _write_hardened_settings_for_home(self.home)
+        vdir = self.hs.verify_state_dir(str(self.home))
+        vdir.mkdir(parents=True, exist_ok=True)
+        kpath = vdir / "hmac.key"
+
+        # 1. Truncated 10-byte key -> PermissionError, never silently overwritten
+        kpath.write_bytes(b"short-key!")
+        with self.assertRaises(PermissionError):
+            self.hs.mint_hmac_key(str(self.home), rotate=False)
+        self.assertEqual(kpath.read_bytes(), b"short-key!")
+
+        # 2. Symlink at hmac.key -> PermissionError, symlink never overwritten
+        kpath.unlink()
+        real_target = self.tmp_root / "symlink-target-key"
+        real_target.write_bytes(b"x" * 32)
+        os.symlink(str(real_target), str(kpath))
+        with self.assertRaises(PermissionError):
+            self.hs.mint_hmac_key(str(self.home), rotate=False)
+        self.assertTrue(kpath.is_symlink())
+
+        # 3. Unreadable / EIO on read_bytes -> OSError propagates, key not overwritten
+        kpath.unlink()
+        kpath.write_bytes(b"y" * 32)
+        with (
+            mock.patch.object(Path, "read_bytes", side_effect=OSError(errno.EIO, "unreadable key")),
+            self.assertRaises(OSError),
+        ):
+            self.hs.mint_hmac_key(str(self.home), rotate=False)
+        self.assertEqual(kpath.read_bytes(), b"y" * 32)
+
+        # Explicit rotate=True succeeds cleanly
+        rotated = self.hs.mint_hmac_key(str(self.home), rotate=True)
+        self.assertEqual(len(rotated), 32)
+        self.assertNotEqual(rotated, b"y" * 32)
+
+    def test_win32_purge_preserves_fail_closed_on_corrupt_plan_state(self) -> None:
+        cdir = self.home / ".claude"
+        _write_hardened_settings_for_home(self.home)
+        (cdir / ".claude-harness-hardening.json").write_text(
+            json.dumps({"schema": 3, "allow_uncontained_windows": True}),
+            encoding="utf-8",
+        )
+        vdir = cdir / "verify-state"
+        vdir.mkdir(parents=True, exist_ok=True)
+        (vdir / "hmac.key").write_bytes(b"k" * 32)
+
+        with mock.patch.object(sys, "platform", "win32"):
+            ppath = self.hs._plan_state_path(str(self.home), str(self.state_dir))
+            ppath.write_text("{corrupt-plan-json", encoding="utf-8")
+            self.assertTrue(self.hs.is_sealed(str(self.home), str(self.state_dir)))
+
+            rot = self.hs.purge_untrusted_state_and_rotate_key(str(self.home))
+            self.assertTrue(self.hs.is_needs_reseal(str(self.home), str(self.state_dir)))
+            self.assertEqual(len(rot["unresealed_plans"]), 1)
+            self.assertEqual(rot["unresealed_plans"][0].get("plan_state"), str(ppath))
+            written = json.loads(ppath.read_text(encoding="utf-8"))
+            self.assertIs(written.get("needs_reseal"), True)
+            self.assertIs(written.get("sealed"), False)
+            self.assertIs(written.get("corrupt_source"), True)
 
 
 class TestPhase2GuardsNoActivePlan(unittest.TestCase):

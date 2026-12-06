@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -14,10 +15,18 @@ from pathlib import Path
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+TESTS_DIR = Path(__file__).resolve().parent
 HARDENING_PROFILE_PATH = REPO_ROOT / "core" / "hardening-profile.json"
 PROTECTED_PATHS_PATH = REPO_ROOT / "core" / "protected-paths.json"
 HARDEN_PY = REPO_ROOT / "core" / "harden.py"
 CORE_RUNTIME_DIR = REPO_ROOT / "core" / "runtime"
+
+for _p in (TESTS_DIR, CORE_RUNTIME_DIR):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+import _harness_platform  # noqa: E402
+from _reliability_helpers import fail_once_on_path, run_harden_main, snapshot_tree  # noqa: E402
 
 
 def _import_harden():
@@ -353,11 +362,11 @@ class TestHardenEngine(unittest.TestCase):
         self.assertEqual(live["env"]["CLAUDE_CODE_ENABLE_TODO_TOOLS"], "1")
         self.assertEqual(live["model"], "base-model")
 
-        # 2. 3-slot backup rotation (using 5 consecutive forced re-hardens)
+        # 2. 3-slot backup rotation (mutating a --base key across 5 consecutive re-hardens)
         for idx in range(5):
-            cur = json.loads((self.claude_dir / "settings.json").read_text(encoding="utf-8"))
-            cur["marker"] = f"run-{idx}"
-            (self.claude_dir / "settings.json").write_text(json.dumps(cur, indent=2), encoding="utf-8")
+            base_obj = json.loads(base_file.read_text(encoding="utf-8"))
+            base_obj["model"] = f"base-model-{idx}"
+            base_file.write_text(json.dumps(base_obj), encoding="utf-8")
             with mock.patch("time.strftime", return_value=f"20260101-00000{idx}"):
                 rc, _ = harden_mod.cmd_harden(
                     harden_mod.build_parser().parse_args(
@@ -369,6 +378,10 @@ class TestHardenEngine(unittest.TestCase):
         self.assertEqual(len(baks), 3)
 
         # 3. TOCTOU concurrent modification -> RefusalError and concurrent edit preserved
+        base_obj = json.loads(base_file.read_text(encoding="utf-8"))
+        base_obj["model"] = "base-model-toctou"
+        base_file.write_text(json.dumps(base_obj), encoding="utf-8")
+
         def _concurrent_edit() -> None:
             p = self.claude_dir / "settings.json"
             d = json.loads(p.read_text(encoding="utf-8"))
@@ -708,6 +721,596 @@ class TestHardenEngine(unittest.TestCase):
             self.assertTrue(
                 hs.verify_ledger_hmac(str(self.home), str(self.state_dir), ledger_bytes, claude_dir=self.claude_dir)
             )
+
+    def _win_opt(self) -> tuple[str, ...]:
+        return ("--allow-uncontained-windows",) if sys.platform == "win32" else ()
+
+    def test_harden_interrupted_on_hardening_metadata_write_recovers_and_unharden_works(self) -> None:
+        # Subtest A: fresh harden crashes writing .claude-harness-hardening.json after settings.json succeeds
+        cdir_a = self.tmp / "cdir-meta-a"
+        cdir_a.mkdir(parents=True)
+        (cdir_a / "settings.json").write_text(
+            json.dumps({"theme": "solarized", "model": "user-orig"}), encoding="utf-8"
+        )
+        real_replace = _harness_platform.atomic_replace
+        with mock.patch.object(
+            _harness_platform,
+            "atomic_replace",
+            side_effect=fail_once_on_path(
+                real_replace,
+                lambda _s, d, *_a, **_k: os.path.basename(str(d)) == ".claude-harness-hardening.json",
+            ),
+        ):
+            rc_fail, out_fail, err_fail, _ = run_harden_main(
+                "harden", *self._win_opt(), "--json", "--claude-dir", str(cdir_a), "--harness-dir", str(REPO_ROOT)
+            )
+        self.assertEqual(rc_fail, 1, out_fail + err_fail)
+        self.assertTrue((cdir_a / ".claude-harness-hardening.pending.json").is_file())
+        self.assertFalse((cdir_a / ".claude-harness-hardening.json").exists())
+
+        rc_ok, out_ok, err_ok, _ = run_harden_main(
+            "harden", *self._win_opt(), "--json", "--claude-dir", str(cdir_a), "--harness-dir", str(REPO_ROOT)
+        )
+        self.assertEqual(rc_ok, 0, out_ok + err_ok)
+        self.assertFalse((cdir_a / ".claude-harness-hardening.pending.json").exists())
+        self.assertTrue((cdir_a / ".claude-harness-hardening.json").is_file())
+
+        rc_unh, out_unh, err_unh, _ = run_harden_main(
+            "unharden", "--json", "--claude-dir", str(cdir_a), "--harness-dir", str(REPO_ROOT)
+        )
+        self.assertEqual(rc_unh, 0, out_unh + err_unh)
+        self.assertEqual(
+            json.loads((cdir_a / "settings.json").read_text(encoding="utf-8")),
+            {"theme": "solarized", "model": "user-orig"},
+        )
+
+        # Subtest B: --base base1.json -> --base base2.json swap crash recovers pending metadata cleanly
+        for mode in ("direct_unharden", "rerun_then_unharden"):
+            with self.subTest(base_swap_recovery=mode):
+                cdir_b = self.tmp / f"cdir-meta-b-{mode}"
+                cdir_b.mkdir(parents=True)
+                (cdir_b / "settings.json").write_text(json.dumps({"theme": "nord"}), encoding="utf-8")
+                base1 = self.tmp / f"base1-{mode}.json"
+                base2 = self.tmp / f"base2-{mode}.json"
+                base1.write_text(json.dumps({"model": "base1", "env": {"BASE_VAR": "one"}}), encoding="utf-8")
+                base2.write_text(json.dumps({"theme": "base2", "env": {"BASE_VAR": "two"}}), encoding="utf-8")
+
+                rc1, o1, e1, _ = run_harden_main(
+                    "harden", *self._win_opt(), "--base", str(base1), "--json",
+                    "--claude-dir", str(cdir_b), "--harness-dir", str(REPO_ROOT),
+                )
+                self.assertEqual(rc1, 0, o1 + e1)
+
+                with mock.patch.object(
+                    _harness_platform,
+                    "atomic_replace",
+                    side_effect=fail_once_on_path(
+                        real_replace,
+                        lambda _s, d, *_a, **_k: os.path.basename(str(d)) == ".claude-harness-hardening.json",
+                    ),
+                ):
+                    rc_swap, o_swap, e_swap, _ = run_harden_main(
+                        "harden", *self._win_opt(), "--base", str(base2), "--force", "--json",
+                        "--claude-dir", str(cdir_b), "--harness-dir", str(REPO_ROOT),
+                    )
+                self.assertEqual(rc_swap, 1, o_swap + e_swap)
+                self.assertTrue((cdir_b / ".claude-harness-hardening.pending.json").is_file())
+                pending_obj = json.loads(
+                    (cdir_b / ".claude-harness-hardening.pending.json").read_text(encoding="utf-8")
+                )
+                self.assertEqual(
+                    pending_obj["record"]["owned_base"]["scalars"]["theme"]["previous"],
+                    "nord",
+                )
+
+                # Read-only check reconciles pending metadata without mutating files
+                chk_rc, chk_o, chk_e, chk_d = run_harden_main(
+                    "check", "--base", str(base2), "--json",
+                    "--claude-dir", str(cdir_b), "--harness-dir", str(REPO_ROOT),
+                )
+                self.assertEqual(chk_rc, 0, chk_o + chk_e)
+                assert chk_d is not None
+                self.assertEqual(chk_d["status"], "clean")
+                self.assertTrue((cdir_b / ".claude-harness-hardening.pending.json").is_file())
+
+                if mode == "rerun_then_unharden":
+                    rc_rerun, o_re, e_re, _ = run_harden_main(
+                        "harden", *self._win_opt(), "--base", str(base2), "--json",
+                        "--claude-dir", str(cdir_b), "--harness-dir", str(REPO_ROOT),
+                    )
+                    self.assertEqual(rc_rerun, 0, o_re + e_re)
+                    self.assertFalse((cdir_b / ".claude-harness-hardening.pending.json").exists())
+                    hdata_b = json.loads(
+                        (cdir_b / ".claude-harness-hardening.json").read_text(encoding="utf-8")
+                    )
+                    self.assertEqual(
+                        hdata_b["owned_base"]["scalars"]["theme"]["previous"],
+                        "nord",
+                    )
+
+                rc_u, o_u, e_u, _ = run_harden_main(
+                    "unharden", "--json", "--claude-dir", str(cdir_b), "--harness-dir", str(REPO_ROOT)
+                )
+                self.assertEqual(rc_u, 0, o_u + e_u)
+                self.assertFalse((cdir_b / ".claude-harness-hardening.pending.json").exists())
+                self.assertFalse((cdir_b / ".claude-harness-hardening.json").exists())
+                restored = json.loads((cdir_b / "settings.json").read_text(encoding="utf-8"))
+                self.assertEqual(restored, {"theme": "base2", "env": {"BASE_VAR": "two"}})
+
+                if mode == "rerun_then_unharden":
+                    # Re-harden with base2 (preserving previous="nord" via re-seed) is already tested above;
+                    # verify swapping base2 -> empty base after rerun restores user's original {"theme": "nord"}
+                    cdir_b2 = self.tmp / "cdir-meta-b-empty-swap"
+                    cdir_b2.mkdir(parents=True)
+                    (cdir_b2 / "settings.json").write_text(json.dumps({"theme": "nord"}), encoding="utf-8")
+                    base_empty = self.tmp / "base-empty.json"
+                    base_empty.write_text(json.dumps({}), encoding="utf-8")
+                    self.assertEqual(
+                        run_harden_main(
+                            "harden", *self._win_opt(), "--base", str(base1), "--json",
+                            "--claude-dir", str(cdir_b2), "--harness-dir", str(REPO_ROOT),
+                        )[0],
+                        0,
+                    )
+                    with mock.patch.object(
+                        _harness_platform,
+                        "atomic_replace",
+                        side_effect=fail_once_on_path(
+                            real_replace,
+                            lambda _s, d, *_a, **_k: os.path.basename(str(d)) == ".claude-harness-hardening.json",
+                        ),
+                    ):
+                        self.assertEqual(
+                            run_harden_main(
+                                "harden", *self._win_opt(), "--base", str(base2), "--force", "--json",
+                                "--claude-dir", str(cdir_b2), "--harness-dir", str(REPO_ROOT),
+                            )[0],
+                            1,
+                        )
+                    self.assertEqual(
+                        run_harden_main(
+                            "harden", *self._win_opt(), "--base", str(base_empty), "--json",
+                            "--claude-dir", str(cdir_b2), "--harness-dir", str(REPO_ROOT),
+                        )[0],
+                        0,
+                    )
+                    self.assertEqual(
+                        run_harden_main(
+                            "unharden", "--json", "--claude-dir", str(cdir_b2), "--harness-dir", str(REPO_ROOT)
+                        )[0],
+                        0,
+                    )
+                    self.assertEqual(
+                        json.loads((cdir_b2 / "settings.json").read_text(encoding="utf-8")),
+                        {"theme": "nord"},
+                    )
+
+        # Subtest C: EIO before settings.json swap cleans up stale pending & does not persist win32 opt-in
+        cdir_c = self.tmp / "cdir-pre-swap-win32"
+        cdir_c.mkdir(parents=True)
+        (cdir_c / "settings.json").write_text(json.dumps({"theme": "keep"}), encoding="utf-8")
+        with (
+            mock.patch.object(sys, "platform", "win32"),
+            mock.patch.object(
+                _harness_platform,
+                "atomic_replace",
+                side_effect=fail_once_on_path(
+                    real_replace,
+                    lambda _s, d, *_a, **_k: os.path.basename(str(d)) == "settings.json",
+                ),
+            ),
+        ):
+            rc_pre, o_pre, e_pre, _ = run_harden_main(
+                "harden", "--allow-uncontained-windows", "--json",
+                "--claude-dir", str(cdir_c), "--harness-dir", str(REPO_ROOT),
+            )
+        self.assertEqual(rc_pre, 1, o_pre + e_pre)
+        self.assertEqual(json.loads((cdir_c / "settings.json").read_text(encoding="utf-8")), {"theme": "keep"})
+        self.assertFalse((cdir_c / ".claude-harness-hardening.json").exists())
+
+        with mock.patch.object(sys, "platform", "win32"):
+            # Plain harden without --allow-uncontained-windows MUST still refuse (opt-in not persisted)
+            rc_no_opt, _, _, _ = run_harden_main(
+                "harden", "--json", "--claude-dir", str(cdir_c), "--harness-dir", str(REPO_ROOT)
+            )
+            self.assertEqual(rc_no_opt, 1)
+            rc_fin, o_fin, e_fin, _ = run_harden_main(
+                "harden", "--allow-uncontained-windows", "--json",
+                "--claude-dir", str(cdir_c), "--harness-dir", str(REPO_ROOT),
+            )
+            self.assertEqual(rc_fin, 0, o_fin + e_fin)
+            self.assertFalse((cdir_c / ".claude-harness-hardening.pending.json").exists())
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX hmac.key minting lifecycle")
+    def test_harden_interrupted_during_mint_hmac_key_recovers_without_rotating_or_losing_backups(self) -> None:
+        hs = _import_runtime_state()
+        self.claude_dir.mkdir(parents=True, exist_ok=True)
+        (self.claude_dir / "settings.json").write_text(json.dumps({"theme": "dark"}), encoding="utf-8")
+
+        real_mint = hs.mint_hmac_key
+        with mock.patch.object(
+            hs,
+            "mint_hmac_key",
+            side_effect=fail_once_on_path(real_mint, lambda *_a, **_k: True),
+        ):
+            rc1, o1, e1, _ = run_harden_main(
+                "harden", "--json", "--claude-dir", str(self.claude_dir), "--harness-dir", str(REPO_ROOT)
+            )
+        self.assertEqual(rc1, 1, o1 + e1)
+        baks_after_fail = sorted(self.claude_dir.glob("settings.json.bak.*-harness"))
+        self.assertEqual(len(baks_after_fail), 1)
+        self.assertEqual(json.loads(baks_after_fail[0].read_text(encoding="utf-8")), {"theme": "dark"})
+
+        rc2, o2, e2, _ = run_harden_main(
+            "harden", "--json", "--claude-dir", str(self.claude_dir), "--harness-dir", str(REPO_ROOT)
+        )
+        self.assertEqual(rc2, 0, o2 + e2)
+        kpath = self.claude_dir / "verify-state" / "hmac.key"
+        self.assertTrue(kpath.is_file())
+        orig_key = kpath.read_bytes()
+        self.assertEqual(len(orig_key), 32)
+        self.assertEqual(sorted(self.claude_dir.glob("settings.json.bak.*-harness")), baks_after_fail)
+
+        # Existing-key harden interrupted during mint_hmac_key does not rotate valid key on recovery
+        base_file = self.tmp / "base-mint.json"
+        base_file.write_text(json.dumps({"model": "m-next"}), encoding="utf-8")
+        with mock.patch.object(
+            hs,
+            "mint_hmac_key",
+            side_effect=fail_once_on_path(real_mint, lambda *_a, **_k: True),
+        ):
+            rc3, o3, e3, _ = run_harden_main(
+                "harden", "--base", str(base_file), "--json",
+                "--claude-dir", str(self.claude_dir), "--harness-dir", str(REPO_ROOT),
+            )
+        self.assertEqual(rc3, 1, o3 + e3)
+        rc4, o4, e4, _ = run_harden_main(
+            "harden", "--base", str(base_file), "--json",
+            "--claude-dir", str(self.claude_dir), "--harness-dir", str(REPO_ROOT),
+        )
+        self.assertEqual(rc4, 0, o4 + e4)
+        self.assertEqual(kpath.read_bytes(), orig_key)
+        self.assertGreaterEqual(len(list(self.claude_dir.glob("settings.json.bak.*-harness"))), 1)
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX hmac.key degraded_drift rotation")
+    def test_harden_rotate_key_from_degraded_drift_interrupted_never_retrusts_exposed_key(self) -> None:
+        hs = _import_runtime_state()
+
+        def _seed_drift_host(tag: str) -> tuple[Path, Path, Path, Path, bytes]:
+            root_tmp = self.tmp / f"drift-{tag}"
+            home_d = root_tmp / "home"
+            cdir = home_d / ".claude"
+            repo_d = root_tmp / "repo"
+            sdir = root_tmp / "plan-state" / "projects" / "demo"
+            cdir.mkdir(parents=True)
+            repo_d.mkdir(parents=True)
+            sdir.mkdir(parents=True)
+
+            rc, o, e, _ = run_harden_main("harden", "--json", "--claude-dir", str(cdir), "--harness-dir", str(REPO_ROOT))
+            self.assertEqual(rc, 0, o + e)
+            kpath = cdir / "verify-state" / "hmac.key"
+            old_key = kpath.read_bytes()
+
+            ledger_obj = {"plan_id": "demo", "active_phase_id": "P1", "project_root": str(repo_d)}
+            ledger_bytes = (json.dumps(ledger_obj, indent=2) + "\n").encode("utf-8")
+            (sdir / "plan-ledger.json").write_bytes(ledger_bytes)
+            hs.sign_ledger_host(str(home_d), str(sdir), ledger_bytes, claude_dir=cdir)
+            hs.record_check_pass(str(home_d), str(repo_d), "pytest", "fp1", "cf1", "out1", claude_dir=cdir)
+            repo_key = hashlib.sha256(os.path.realpath(str(repo_d)).encode("utf-8")).hexdigest()[:16]
+            stop_file = cdir / "verify-state" / f"stop-{repo_key}.json"
+            stop_file.write_text(json.dumps({"verified": ["poisoned"], "retries": {"s1": 1}}), encoding="utf-8")
+
+            s = json.loads((cdir / "settings.json").read_text(encoding="utf-8"))
+            s["sandbox"]["allowUnsandboxedCommands"] = True
+            (cdir / "settings.json").write_text(json.dumps(s, indent=2), encoding="utf-8")
+            return home_d, cdir, sdir, stop_file, old_key
+
+        # (a) EIO on settings.json atomic_replace: old exposed key & caches already revoked
+        home_a, cdir_a, sdir_a, stop_a, old_key_a = _seed_drift_host("a")
+        real_replace = _harness_platform.atomic_replace
+        with mock.patch.object(
+            _harness_platform,
+            "atomic_replace",
+            side_effect=fail_once_on_path(
+                real_replace,
+                lambda _s, d, *_a, **_k: os.path.basename(str(d)) == "settings.json",
+            ),
+        ):
+            rc_a, o_a, e_a, _ = run_harden_main(
+                "harden", "--rotate-key", "--json", "--claude-dir", str(cdir_a), "--harness-dir", str(REPO_ROOT)
+            )
+        self.assertEqual(rc_a, 1, o_a + e_a)
+        self.assertFalse((cdir_a / "verify-state" / "hmac.key").exists())
+        self.assertEqual(list((cdir_a / "verify-state").glob("checks-*.json")), [])
+        self.assertEqual(json.loads(stop_a.read_text(encoding="utf-8"))["verified"], [])
+        self.assertTrue(hs.is_needs_reseal(str(home_a), str(sdir_a), claude_dir=cdir_a))
+        self.assertNotEqual(hs.host_hardening_status(cdir_a)[0], "hardened")
+
+        rc_a2, o_a2, e_a2, _ = run_harden_main(
+            "harden", "--rotate-key", "--json", "--claude-dir", str(cdir_a), "--harness-dir", str(REPO_ROOT)
+        )
+        self.assertEqual(rc_a2, 0, o_a2 + e_a2)
+        self.assertNotEqual((cdir_a / "verify-state" / "hmac.key").read_bytes(), old_key_a)
+        self.assertEqual(hs.host_hardening_status(cdir_a)[0], "hardened")
+
+        # (b) EIO mid-purge on checks-*.json unlink: error NOT swallowed, old key stays -> host stays degraded_drift
+        home_b, cdir_b, _sdir_b, _stop_b, old_key_b = _seed_drift_host("b")
+        real_path_unlink = Path.unlink
+        with mock.patch.object(
+            Path,
+            "unlink",
+            autospec=True,
+            side_effect=fail_once_on_path(
+                real_path_unlink,
+                lambda self_p, *_a, **_k: os.path.basename(str(self_p)).startswith("checks-"),
+            ),
+        ):
+            rc_b, o_b, e_b, _ = run_harden_main(
+                "harden", "--rotate-key", "--json", "--claude-dir", str(cdir_b), "--harness-dir", str(REPO_ROOT)
+            )
+        self.assertEqual(rc_b, 1, o_b + e_b)
+        self.assertEqual((cdir_b / "verify-state" / "hmac.key").read_bytes(), old_key_b)
+        self.assertEqual(hs.host_hardening_status(cdir_b)[0], "degraded_drift")
+        self.assertIsNone(hs._read_trusted_hmac_key(str(home_b), claude_dir=cdir_b))
+
+        rc_b2, o_b2, e_b2, _ = run_harden_main(
+            "harden", "--rotate-key", "--json", "--claude-dir", str(cdir_b), "--harness-dir", str(REPO_ROOT)
+        )
+        self.assertEqual(rc_b2, 0, o_b2 + e_b2)
+        self.assertEqual(list((cdir_b / "verify-state").glob("checks-*.json")), [])
+        self.assertNotEqual((cdir_b / "verify-state" / "hmac.key").read_bytes(), old_key_b)
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX hmac.key reseal failure handling")
+    def test_harden_rotate_key_with_reseal_failure_keeps_new_key_exits_1_and_reports_recovery(self) -> None:
+        hs = _import_runtime_state()
+        harden_mod = _import_harden()
+
+        # (a) 2 plans where 1 has a corrupt ledger (skipped_corrupt_ledger)
+        cdir_a = self.tmp / "reseal-a" / "home" / ".claude"
+        home_a = cdir_a.parent
+        repo1 = self.tmp / "reseal-a" / "repo1"
+        repo2 = self.tmp / "reseal-a" / "repo2"
+        sdir1 = self.tmp / "reseal-a" / "state" / "p1"
+        sdir2 = self.tmp / "reseal-a" / "state" / "p2"
+        for d in (cdir_a, repo1, repo2, sdir1, sdir2):
+            d.mkdir(parents=True)
+
+        self.assertEqual(
+            run_harden_main("harden", "--json", "--claude-dir", str(cdir_a), "--harness-dir", str(REPO_ROOT))[0],
+            0,
+        )
+        old_key_a = (cdir_a / "verify-state" / "hmac.key").read_bytes()
+        lb1 = (json.dumps({"plan_id": "p1", "active_phase_id": "P1", "project_root": str(repo1)}) + "\n").encode("utf-8")
+        lb2 = (json.dumps({"plan_id": "p2", "active_phase_id": "P1", "project_root": str(repo2)}) + "\n").encode("utf-8")
+        (sdir1 / "plan-ledger.json").write_bytes(lb1)
+        (sdir2 / "plan-ledger.json").write_bytes(lb2)
+        hs.sign_ledger_host(str(home_a), str(sdir1), lb1, claude_dir=cdir_a)
+        hs.sign_ledger_host(str(home_a), str(sdir2), lb2, claude_dir=cdir_a)
+
+        # Induce degraded_drift and corrupt p2's ledger
+        s_a = json.loads((cdir_a / "settings.json").read_text(encoding="utf-8"))
+        s_a["sandbox"]["allowUnsandboxedCommands"] = True
+        (cdir_a / "settings.json").write_text(json.dumps(s_a, indent=2), encoding="utf-8")
+        (sdir2 / "plan-ledger.json").write_text("{corrupt", encoding="utf-8")
+
+        rc_a, out_a, err_a, data_a = run_harden_main(
+            "harden", "--rotate-key", "--reseal-plans", "--json",
+            "--claude-dir", str(cdir_a), "--harness-dir", str(REPO_ROOT),
+        )
+        self.assertEqual(rc_a, 1, out_a + err_a)
+        assert data_a is not None
+        new_key_a = (cdir_a / "verify-state" / "hmac.key").read_bytes()
+        self.assertEqual(len(new_key_a), 32)
+        self.assertNotEqual(new_key_a, old_key_a)
+        self.assertEqual(data_a["status"], "partial_reseal_failure")
+        self.assertIs(data_a["rotated_key"], True)
+        self.assertEqual(data_a["resealed_count"], 1)
+        self.assertEqual(len(data_a["failed_reseal_plans"]), 1)
+        self.assertGreaterEqual(len(data_a["unresealed_plans"]), 1)
+        self.assertEqual(data_a["recovery_action"], "claude-harness harden --reseal-plans")
+        human_a = harden_mod._format_human(data_a)
+        self.assertIn("resealed plans: 1", human_a)
+        self.assertIn("claude-harness harden --reseal-plans", human_a)
+
+        # Fix p2's ledger and recover with harden --reseal-plans without re-rotating key
+        (sdir2 / "plan-ledger.json").write_bytes(lb2)
+        rc_a_rec, out_a_rec, err_a_rec, data_a_rec = run_harden_main(
+            "harden", "--reseal-plans", "--json", "--claude-dir", str(cdir_a), "--harness-dir", str(REPO_ROOT)
+        )
+        self.assertEqual(rc_a_rec, 0, out_a_rec + err_a_rec)
+        assert data_a_rec is not None
+        self.assertEqual((cdir_a / "verify-state" / "hmac.key").read_bytes(), new_key_a)
+        self.assertEqual(data_a_rec["unresealed_plans"], [])
+
+        # (b) Injected EIO inside reseal_plans after rotation succeeded
+        cdir_b = self.tmp / "reseal-b" / "home" / ".claude"
+        home_b = cdir_b.parent
+        repo_b = self.tmp / "reseal-b" / "repo"
+        sdir_b = self.tmp / "reseal-b" / "state" / "p1"
+        for d in (cdir_b, repo_b, sdir_b):
+            d.mkdir(parents=True)
+        self.assertEqual(
+            run_harden_main("harden", "--json", "--claude-dir", str(cdir_b), "--harness-dir", str(REPO_ROOT))[0],
+            0,
+        )
+        old_key_b = (cdir_b / "verify-state" / "hmac.key").read_bytes()
+        lb_b = (json.dumps({"plan_id": "pb", "active_phase_id": "P1", "project_root": str(repo_b)}) + "\n").encode("utf-8")
+        (sdir_b / "plan-ledger.json").write_bytes(lb_b)
+        hs.sign_ledger_host(str(home_b), str(sdir_b), lb_b, claude_dir=cdir_b)
+
+        s_b = json.loads((cdir_b / "settings.json").read_text(encoding="utf-8"))
+        s_b["sandbox"]["allowUnsandboxedCommands"] = True
+        (cdir_b / "settings.json").write_text(json.dumps(s_b, indent=2), encoding="utf-8")
+
+        with mock.patch.object(
+            hs,
+            "reseal_plans",
+            side_effect=OSError(errno.EIO, "disk I/O failure during reseal"),
+        ):
+            rc_b, out_b, err_b, data_b = run_harden_main(
+                "harden", "--rotate-key", "--reseal-plans", "--json",
+                "--claude-dir", str(cdir_b), "--harness-dir", str(REPO_ROOT),
+            )
+        self.assertEqual(rc_b, 1, out_b + err_b)
+        assert data_b is not None
+        new_key_b = (cdir_b / "verify-state" / "hmac.key").read_bytes()
+        self.assertEqual(len(new_key_b), 32)
+        self.assertNotEqual(new_key_b, old_key_b)
+        self.assertIs(data_b["rotated_key"], True)
+        self.assertEqual(data_b["status"], "partial_reseal_failure")
+        self.assertEqual(len(data_b["unresealed_plans"]), 1)
+        self.assertTrue(data_b.get("error"))
+        self.assertEqual(data_b["recovery_action"], "claude-harness harden --reseal-plans")
+
+        rc_b_rec, out_b_rec, err_b_rec, _ = run_harden_main(
+            "harden", "--reseal-plans", "--json", "--claude-dir", str(cdir_b), "--harness-dir", str(REPO_ROOT)
+        )
+        self.assertEqual(rc_b_rec, 0, out_b_rec + err_b_rec)
+        self.assertEqual((cdir_b / "verify-state" / "hmac.key").read_bytes(), new_key_b)
+
+    def test_harden_corrupt_hardening_metadata_refuses_unless_force_in_harden_and_unharden(self) -> None:
+        self.claude_dir.mkdir(parents=True)
+        (self.claude_dir / "settings.json").write_text(json.dumps({"theme": "dark"}), encoding="utf-8")
+        self.assertEqual(
+            run_harden_main(
+                "harden", *self._win_opt(), "--json", "--claude-dir", str(self.claude_dir), "--harness-dir", str(REPO_ROOT)
+            )[0],
+            0,
+        )
+        hpath = self.claude_dir / ".claude-harness-hardening.json"
+        hpath.write_text("{corrupt metadata", encoding="utf-8")
+        before = snapshot_tree(self.claude_dir)
+
+        for cmd in ("harden", "unharden"):
+            rc, out, err, data = run_harden_main(
+                cmd,
+                *(self._win_opt() if cmd == "harden" else ()),
+                "--json",
+                "--claude-dir",
+                str(self.claude_dir),
+                "--harness-dir",
+                str(REPO_ROOT),
+            )
+            self.assertEqual(rc, 1, out + err)
+            assert data is not None
+            self.assertEqual(data["status"], "refused")
+            self.assertEqual(snapshot_tree(self.claude_dir), before)
+
+        rc_hf, out_hf, err_hf, _ = run_harden_main(
+            "harden", *self._win_opt(), "--force", "--json",
+            "--claude-dir", str(self.claude_dir), "--harness-dir", str(REPO_ROOT),
+        )
+        self.assertEqual(rc_hf, 0, out_hf + err_hf)
+        self.assertEqual(json.loads(hpath.read_text(encoding="utf-8"))["schema"], 3)
+
+        hpath.write_text("{corrupt metadata", encoding="utf-8")
+        rc_uf, out_uf, err_uf, _ = run_harden_main(
+            "unharden", "--force", "--json", "--claude-dir", str(self.claude_dir), "--harness-dir", str(REPO_ROOT)
+        )
+        self.assertEqual(rc_uf, 0, out_uf + err_uf)
+        self.assertFalse(hpath.exists())
+
+    def test_harden_and_unharden_dry_run_strict_tree_non_mutation(self) -> None:
+        self.claude_dir.mkdir(parents=True)
+        (self.claude_dir / "settings.json").write_text(json.dumps({"theme": "dark"}), encoding="utf-8")
+
+        before_unhardened = snapshot_tree(self.claude_dir)
+        rc0, o0, e0, _ = run_harden_main(
+            "harden", *self._win_opt(), "--dry-run", "--json",
+            "--claude-dir", str(self.claude_dir), "--harness-dir", str(REPO_ROOT),
+        )
+        self.assertEqual(rc0, 0, o0 + e0)
+        self.assertEqual(snapshot_tree(self.claude_dir), before_unhardened)
+
+        self.assertEqual(
+            run_harden_main(
+                "harden", *self._win_opt(), "--json",
+                "--claude-dir", str(self.claude_dir), "--harness-dir", str(REPO_ROOT),
+            )[0],
+            0,
+        )
+        # Seed plan-state + verify-state artifacts
+        (self.claude_dir / "plan-state" / "projects" / "d1").mkdir(parents=True, exist_ok=True)
+        (self.claude_dir / "plan-state" / "projects" / "d1" / "plan-ledger.json").write_text("{}", encoding="utf-8")
+        (self.claude_dir / "verify-state").mkdir(parents=True, exist_ok=True)
+        (self.claude_dir / "verify-state" / "checks-abc.json").write_text("{}", encoding="utf-8")
+
+        before_unh = snapshot_tree(self.claude_dir)
+        rc_u, ou, eu, _ = run_harden_main(
+            "unharden", "--purge-state", "--dry-run", "--json",
+            "--claude-dir", str(self.claude_dir), "--harness-dir", str(REPO_ROOT),
+        )
+        self.assertEqual(rc_u, 0, ou + eu)
+        self.assertEqual(snapshot_tree(self.claude_dir), before_unh)
+
+        # Induce degraded_drift and test harden --rotate-key --reseal-plans --dry-run
+        s = json.loads((self.claude_dir / "settings.json").read_text(encoding="utf-8"))
+        s["sandbox"]["allowUnsandboxedCommands"] = True
+        (self.claude_dir / "settings.json").write_text(json.dumps(s, indent=2), encoding="utf-8")
+        before_rot = snapshot_tree(self.claude_dir)
+        rc_r, orot, erot, _ = run_harden_main(
+            "harden", "--rotate-key", "--reseal-plans", "--dry-run", "--json",
+            "--claude-dir", str(self.claude_dir), "--harness-dir", str(REPO_ROOT),
+        )
+        self.assertEqual(rc_r, 0, orot + erot)
+        self.assertEqual(snapshot_tree(self.claude_dir), before_rot)
+
+    def test_harden_noop_reruns_and_toctou_retain_original_backup(self) -> None:
+        harden_mod = _import_harden()
+        self.claude_dir.mkdir(parents=True)
+        (self.claude_dir / "settings.json").write_text(json.dumps({"theme": "user-original"}), encoding="utf-8")
+        base_file = self.tmp / "base-noop.json"
+        base_file.write_text(json.dumps({"model": "m0"}), encoding="utf-8")
+
+        with mock.patch("time.strftime", return_value="20260101-000000"):
+            rc0, o0, e0, _ = run_harden_main(
+                "harden", *self._win_opt(), "--base", str(base_file), "--json",
+                "--claude-dir", str(self.claude_dir), "--harness-dir", str(REPO_ROOT),
+            )
+        self.assertEqual(rc0, 0, o0 + e0)
+        orig_baks = sorted(self.claude_dir.glob("settings.json.bak.*-harness"))
+        self.assertEqual(len(orig_baks), 1)
+        orig_bak_content = orig_baks[0].read_text(encoding="utf-8")
+
+        for idx in range(1, 5):
+            with mock.patch("time.strftime", return_value=f"20260101-00000{idx}"):
+                rc_n, o_n, e_n, d_n = run_harden_main(
+                    "harden", *self._win_opt(), "--base", str(base_file), "--reseal-plans", "--json",
+                    "--claude-dir", str(self.claude_dir), "--harness-dir", str(REPO_ROOT),
+                )
+            self.assertEqual(rc_n, 0, o_n + e_n)
+            assert d_n is not None
+            self.assertIsNone(d_n["backup_path"])
+
+        # Trigger a TOCTOU refusal on a real --base change: backup must NOT occur before TOCTOU check
+        base_file.write_text(json.dumps({"model": "m1"}), encoding="utf-8")
+
+        def _concurrent_edit() -> None:
+            p = self.claude_dir / "settings.json"
+            d = json.loads(p.read_text(encoding="utf-8"))
+            d["concurrent"] = True
+            p.write_text(json.dumps(d, indent=2), encoding="utf-8")
+
+        args = harden_mod.build_parser().parse_args(
+            [
+                "harden",
+                *self._win_opt(),
+                "--base",
+                str(base_file),
+                "--claude-dir",
+                str(self.claude_dir),
+                "--harness-dir",
+                str(REPO_ROOT),
+            ]
+        )
+        with (
+            mock.patch("time.strftime", return_value="20260101-000009"),
+            self.assertRaises(harden_mod.RefusalError),
+        ):
+            harden_mod.cmd_harden(args, _pre_swap_hook=_concurrent_edit)
+
+        self.assertEqual(sorted(self.claude_dir.glob("settings.json.bak.*-harness")), orig_baks)
+        self.assertEqual(orig_baks[0].read_text(encoding="utf-8"), orig_bak_content)
 
 
 if __name__ == "__main__":

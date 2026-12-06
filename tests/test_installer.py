@@ -488,6 +488,20 @@ class TestInstallScriptV03(BaseInstallerTest):
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn("claude-harness harden --allow-uncontained-windows", res.stdout)
 
+    def test_install_migrate_json_propagates_refusal_output(self) -> None:
+        self.claude_dir.mkdir(parents=True)
+        (self.claude_dir / ".claude-harness-manifest.json").write_text(
+            json.dumps({"schema": 1, "version": "0.2.0", "owned_files": {}}),
+            encoding="utf-8",
+        )
+        (self.claude_dir / "settings.json").write_text("{malformed settings json", encoding="utf-8")
+
+        res = self.run_cmd(["bash", str(INSTALL_SH), "--migrate", "--json"])
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        data = json.loads(res.stdout)
+        self.assertEqual(data["status"], "refused")
+        self.assertIn("settings.json", data["error"])
+
 
 class TestCliLifecycleAndInitRepo(BaseInstallerTest):
     def _make_uv_git_repo(self, name: str) -> Path:
@@ -568,18 +582,49 @@ class TestCliLifecycleAndInitRepo(BaseInstallerTest):
             '#!/bin/sh\nif [ "${1:-}" = "+%Y%m%d-%H%M%S" ]; then echo "${TEST_FAKE_TS:-20260105-000002}"; exit 0; fi\nexec /bin/date "$@"\n',
         )
         win_opt = ["--allow-uncontained-windows"] if sys.platform == "win32" else []
-        self.assertEqual(self.run_cmd(["bash", str(CLI_BIN), "harden", *win_opt]).returncode, 0)
+        base_file = self.tmp_root / "base-rotation.json"
+        base_file.write_text(json.dumps({"model": "m-0"}), encoding="utf-8")
+        self.assertEqual(
+            self.run_cmd(["bash", str(CLI_BIN), "harden", *win_opt, "--base", str(base_file)]).returncode, 0
+        )
         for i in range(1, 6):
-            s = self.read_settings()
-            s["marker"] = f"m-{i}"
-            (self.claude_dir / "settings.json").write_text(json.dumps(s, indent=2), encoding="utf-8")
+            base_file.write_text(json.dumps({"model": f"m-{i}"}), encoding="utf-8")
             env_rot = self.base_env(
                 extra={"TEST_FAKE_TS": f"20260106-00000{i}", "CLAUDE_HARNESS_MAX_BACKUPS": "3"}
             )
             env_rot["PATH"] = f"{date_bin}{os.pathsep}{env_rot['PATH']}"
-            self.assertEqual(self.run_cmd(["bash", str(CLI_BIN), "harden", *win_opt], env=env_rot).returncode, 0)
+            self.assertEqual(
+                self.run_cmd(
+                    ["bash", str(CLI_BIN), "harden", *win_opt, "--base", str(base_file)], env=env_rot
+                ).returncode,
+                0,
+            )
         baks = list(self.claude_dir.glob("settings.json.bak.*-harness"))
         self.assertEqual(len(baks), 3)
+
+    def test_uninstall_propagates_unharden_refusal_output(self) -> None:
+        self.assertEqual(self.run_cmd(["bash", str(INSTALL_SH)]).returncode, 0)
+        cli = self.bin_dir / "claude-harness"
+        win_opt = ["--allow-uncontained-windows"] if sys.platform == "win32" else []
+        self.assertEqual(self.run_cmd([str(cli), "harden", *win_opt]).returncode, 0)
+
+        # Corrupt .claude-harness-hardening.json so unharden refuses
+        (self.claude_dir / ".claude-harness-hardening.json").write_text("{corrupt hardening", encoding="utf-8")
+
+        res_plain = self.run_cmd([str(cli), "uninstall"])
+        self.assertEqual(res_plain.returncode, 1, res_plain.stdout + res_plain.stderr)
+        self.assertTrue(cli.is_file())
+        self.assertTrue(self.share_dir.is_dir())
+        self.assertTrue(res_plain.stderr.strip(), "plain uninstall must report refusal on stderr")
+        self.assertIn("refused", res_plain.stderr.lower())
+
+        res_json = self.run_cmd([str(cli), "uninstall", "--json"])
+        self.assertEqual(res_json.returncode, 1, res_json.stdout + res_json.stderr)
+        self.assertTrue(cli.is_file())
+        self.assertTrue(self.share_dir.is_dir())
+        data = json.loads(res_json.stdout)
+        self.assertEqual(data["status"], "refused")
+        self.assertIn(".claude-harness-hardening.json", data["error"])
 
     def test_init_repo_resolution_order_plugin_cache_checkout_share_dir(self) -> None:
         # Stage an isolated mock checkout with mock plugins/verification/kit/ and core/
