@@ -1167,9 +1167,15 @@ EOF
     run_hook pre-tool-scope-and-integrity.sh "$(bash_json "$G6" "python3 \"$H/ledger-cli.py\" restore-ledger")"
     [ "$RC" = 2 ] && [[ $ERR == *"claude-harness reseal-plan"* ]] && [[ $ERR != *"restore-ledger"* ]]
     check 12.6d "B4 missing/untrusted host snapshot exits 2 in PreToolUse before cmd_restore runs" $?
+    LED_HASH_A=$(fhash "$STATE_A/plan-ledger.json")
     (cd "$A" && run_cli link-task P2 99 >/dev/null 2>"$ERRF"); RC_UNT=$?; ERR_UNT=$(cat "$ERRF")
-    [ "$RC_UNT" = 1 ] && [[ $ERR_UNT == *"refused mutating 'link-task'"* ]] && [[ $ERR_UNT == *"claude-harness reseal-plan"* ]]
-    check 12.6e "B2 unticketed mutating CLI call on sealed plan refused with reseal-plan hint" $?
+    [ "$RC_UNT" = 1 ] && [[ $ERR_UNT == *"refused mutating 'link-task'"* ]] && [[ $ERR_UNT == *"claude-harness reseal-plan"* ]] \
+      && [ "$(fhash "$STATE_A/plan-ledger.json")" = "$LED_HASH_A" ]
+    check 12.6e "B2 unticketed mutating CLI call on sealed plan refused without modifying ledger" $?
+    (cd "$A" && CLAUDE_PLAN_HOOKS=off run_cli mark-criterion P2-AC1 >/dev/null 2>"$ERRF"); RC_HOFF=$?; ERR_HOFF=$(cat "$ERRF")
+    [ "$RC_HOFF" = 1 ] && [[ $ERR_HOFF == *"refused mutating 'mark-criterion'"* ]] && [[ $ERR_HOFF == *"claude-harness reseal-plan"* ]] \
+      && [ "$(fhash "$STATE_A/plan-ledger.json")" = "$LED_HASH_A" ]
+    check 12.6f "B2 unticketed mutating CLI call still refused under CLAUDE_PLAN_HOOKS=off" $?
     ;;
 esac
 
@@ -1233,6 +1239,70 @@ r3 = subprocess.run([sh_bin, "-c", pv_cmd], input=json.dumps({"cwd": repo, "tool
 assert r3.returncode == 2, r3.stderr
 PY
 check 13.2 "RM-3: hooks.json verifier-readonly-bash shell fastpath + plan-engine:phase-verifier block" $?
+
+echo "== T14 B1a --allow-in-scope-dirty & staged rename rejection"
+G7=$(cd "$(mktemp -d "$T/plan-selftest-g7.XXXXXX")" && pwd -P)
+PC_REPOS+=("$G7")
+make_repo "$G7"
+mkdir -p "$G7/outside" && printf 'out = 1\n' > "$G7/outside/a.py"
+git -C "$G7" add outside/a.py && git -C "$G7" commit -qm "add outside"
+G7_SPEC="$T/plan-selftest-g7spec.$$.json"
+cat >"$G7_SPEC" <<'EOF'
+{"plan_id": "selftest-g7", "title": "Group7 dirty start",
+ "global_invariants": [{"id": "INV-01", "rule": "ok", "check_cmd": null}],
+ "baseline_regression_commands": [],
+ "phases": [{"id": "P1", "title": "Impl", "allowed_paths": ["src/"],
+   "acceptance_criteria": [{"id": "P1-AC1", "description": "d", "verify_cmd": "true"}]}]}
+EOF
+(cd "$G7" && run_cli init --spec "$G7_SPEC" >/dev/null)
+rm -f "$G7_SPEC"
+G7_KEY=$(key_of "$G7" 2>/dev/null | cut -f1)
+G7_STATE=$(cd "$G7" && run_cli resolve-dir | jget - state_dir)
+PC_KEYS+=("$G7_KEY")
+cli_hooked "$G7" - status >/dev/null
+
+# 14.1a: in-scope dirty without flag refuses & hints --allow-in-scope-dirty
+printf 'x = 2\n' > "$G7/src/app.py"
+cli_hooked "$G7" - transition-phase P1 --status in_progress >/dev/null 2>&1; RC_G7=$?
+[ "$RC_G7" = 1 ] && [[ $ERR == *"--allow-in-scope-dirty"* ]] && [[ $ERR == *"src/app.py"* ]]
+check 14.1a "B1a in-scope dirty start without flag refuses and hints --allow-in-scope-dirty" $?
+
+# 14.1b: out-of-scope dirty rejected even with --allow-in-scope-dirty
+printf 'out = 2\n' > "$G7/outside/a.py"
+CMD_G7=$(run_py -c 'import shlex, sys; print("python3 " + shlex.quote(sys.argv[1]) + " transition-phase P1 --status in_progress --allow-in-scope-dirty")' "$H/ledger-cli.py")
+run_hook pre-tool-scope-and-integrity.sh "$(bash_json "$G7" "$CMD_G7")"; RC_PRE_G7=$RC
+(cd "$G7" && run_cli transition-phase P1 --status in_progress --allow-in-scope-dirty >/dev/null 2>"$ERRF"); RC_CLI_G7=$?; ERR_CLI_G7=$(cat "$ERRF")
+POST_G7=$(run_py -c 'import json, sys; print(json.dumps({"cwd": sys.argv[1], "tool_name": "Bash", "tool_input": {"command": sys.argv[2]}, "tool_response": {"exitCode": int(sys.argv[3])}}))' "$G7" "$CMD_G7" "$RC_CLI_G7")
+run_hook post-bash-scope-audit.sh "$POST_G7"; RC_POST_G7=$RC; ERR_POST_G7=$ERR
+[ "$RC_PRE_G7" = 0 ] && [ "$RC_CLI_G7" = 1 ] && [[ $ERR_CLI_G7 == *"outside/a.py"* ]] && [ "$RC_POST_G7" = 2 ] && [[ $ERR_POST_G7 == *"outside/a.py"* ]]
+check 14.1b "B1a out-of-scope dirty rejected even with --allow-in-scope-dirty" $?
+
+# 14.1c: staged rename git mv outside/a.py src/b.py rejected even with --allow-in-scope-dirty
+git -C "$G7" checkout -q -- outside/a.py
+git -C "$G7" mv outside/a.py src/b.py
+run_hook pre-tool-scope-and-integrity.sh "$(bash_json "$G7" "$CMD_G7")"; RC_PRE_MV=$RC
+(cd "$G7" && run_cli transition-phase P1 --status in_progress --allow-in-scope-dirty >/dev/null 2>"$ERRF"); RC_CLI_MV=$?; ERR_CLI_MV=$(cat "$ERRF")
+POST_MV=$(run_py -c 'import json, sys; print(json.dumps({"cwd": sys.argv[1], "tool_name": "Bash", "tool_input": {"command": sys.argv[2]}, "tool_response": {"exitCode": int(sys.argv[3])}}))' "$G7" "$CMD_G7" "$RC_CLI_MV")
+run_hook post-bash-scope-audit.sh "$POST_MV"; RC_POST_MV=$RC; ERR_POST_MV=$ERR
+[ "$RC_PRE_MV" = 0 ] && [ "$RC_CLI_MV" = 1 ] && [[ $ERR_CLI_MV == *"outside/a.py"* ]] && [ "$RC_POST_MV" = 2 ] && [[ $ERR_POST_MV == *"outside/a.py"* ]]
+check 14.1c "B1a staged rename git mv outside/a.py src/b.py rejected even with --allow-in-scope-dirty" $?
+
+# 14.1d: clean outside/, keep in-scope dirty src/app.py, start with --allow-in-scope-dirty -> succeeds & records adopted_dirty
+git -C "$G7" reset -q --hard HEAD
+printf 'x = 3\n' > "$G7/src/app.py"
+cli_hooked "$G7" - transition-phase P1 --status in_progress --allow-in-scope-dirty >/dev/null 2>&1; RC_OK_G7=$?
+[ "$RC_OK_G7" = 0 ] && [ "$(jget "$G7_STATE/plan-ledger.json" phases 0 status)" = in_progress ] \
+  && [ "$(jget "$G7_STATE/plan-ledger.json" phases 0 adopted_dirty)" = '["src/app.py"]' ] \
+  && run_py - "$G7_STATE/progress-log.jsonl" <<'PY'
+import json, sys
+recs = [json.loads(l) for l in open(sys.argv[1], encoding="utf-8") if l.strip()]
+started = [r for r in recs if r.get("type") == "phase_started"]
+sys.exit(0 if len(started) == 1 and started[0].get("adopted_dirty") == ["src/app.py"] else 1)
+PY
+check 14.1d "B1a --allow-in-scope-dirty adopts in-scope dirty file and records adopted_dirty" $?
+
+run_hook capture-user-answers.sh "$(mk cwd="$G7" session_id=s1 tool_name=AskUserQuestion 'tool_response:={"answers":{"Cleanup?":"Yes"}}')"
+cli_hooked "$G7" - deactivate --abandon --reason selftest --prompt latest >/dev/null
 
 cleanup
 trap - EXIT

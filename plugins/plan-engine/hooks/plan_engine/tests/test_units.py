@@ -6823,6 +6823,51 @@ class TestV031Task3GitopsCoreSchema(unittest.TestCase):
                     self.assertFalse(ok5)
                     self.assertIn("claude-harness reseal-plan", hint5)
 
+                    # Re-seal, then induce degraded_drift -> unrecoverable despite valid snapshot & LAST_GOOD
+                    hs.reseal_plans(h)
+                    self.assertTrue(core.can_restore_trusted(p))
+                    cfg_path = os.path.join(h, ".claude", "settings.json")
+                    orig_cfg = r(cfg_path)
+                    try:
+                        drifted_cfg = json.loads(orig_cfg)
+                        drifted_cfg["sandbox"]["filesystem"]["denyRead"] = []
+                        w(cfg_path, json.dumps(drifted_cfg, indent=2) + "\n")
+                        self.assertEqual(hs.host_hardening_status(os.path.join(h, ".claude"))[0], "degraded_drift")
+                        self.assertFalse(core.can_restore_trusted(p))
+                        ok6, hint6 = core.tamper_recovery_hint(p)
+                        self.assertFalse(ok6)
+                        self.assertIn("claude-harness reseal-plan", hint6)
+                    finally:
+                        w(cfg_path, orig_cfg)
+
+                # Windows hardened_no_sandbox parity: uses .ledger.last-good.json without hmac.key
+                with tempfile.TemporaryDirectory() as d_win, tempfile.TemporaryDirectory() as h_win:
+                    d_win, h_win = os.path.realpath(d_win), os.path.realpath(h_win)
+                    win_plan_home = os.path.join(h_win, ".claude", "plan-state")
+                    with mock.patch.dict(os.environ, _home_env(h_win, CLAUDE_PLAN_STATE_HOME=win_plan_home), clear=False):
+                        p_win = core.Project(d_win)
+                        led_win = ledger.build_ledger(SPEC, p_win.root)
+                        with core.Lock(p_win.state_dir):
+                            core.save_ledger(p_win, led_win)
+                        with mock.patch.object(sys, "platform", "win32"), \
+                                mock.patch.object(core.harness_platform(), "IS_WINDOWS", True):
+                            _harden_temp_home(h_win)
+                            hs_win = core.harness_state()
+                            self.assertIsNotNone(hs_win)
+                            self.assertEqual(
+                                hs_win.host_hardening_status(os.path.join(h_win, ".claude"))[0],
+                                "hardened_no_sandbox",
+                            )
+                            self.assertTrue(core.can_restore_trusted(p_win))
+                            ok_w1, hint_w1 = core.tamper_recovery_hint(p_win)
+                            self.assertTrue(ok_w1)
+                            self.assertIn("restore-ledger", hint_w1)
+                            os.remove(p_win.path(core.LAST_GOOD))
+                            self.assertFalse(core.can_restore_trusted(p_win))
+                            ok_w2, hint_w2 = core.tamper_recovery_hint(p_win)
+                            self.assertFalse(ok_w2)
+                            self.assertIn(f'claude-harness reseal-plan "{p_win.root}"', hint_w2)
+
     def test_schema_documents_adopted_dirty(self):
         with open(core.SCHEMA_PATH, encoding="utf-8") as fh:
             schema = json.load(fh)
@@ -7795,6 +7840,43 @@ class Task6HooksTests(unittest.TestCase):
                     "tool_input": {"command": lt_cmd}, "tool_response": {"exitCode": 0},
                 }), 0)
                 self.assertFalse(os.path.exists(pending_path))
+
+                # Parallel Layer B tickets via hooks: finishing one preserves the concurrent entry,
+                # and expired (>60s TTL) Layer B tickets are rejected when Layer A is unreadable
+                mc_cmd = 'python3 "$PLAN_ENGINE_CLI" mark-criterion P1-AC1'
+                now_box = [2000.0]
+                with mock.patch("plan_engine.core.time.time", side_effect=lambda: now_box[0]):
+                    self.assertEqual(hooks.on_pre_tool({
+                        "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-par-1",
+                        "tool_input": {"command": lt_cmd},
+                    }), 0)
+                    self.assertEqual(hooks.on_pre_tool({
+                        "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-par-2",
+                        "tool_input": {"command": mc_cmd},
+                    }), 0)
+                    par_data = core.read_json(pending_path)
+                    self.assertEqual(set(par_data.keys()), {"tuid:tu-par-1", "tuid:tu-par-2"})
+
+                    # Finish tu-par-1 -> tuid:tu-par-2 remains live in .pending-cli-tickets.json
+                    with mock.patch.object(hs, "check_cli_mutation_ticket", return_value=("unreadable", "")):
+                        self.assertEqual(self._run_cli(d, "link-task", "P1", "t-par")[0], 0)
+                    self.assertEqual(hooks.on_post_bash({
+                        "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-par-1",
+                        "tool_input": {"command": lt_cmd}, "tool_response": {"exitCode": 0},
+                    }), 0)
+                    self.assertEqual(set(core.read_json(pending_path).keys()), {"tuid:tu-par-2"})
+
+                    # Advance past 60s TTL -> Layer B CLI refuses expired tuid:tu-par-2
+                    now_box[0] = 2061.0
+                    with mock.patch.object(hs, "check_cli_mutation_ticket", return_value=("unreadable", "")):
+                        rc_exp, _, err_exp = self._run_cli(d, "mark-criterion", "P1-AC1")
+                        self.assertEqual(rc_exp, 1)
+                        self.assertIn("refused mutating 'mark-criterion'", err_exp)
+                    self.assertEqual(hooks.on_post_bash({
+                        "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-par-2",
+                        "tool_input": {"command": mc_cmd}, "tool_response": {"exitCode": 1},
+                    }), 0)
+                    self.assertFalse(os.path.exists(pending_path))
 
                 # Layer B mirror is also cleared even when PostToolUse blocks on a failed/tampered command
                 lt_cmd2 = 'python3 "$PLAN_ENGINE_CLI" link-task P2 2'

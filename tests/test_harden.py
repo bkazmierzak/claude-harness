@@ -1887,6 +1887,11 @@ class TestHardenEngine(unittest.TestCase):
         hs.sign_ledger_host(str(self.home), str(s_cor), b_cor, claude_dir=self.claude_dir)
         (s_cor / "plan-ledger.json").write_text("{not json", encoding="utf-8")
 
+        # 4b. Corrupt state file (plan-<key>.json with invalid JSON)
+        vdir = hs.verify_state_dir(str(self.home), claude_dir=self.claude_dir)
+        corrupt_state_path = vdir / "plan-deadbeef00000000.json"
+        corrupt_state_path.write_text("{corrupt state json", encoding="utf-8")
+
         # 5. Needs reseal
         s_res = self.tmp / "plans" / "res"
         r_res = self.tmp / "repos" / "res"
@@ -1914,7 +1919,11 @@ class TestHardenEngine(unittest.TestCase):
         self.assertEqual(len(d_st["unresealed_plans"]), 1)
         self.assertEqual(d_st["unresealed_plans"][0]["state_dir"], hs._canonical_path(str(s_res)))
         tampered_issues = {item["issue"]: item for item in d_st["tampered_plans"]}
-        self.assertEqual(set(tampered_issues.keys()), {"hmac_mismatch", "missing_ledger", "corrupt_ledger"})
+        self.assertEqual(
+            set(tampered_issues.keys()),
+            {"hmac_mismatch", "missing_ledger", "corrupt_ledger", "corrupt_state"},
+        )
+        self.assertEqual(tampered_issues["corrupt_state"]["plan_state"], str(corrupt_state_path))
 
         rc_hum, o_hum, e_hum, _ = run_harden_main(
             "status", "--claude-dir", str(self.claude_dir), "--harness-dir", str(REPO_ROOT)
@@ -1922,6 +1931,7 @@ class TestHardenEngine(unittest.TestCase):
         self.assertEqual(rc_hum, 0, o_hum + e_hum)
         self.assertIn("tampered_plans:", o_hum)
         self.assertIn("hmac_mismatch", o_hum)
+        self.assertIn(f"[corrupt_state] {corrupt_state_path}", o_hum)
         self.assertIn(f'claude-harness reseal-plan "{hs._canonical_path(str(r_hmac))}"', o_hum)
 
     def test_cli_bash_reseal_plan_and_usage_help(self) -> None:
@@ -1980,6 +1990,158 @@ class TestHardenEngine(unittest.TestCase):
             self.assertEqual(unh_yes.returncode, 0, unh_yes.stdout + unh_yes.stderr)
             self.assertIs(json.loads(unh_yes.stdout)["purged_plan_state"], True)
             self.assertFalse((self.claude_dir / "plan-state").exists())
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX cross-layer reseal-plan -> tamper -> restore-ledger round-trip")
+    def test_cross_layer_4space_reseal_plan_tamper_and_plan_engine_restore_roundtrip(self) -> None:
+        import contextlib
+
+        plan_engine_parent = str(REPO_ROOT / "plugins" / "plan-engine" / "hooks")
+        if plan_engine_parent not in sys.path:
+            sys.path.insert(0, plan_engine_parent)
+        from plan_engine import cli as pe_cli  # type: ignore[import-not-found]
+        from plan_engine import core as pe_core  # type: ignore[import-not-found]
+        from plan_engine import hooks as pe_hooks  # type: ignore[import-not-found]
+
+        hs = _import_runtime_state()
+        self.claude_dir.mkdir(parents=True, exist_ok=True)
+        (self.claude_dir / "settings.json").write_text(json.dumps({"theme": "dark"}), encoding="utf-8")
+        harden_res = self._run_bash_cli(["harden"])
+        self.assertEqual(harden_res.returncode, 0, harden_res.stdout + harden_res.stderr)
+
+        empty_gc = self.tmp / "empty-gitconfig"
+        empty_gc.write_text("", encoding="utf-8")
+        git_repo = self.tmp / "e2e-4space-repo"
+        git_repo.mkdir(parents=True)
+        git_env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=str(empty_gc))
+        for git_args in (
+            ["init", "-q", "-b", "main"],
+            ["config", "user.name", "Tester"],
+            ["config", "user.email", "tester@example.invalid"],
+            ["config", "commit.gpgsign", "false"],
+        ):
+            subprocess.run(["git", "-C", str(git_repo), *git_args], env=git_env, check=True, capture_output=True)
+        (git_repo / "src").mkdir(parents=True)
+        (git_repo / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(git_repo), "add", "-A"], env=git_env, check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(git_repo), "commit", "-qm", "init"], env=git_env, check=True, capture_output=True)
+
+        spec = {
+            "plan_id": "e2e-4space",
+            "title": "Initial 2-Space Title",
+            "global_invariants": [{"id": "INV-01", "rule": "ok", "check_cmd": "true"}],
+            "baseline_regression_commands": ["true"],
+            "phases": [
+                {
+                    "id": "P1",
+                    "title": "Impl",
+                    "allowed_paths": ["src/"],
+                    "acceptance_criteria": [{"id": "P1-AC1", "description": "d", "verify_cmd": "true"}],
+                }
+            ],
+        }
+        spec_path = self.tmp / "spec.json"
+        spec_path.write_text(json.dumps(spec), encoding="utf-8")
+        plan_home = self.claude_dir / "plan-state"
+        repo_canon = str(Path(os.path.realpath(str(git_repo))))
+
+        env_patch = {
+            "HOME": str(self.home),
+            "USERPROFILE": str(self.home),
+            "CLAUDE_PLAN_STATE_HOME": str(plan_home),
+            "PLAN_ENGINE_CLI": pe_core.CLI_PATH,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": str(empty_gc),
+        }
+        with mock.patch.dict(os.environ, env_patch, clear=False):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(pe_cli.main(["init", "--spec", str(spec_path), "--cwd", repo_canon]), 0)
+            proj = pe_core.Project(repo_canon)
+            hs.sign_ledger_host(str(self.home), proj.state_dir, pe_core.read_ledger_bytes(proj), claude_dir=self.claude_dir)
+
+            start_cmd = 'python3 "$PLAN_ENGINE_CLI" transition-phase P1 --status in_progress'
+            self.assertEqual(
+                pe_hooks.on_pre_tool({
+                    "cwd": repo_canon, "tool_name": "Bash", "tool_use_id": "tu-e2e-start",
+                    "tool_input": {"command": start_cmd},
+                }),
+                0,
+            )
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(pe_cli.main(["transition-phase", "P1", "--status", "in_progress", "--cwd", repo_canon]), 0)
+            self.assertEqual(
+                pe_hooks.on_post_bash({
+                    "cwd": repo_canon, "tool_name": "Bash", "tool_use_id": "tu-e2e-start",
+                    "tool_input": {"command": start_cmd}, "tool_response": {"exitCode": 0},
+                }),
+                0,
+            )
+
+            # Hand-edit plan-ledger.json with non-canonical 4-space indentation
+            led_4, _ = pe_core.load_ledger(proj)
+            assert led_4 is not None
+            led_4["title"] = "Resealed 4-Space Title"
+            led_4["phases"][0]["acceptance_criteria"][0]["passes"] = True
+            raw_4 = (json.dumps(led_4, indent=4, ensure_ascii=False) + "\n").encode("utf-8")
+            self.assertIn(b'\n    "plan_id"', raw_4)
+            ledger_file = Path(proj.path(pe_core.LEDGER))
+            ledger_file.write_bytes(raw_4)
+            self.assertFalse(hs.verify_ledger_hmac(str(self.home), proj.state_dir, raw_4, claude_dir=self.claude_dir))
+
+            # Reseal via real bin/claude-harness reseal-plan
+            reseal_res = self._run_bash_cli(["reseal-plan", repo_canon, "--yes", "--json"])
+            self.assertEqual(reseal_res.returncode, 0, reseal_res.stdout + reseal_res.stderr)
+            self.assertEqual(json.loads(reseal_res.stdout)["status"], "resealed")
+
+            snap_path = hs._plan_sealed_snapshot_path(str(self.home), proj.state_dir, claude_dir=self.claude_dir)
+            last_sealed = Path(proj.path(pe_core.LAST_SEALED))
+            last_good = Path(proj.path(pe_core.LAST_GOOD))
+            for artifact in (ledger_file, snap_path, last_sealed, last_good):
+                self.assertEqual(artifact.read_bytes(), raw_4, str(artifact))
+            self.assertTrue(hs.verify_ledger_hmac(str(self.home), proj.state_dir, raw_4, claude_dir=self.claude_dir))
+
+            # Tamper plan-ledger.json AND forge local .ledger.last-sealed.json / .ledger.last-good.json (2-space)
+            forged = dict(led_4)
+            forged["phases"] = [dict(led_4["phases"][0], status="completed")]
+            forged["active_phase_id"] = None
+            with pe_core.Lock(proj.state_dir):
+                pe_core.save_ledger(proj, forged)
+            forged_raw = ledger_file.read_bytes()
+            self.assertNotEqual(forged_raw, raw_4)
+            last_sealed.write_bytes(forged_raw)
+            self.assertEqual(snap_path.read_bytes(), raw_4)
+            self.assertFalse(hs.verify_ledger_hmac(str(self.home), proj.state_dir, forged_raw, claude_dir=self.claude_dir))
+
+            # PreToolUse -> cli.main(["restore-ledger"]) -> PostToolUse restores exact 4-space raw bytes
+            rest_cmd = 'python3 "$PLAN_ENGINE_CLI" restore-ledger'
+            err_pre = io.StringIO()
+            with mock.patch.object(sys, "stderr", err_pre):
+                rc_pre = pe_hooks.on_pre_tool({
+                    "cwd": repo_canon, "tool_name": "Bash", "tool_use_id": "tu-e2e-rest",
+                    "tool_input": {"command": rest_cmd},
+                })
+            self.assertEqual(rc_pre, 0, err_pre.getvalue())
+            self.assertEqual(last_sealed.read_bytes(), raw_4)
+
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(pe_cli.main(["restore-ledger", "--cwd", repo_canon]), 0)
+            self.assertEqual(
+                pe_hooks.on_post_bash({
+                    "cwd": repo_canon, "tool_name": "Bash", "tool_use_id": "tu-e2e-rest",
+                    "tool_input": {"command": rest_cmd}, "tool_response": {"exitCode": 0},
+                }),
+                0,
+            )
+
+            for artifact in (ledger_file, snap_path, last_sealed, last_good):
+                self.assertEqual(artifact.read_bytes(), raw_4, str(artifact))
+            self.assertFalse(Path(proj.path(pe_core.PENDING_CLI_TICKETS)).exists())
+            restored_obj, dig_tampered = pe_core.load_ledger(proj)
+            self.assertFalse(dig_tampered)
+            assert restored_obj is not None
+            self.assertEqual(restored_obj["title"], "Resealed 4-Space Title")
+            self.assertTrue(restored_obj["phases"][0]["acceptance_criteria"][0]["passes"])
+            self.assertEqual(restored_obj["phases"][0]["status"], "in_progress")
+            self.assertTrue(hs.verify_ledger_hmac(str(self.home), proj.state_dir, raw_4, claude_dir=self.claude_dir))
 
 
 if __name__ == "__main__":
