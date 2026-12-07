@@ -9,6 +9,7 @@ import os
 import stat
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -692,6 +693,701 @@ class TestCanonicalHarnessState(unittest.TestCase):
 
             with self.assertRaises(PermissionError):
                 self.hs.mint_hmac_key(str(self.home))
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX sealed snapshot & deactivate cleanup")
+    def test_sealed_snapshot_writes_and_deactivate_cleanup(self) -> None:
+        _write_hardened_settings(self.cdir)
+        self.hs.mint_hmac_key(str(self.home))
+
+        raw1 = json.dumps(
+            {"plan_id": "p1", "project_root": str(self.repo), "active_phase_id": "P1", "phases": []},
+            indent=4,
+        ).encode("utf-8") + b"\n"
+        (self.state_dir / "plan-ledger.json").write_bytes(raw1)
+        sig1 = self.hs.sign_ledger_host(str(self.home), str(self.state_dir), raw1)
+        self.assertIsNotNone(sig1)
+
+        snap_path = self.hs._plan_sealed_snapshot_path(str(self.home), str(self.state_dir))
+        self.assertTrue(snap_path.name.startswith("sealed-"))
+        self.assertFalse(snap_path.name.startswith("plan-"))
+        self.assertEqual(stat.S_IMODE(snap_path.stat().st_mode), 0o600)
+        self.assertEqual(snap_path.read_bytes(), raw1)
+        self.assertEqual((self.state_dir / self.hs.PLAN_SEALED_MIRROR).read_bytes(), raw1)
+        self.assertTrue((self.state_dir / self.hs.PLAN_SEALED_MARKER).is_file())
+        # Host snapshot filename must not collide with plan-*.json glob in sealed_roots
+        vdir = self.hs.verify_state_dir(str(self.home))
+        self.assertEqual(len(list(vdir.glob("plan-*.json"))), 1)
+        self.assertEqual(self.hs.sealed_roots(str(self.home)), [os.path.realpath(str(self.repo))])
+
+        # Ticketed mutation updates both host snapshot and mirror
+        pre_sha1 = hashlib.sha256(raw1).hexdigest()
+        raw2 = b'{\n    "plan_id": "p1",\n    "active_phase_id": "P2",\n    "phases": []\n}\n'
+        self.hs.issue_cli_ticket(str(self.home), str(self.state_dir), "t-mut", "transition-phase", pre_sha1)
+        self.assertTrue(self.hs.consume_cli_ticket_and_sign(str(self.home), str(self.state_dir), "t-mut", raw2))
+        self.assertEqual(snap_path.read_bytes(), raw2)
+        self.assertEqual((self.state_dir / self.hs.PLAN_SEALED_MIRROR).read_bytes(), raw2)
+
+        # Deactivate with pending extra ticket cleans snapshot, .sealed, and .pending-cli-tickets.json
+        (self.state_dir / self.hs.PLAN_PENDING_TICKETS).write_text("{}", encoding="utf-8")
+        pre_sha2 = hashlib.sha256(raw2).hexdigest()
+        self.hs.issue_cli_ticket(str(self.home), str(self.state_dir), "t-extra", "status", pre_sha2)
+        self.hs.issue_cli_ticket(str(self.home), str(self.state_dir), "t-deact-1", "deactivate", pre_sha2)
+        self.assertTrue(
+            self.hs.consume_cli_ticket_and_sign(
+                str(self.home), str(self.state_dir), "t-deact-1", None, deactivate=True
+            )
+        )
+        self.assertFalse(snap_path.exists())
+        self.assertFalse((self.state_dir / self.hs.PLAN_SEALED_MARKER).exists())
+        self.assertFalse((self.state_dir / self.hs.PLAN_PENDING_TICKETS).exists())
+        # plan-<key>.json retained because t-extra remained, with sealed=False
+        pstate = self.hs._plan_state_path(str(self.home), str(self.state_dir))
+        self.assertTrue(pstate.is_file())
+        self.assertFalse(self.hs.is_sealed(str(self.home), str(self.state_dir)))
+
+        # Re-seal and deactivate as the sole ticket -> also unlinks plan-<key>.json
+        self.hs.sign_ledger_host(str(self.home), str(self.state_dir), raw2)
+        (self.state_dir / self.hs.PLAN_PENDING_TICKETS).write_text("{}", encoding="utf-8")
+        self.hs.issue_cli_ticket(str(self.home), str(self.state_dir), "t-deact-2", "deactivate", pre_sha2)
+        # Consume t-extra first so t-deact-2 is last
+        self.assertTrue(self.hs.consume_cli_ticket_and_sign(str(self.home), str(self.state_dir), "t-extra", raw2))
+        self.assertTrue(
+            self.hs.consume_cli_ticket_and_sign(
+                str(self.home), str(self.state_dir), "t-deact-2", None, deactivate=True
+            )
+        )
+        self.assertFalse(snap_path.exists())
+        self.assertFalse((self.state_dir / self.hs.PLAN_SEALED_MARKER).exists())
+        self.assertFalse((self.state_dir / self.hs.PLAN_PENDING_TICKETS).exists())
+        self.assertFalse(pstate.exists())
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX readonly ticket behavior under tamper")
+    def test_readonly_ticket_subs_allow_unchanged_under_tamper_and_reject_mutation(self) -> None:
+        _write_hardened_settings(self.cdir)
+        self.hs.mint_hmac_key(str(self.home))
+
+        orig = b'{"plan_id":"p1","phases":[]}\n'
+        (self.state_dir / "plan-ledger.json").write_bytes(orig)
+        orig_sig = self.hs.sign_ledger_host(str(self.home), str(self.state_dir), orig)
+        assert orig_sig is not None
+
+        tampered = b'{"plan_id":"p1","tampered":true,"phases":[]}\n'
+        (self.state_dir / "plan-ledger.json").write_bytes(tampered)
+        tampered_sha = hashlib.sha256(tampered).hexdigest()
+
+        snap_path = self.hs._plan_sealed_snapshot_path(str(self.home), str(self.state_dir))
+        pstate_path = self.hs._plan_state_path(str(self.home), str(self.state_dir))
+
+        for subcmd in ("status", "resolve-dir", "detect-baseline"):
+            with self.subTest(subcmd=subcmd):
+                tid = f"t-{subcmd}"
+                self.hs.issue_cli_ticket(str(self.home), str(self.state_dir), tid, subcmd, tampered_sha)
+                self.assertTrue(
+                    self.hs.consume_cli_ticket_and_sign(str(self.home), str(self.state_dir), tid, tampered)
+                )
+                # Replay rejected
+                self.assertFalse(
+                    self.hs.consume_cli_ticket_and_sign(str(self.home), str(self.state_dir), tid, tampered)
+                )
+                # Tampered ledger is NOT signed or snapshotted
+                state = json.loads(pstate_path.read_text(encoding="utf-8"))
+                self.assertEqual(state["ledger_hmac"], orig_sig)
+                self.assertEqual(state["valid_ledger_hmacs"], [orig_sig])
+                self.assertTrue(state["sealed"])
+                self.assertEqual(snap_path.read_bytes(), orig)
+                self.assertEqual((self.state_dir / self.hs.PLAN_SEALED_MIRROR).read_bytes(), orig)
+
+                # Mutating plan-ledger.json during a readonly ticket still fails
+                tid_mut = f"t-{subcmd}-mut"
+                self.hs.issue_cli_ticket(str(self.home), str(self.state_dir), tid_mut, subcmd, tampered_sha)
+                self.assertFalse(
+                    self.hs.consume_cli_ticket_and_sign(
+                        str(self.home),
+                        str(self.state_dir),
+                        tid_mut,
+                        b'{"plan_id":"p1","mutated_during_status":true}\n',
+                    )
+                )
+
+                # Empty pre_sha256 when ledger bytes exist also fails
+                tid_empty = f"t-{subcmd}-empty"
+                self.hs.issue_cli_ticket(str(self.home), str(self.state_dir), tid_empty, subcmd, "")
+                self.assertFalse(
+                    self.hs.consume_cli_ticket_and_sign(str(self.home), str(self.state_dir), tid_empty, tampered)
+                )
+
+        # Strict non-readonly commands still reject pre-existing tamper
+        for strict_sub in ("run-checks", "log-event", "ack-reanchor", "record-verdict"):
+            tid_strict = f"t-{strict_sub}"
+            self.hs.issue_cli_ticket(str(self.home), str(self.state_dir), tid_strict, strict_sub, tampered_sha)
+            self.assertFalse(
+                self.hs.consume_cli_ticket_and_sign(str(self.home), str(self.state_dir), tid_strict, tampered)
+            )
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX Layer A ticket check")
+    def test_check_cli_mutation_ticket_layer_a_modes(self) -> None:
+        # Missing plan-<key>.json -> allow
+        self.assertEqual(
+            self.hs.check_cli_mutation_ticket(str(self.home), str(self.state_dir), "mark-criterion"),
+            ("allow", ""),
+        )
+
+        _write_hardened_settings(self.cdir)
+        self.hs.mint_hmac_key(str(self.home))
+
+        # Unsealed plan-<key>.json (e.g. only ticket present before init signs) -> allow
+        pstate = self.hs._plan_state_path(str(self.home), str(self.state_dir))
+        self.hs._atomic_write_json(
+            pstate,
+            {"version": 1, "state_dir": str(self.state_dir), "sealed": False, "needs_reseal": False},
+        )
+        self.assertEqual(
+            self.hs.check_cli_mutation_ticket(str(self.home), str(self.state_dir), "mark-criterion"),
+            ("allow", ""),
+        )
+
+        # Sealed without tickets -> refuse
+        ledger_bytes = b'{"plan_id":"p1","phases":[]}\n'
+        self.hs.sign_ledger_host(str(self.home), str(self.state_dir), ledger_bytes)
+        status, reason = self.hs.check_cli_mutation_ticket(
+            str(self.home), str(self.state_dir), "mark-criterion"
+        )
+        self.assertEqual(status, "refuse")
+        self.assertIn("mark-criterion", reason)
+        self.assertIn("claude-harness reseal-plan", reason)
+
+        # Expired ticket -> refuse
+        self.hs._atomic_write_json(
+            pstate,
+            {
+                "version": 1,
+                "state_dir": str(self.state_dir),
+                "sealed": True,
+                "needs_reseal": False,
+                "ledger_hmac": "abc",
+                "tickets": {
+                    "t-old": {
+                        "subcmd": "mark-criterion",
+                        "pre_sha256": "abc",
+                        "issued_at": time.time() - self.hs.TICKET_TTL_S - 10,
+                    }
+                },
+            },
+        )
+        self.assertEqual(
+            self.hs.check_cli_mutation_ticket(str(self.home), str(self.state_dir), "mark-criterion")[0],
+            "refuse",
+        )
+
+        # Matching live ticket -> allow, non-matching -> refuse
+        pre_sha = hashlib.sha256(ledger_bytes).hexdigest()
+        self.hs.issue_cli_ticket(str(self.home), str(self.state_dir), "t-mc", "mark-criterion", pre_sha)
+        self.assertEqual(
+            self.hs.check_cli_mutation_ticket(str(self.home), str(self.state_dir), "mark-criterion"),
+            ("allow", ""),
+        )
+        self.assertEqual(
+            self.hs.check_cli_mutation_ticket(str(self.home), str(self.state_dir), "transition-phase")[0],
+            "refuse",
+        )
+
+        # Chained ticket -> allows CHAINABLE_MUTATING_SUBS, refuses deactivate/restore-ledger
+        self.hs.issue_cli_ticket(str(self.home), str(self.state_dir), "t-chain", "chained", pre_sha)
+        for sub in ("mark-criterion", "link-task", "log-adr", "transition-phase"):
+            self.assertEqual(
+                self.hs.check_cli_mutation_ticket(str(self.home), str(self.state_dir), sub),
+                ("allow", ""),
+                sub,
+            )
+        for non_chain in ("deactivate", "restore-ledger"):
+            self.assertEqual(
+                self.hs.check_cli_mutation_ticket(str(self.home), str(self.state_dir), non_chain)[0],
+                "refuse",
+                non_chain,
+            )
+
+        # needs_reseal=True without ticket -> refuse
+        self.hs._atomic_write_json(
+            pstate,
+            {"version": 1, "state_dir": str(self.state_dir), "sealed": False, "needs_reseal": True},
+        )
+        self.assertEqual(
+            self.hs.check_cli_mutation_ticket(str(self.home), str(self.state_dir), "mark-criterion")[0],
+            "refuse",
+        )
+
+        # Corrupt JSON in plan-<key>.json -> fail-closed refuse
+        pstate.write_text("{corrupt", encoding="utf-8")
+        self.assertEqual(
+            self.hs.check_cli_mutation_ticket(str(self.home), str(self.state_dir), "mark-criterion")[0],
+            "refuse",
+        )
+
+        # Mocked PermissionError (Seatbelt/bwrap sandbox) -> unreadable
+        with mock.patch.object(Path, "read_text", side_effect=PermissionError("Operation not permitted")):
+            self.assertEqual(
+                self.hs.check_cli_mutation_ticket(str(self.home), str(self.state_dir), "mark-criterion"),
+                ("unreadable", ""),
+            )
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX can_restore_trusted precedence")
+    def test_can_restore_trusted_three_tier_precedence_and_fail_closed(self) -> None:
+        _write_hardened_settings(self.cdir)
+        key = self.hs.mint_hmac_key(str(self.home))
+
+        # Non-canonical 4-space ledger signed
+        raw = b'{\n    "plan_id": "p1",\n    "phases": []\n}\n'
+        (self.state_dir / "plan-ledger.json").write_bytes(raw)
+        self.hs.sign_ledger_host(str(self.home), str(self.state_dir), raw)
+        self.assertTrue(self.hs.can_restore_trusted(str(self.home), str(self.state_dir)))
+
+        snap_path = self.hs._plan_sealed_snapshot_path(str(self.home), str(self.state_dir))
+        mirror_path = self.state_dir / self.hs.PLAN_SEALED_MIRROR
+        good_path = self.state_dir / ".ledger.last-good.json"
+        pstate_path = self.hs._plan_state_path(str(self.home), str(self.state_dir))
+
+        # Tier 1 valid even if Tier 2 & 3 are forged/missing
+        mirror_path.write_bytes(b'{"forged":true}\n')
+        good_path.write_bytes(b"{bad")
+        self.assertTrue(self.hs.can_restore_trusted(str(self.home), str(self.state_dir)))
+
+        # Tier 1 invalid/missing -> Tier 2 valid succeeds
+        snap_path.unlink()
+        mirror_path.write_bytes(raw)
+        self.assertTrue(self.hs.can_restore_trusted(str(self.home), str(self.state_dir)))
+
+        # Tier 1 & 2 missing/invalid -> Tier 3 legacy .ledger.last-good.json valid succeeds
+        mirror_path.write_bytes(b'{"forged":true}\n')
+        good_path.write_bytes(raw)
+        self.assertTrue(self.hs.can_restore_trusted(str(self.home), str(self.state_dir)))
+
+        # All 3 forged or non-dict JSON -> False
+        good_path.write_bytes(b"[1, 2, 3]\n")
+        self.assertFalse(self.hs.can_restore_trusted(str(self.home), str(self.state_dir)))
+
+        # Restore valid host snapshot, then check needs_reseal, empty valid_ledger_hmacs, degraded_drift, unreadable key
+        snap_path.write_bytes(raw)
+        self.assertTrue(self.hs.can_restore_trusted(str(self.home), str(self.state_dir)))
+
+        state = json.loads(pstate_path.read_text(encoding="utf-8"))
+        state_empty_hist = dict(state, valid_ledger_hmacs=[])
+        self.hs._atomic_write_json(pstate_path, state_empty_hist)
+        self.assertFalse(self.hs.can_restore_trusted(str(self.home), str(self.state_dir)))
+
+        state_reseal = dict(state, needs_reseal=True)
+        self.hs._atomic_write_json(pstate_path, state_reseal)
+        self.assertFalse(self.hs.can_restore_trusted(str(self.home), str(self.state_dir)))
+
+        self.hs._atomic_write_json(pstate_path, state)
+        self.assertTrue(self.hs.can_restore_trusted(str(self.home), str(self.state_dir)))
+
+        # degraded_drift -> False
+        cfg = _hardened_settings_dict()
+        cfg["sandbox"]["enabled"] = False
+        (self.cdir / "settings.json").write_text(json.dumps(cfg), encoding="utf-8")
+        self.assertFalse(self.hs.can_restore_trusted(str(self.home), str(self.state_dir)))
+
+        # Restore hardened, test unreadable/invalid hmac.key -> False
+        _write_hardened_settings(self.cdir)
+        (self.cdir / "verify-state" / "hmac.key").write_bytes(b"short")
+        self.assertFalse(self.hs.can_restore_trusted(str(self.home), str(self.state_dir)))
+        (self.cdir / "verify-state" / "hmac.key").write_bytes(key)
+        self.assertTrue(self.hs.can_restore_trusted(str(self.home), str(self.state_dir)))
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX host mirror repair and snapshot read")
+    def test_repair_sealed_mirror_from_host_and_read_snapshot_bytes(self) -> None:
+        _write_hardened_settings(self.cdir)
+        self.hs.mint_hmac_key(str(self.home))
+
+        raw = b'{\n    "plan_id": "p1",\n    "phases": []\n}\n'
+        (self.state_dir / "plan-ledger.json").write_bytes(raw)
+        self.hs.sign_ledger_host(str(self.home), str(self.state_dir), raw)
+
+        snap_path = self.hs._plan_sealed_snapshot_path(str(self.home), str(self.state_dir))
+        mirror_path = self.state_dir / self.hs.PLAN_SEALED_MIRROR
+
+        # Already matching -> (True, False)
+        self.assertEqual(
+            self.hs.repair_sealed_mirror_from_host(str(self.home), str(self.state_dir)),
+            (True, False),
+        )
+        self.assertEqual(self.hs.read_sealed_snapshot_bytes(str(self.home), str(self.state_dir)), raw)
+
+        # Missing mirror -> repaired (True, True)
+        mirror_path.unlink()
+        self.assertEqual(
+            self.hs.repair_sealed_mirror_from_host(str(self.home), str(self.state_dir)),
+            (True, True),
+        )
+        self.assertEqual(mirror_path.read_bytes(), raw)
+
+        # Forged mirror -> overwritten with exact raw bytes (True, True)
+        mirror_path.write_bytes(b'{"plan_id":"p1","forged":true}\n')
+        self.assertEqual(
+            self.hs.repair_sealed_mirror_from_host(str(self.home), str(self.state_dir)),
+            (True, True),
+        )
+        self.assertEqual(mirror_path.read_bytes(), raw)
+
+        # Forged host snapshot -> (False, False) and does NOT overwrite mirror
+        snap_path.write_bytes(b'{"forged_host":true}\n')
+        mirror_path.write_bytes(b'{"kept":1}\n')
+        self.assertEqual(
+            self.hs.repair_sealed_mirror_from_host(str(self.home), str(self.state_dir)),
+            (False, False),
+        )
+        self.assertEqual(mirror_path.read_bytes(), b'{"kept":1}\n')
+
+        # Key rotation preserves sealed-<key>.json as pre-rotation diff baseline for read_sealed_snapshot_bytes
+        snap_path.write_bytes(raw)
+        self.hs.purge_untrusted_state_and_rotate_key(str(self.home))
+        self.assertEqual(self.hs.read_sealed_snapshot_bytes(str(self.home), str(self.state_dir)), raw)
+        self.assertEqual(
+            self.hs.repair_sealed_mirror_from_host(str(self.home), str(self.state_dir)),
+            (False, False),
+        )
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX audit_sealed_plans classification")
+    def test_audit_sealed_plans_classifies_all_issues(self) -> None:
+        self.assertEqual(self.hs.audit_sealed_plans(str(self.home)), [])
+        _write_hardened_settings(self.cdir)
+        self.hs.mint_hmac_key(str(self.home))
+
+        # 1. Healthy sealed plan -> excluded
+        s1 = self.tmp / "plan-state" / "projects" / "p-ok"
+        s1.mkdir(parents=True)
+        b1 = json.dumps({"plan_id": "p-ok", "project_root": str(self.repo), "phases": []}).encode("utf-8")
+        (s1 / "plan-ledger.json").write_bytes(b1)
+        self.hs.sign_ledger_host(str(self.home), str(s1), b1)
+
+        # 2. Unsealed plan -> excluded
+        s_unsealed = self.tmp / "plan-state" / "projects" / "p-unsealed"
+        s_unsealed.mkdir(parents=True)
+        self.hs._atomic_write_json(
+            self.hs._plan_state_path(str(self.home), str(s_unsealed)),
+            {"version": 1, "state_dir": str(s_unsealed), "sealed": False, "needs_reseal": False},
+        )
+
+        # 3. HMAC mismatch
+        s_hmac = self.tmp / "plan-state" / "projects" / "p-hmac"
+        s_hmac.mkdir(parents=True)
+        b_hmac = json.dumps({"plan_id": "p-hmac", "project_root": "/tmp/r-hmac", "phases": []}).encode("utf-8")
+        (s_hmac / "plan-ledger.json").write_bytes(b_hmac)
+        self.hs.sign_ledger_host(str(self.home), str(s_hmac), b_hmac)
+        (s_hmac / "plan-ledger.json").write_bytes(b'{"plan_id":"p-hmac","tampered":true,"phases":[]}\n')
+
+        # 4. Missing ledger
+        s_miss = self.tmp / "plan-state" / "projects" / "p-miss"
+        s_miss.mkdir(parents=True)
+        self.hs.sign_ledger_host(str(self.home), str(s_miss), b'{"plan_id":"p-miss","phases":[]}\n')
+
+        # 5. Corrupt ledger (invalid JSON & non-dict JSON)
+        s_cor_led = self.tmp / "plan-state" / "projects" / "p-cor-led"
+        s_cor_led.mkdir(parents=True)
+        self.hs.sign_ledger_host(str(self.home), str(s_cor_led), b'{"plan_id":"p-cor","phases":[]}\n')
+        (s_cor_led / "plan-ledger.json").write_bytes(b"{not-json")
+
+        s_cor_nondict = self.tmp / "plan-state" / "projects" / "p-cor-nondict"
+        s_cor_nondict.mkdir(parents=True)
+        self.hs.sign_ledger_host(str(self.home), str(s_cor_nondict), b'{"plan_id":"p-nd","phases":[]}\n')
+        (s_cor_nondict / "plan-ledger.json").write_bytes(b"[1, 2, 3]\n")
+
+        # 6. needs_reseal with valid ledger
+        s_reseal = self.tmp / "plan-state" / "projects" / "p-reseal"
+        s_reseal.mkdir(parents=True)
+        b_reseal = json.dumps({"plan_id": "p-reseal", "project_root": "/tmp/r-res", "phases": []}).encode("utf-8")
+        (s_reseal / "plan-ledger.json").write_bytes(b_reseal)
+        p_reseal = self.hs._plan_state_path(str(self.home), str(s_reseal))
+        self.hs._atomic_write_json(
+            p_reseal,
+            {
+                "version": 1,
+                "state_dir": str(s_reseal),
+                "project_root": "/tmp/r-res",
+                "sealed": False,
+                "needs_reseal": True,
+            },
+        )
+
+        # 7. Corrupt plan state JSON & plan state missing state_dir
+        vdir = self.hs.verify_state_dir(str(self.home))
+        corrupt_state_path = vdir / "plan-deadbeef00000000.json"
+        corrupt_state_path.write_text("{corrupt", encoding="utf-8")
+        missing_sdir_path = vdir / "plan-deadbeef11111111.json"
+        self.hs._atomic_write_json(missing_sdir_path, {"version": 1, "sealed": True})
+
+        items = self.hs.audit_sealed_plans(str(self.home))
+        expected_keys = {"issue", "plan_state", "project_root", "state_dir", "ledger_path"}
+        for item in items:
+            self.assertEqual(set(item.keys()), expected_keys)
+        by_state = {item["plan_state"]: item for item in items}
+
+        self.assertNotIn(str(self.hs._plan_state_path(str(self.home), str(s1))), by_state)
+        self.assertNotIn(str(self.hs._plan_state_path(str(self.home), str(s_unsealed))), by_state)
+        self.assertEqual(by_state[str(self.hs._plan_state_path(str(self.home), str(s_hmac)))]["issue"], "hmac_mismatch")
+        self.assertEqual(by_state[str(self.hs._plan_state_path(str(self.home), str(s_miss)))]["issue"], "missing_ledger")
+        self.assertEqual(by_state[str(self.hs._plan_state_path(str(self.home), str(s_cor_led)))]["issue"], "corrupt_ledger")
+        self.assertEqual(by_state[str(self.hs._plan_state_path(str(self.home), str(s_cor_nondict)))]["issue"], "corrupt_ledger")
+        self.assertEqual(by_state[str(p_reseal)]["issue"], "needs_reseal")
+        self.assertEqual(by_state[str(corrupt_state_path)]["issue"], "corrupt_state")
+        self.assertEqual(by_state[str(missing_sdir_path)]["issue"], "corrupt_state")
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX reseal_single_plan flow")
+    def test_reseal_single_plan_all_statuses_raw_bytes_verdict_preservation_and_errors(self) -> None:
+        # Unhardened -> PermissionError
+        with self.assertRaises(PermissionError):
+            self.hs.reseal_single_plan(str(self.home), str(self.state_dir))
+
+        _write_hardened_settings(self.cdir)
+        # Missing hmac.key while hardened -> PermissionError
+        with self.assertRaises(PermissionError):
+            self.hs.reseal_single_plan(str(self.home), str(self.state_dir))
+
+        self.hs.mint_hmac_key(str(self.home))
+
+        # Missing / invalid plan-ledger.json -> ValueError
+        with self.assertRaises(ValueError):
+            self.hs.reseal_single_plan(str(self.home), str(self.state_dir))
+        (self.state_dir / "plan-ledger.json").write_bytes(b'{"plan_id": "p1"}')  # missing phases list
+        with self.assertRaises(ValueError):
+            self.hs.reseal_single_plan(str(self.home), str(self.state_dir))
+        (self.state_dir / "plan-ledger.json").write_bytes(b'{"plan_id": 123, "phases": []}')
+        with self.assertRaises(ValueError):
+            self.hs.reseal_single_plan(str(self.home), str(self.state_dir))
+        (self.state_dir / "plan-ledger.json").write_bytes(b"[1, 2]")
+        with self.assertRaises(ValueError):
+            self.hs.reseal_single_plan(str(self.home), str(self.state_dir))
+
+        # Seed original signed plan with verdict + gate_pass + ADRs + reminder state
+        orig_obj = {
+            "plan_id": "demo-plan",
+            "project_root": str(self.repo),
+            "active_phase_id": "P1",
+            "phases": [
+                {
+                    "id": "P1",
+                    "status": "in_progress",
+                    "acceptance_criteria": [
+                        {"id": "P1-AC1", "passes": True},
+                        {"id": "P1-AC2", "passes": False},
+                        {"id": "P1-AC3", "passes": False, "retired_by": "ADR-1"},
+                    ],
+                },
+                {
+                    "id": "P2",
+                    "status": "pending",
+                    "acceptance_criteria": [{"id": "P2-AC1", "passes": False}],
+                },
+            ],
+        }
+        orig_bytes = (json.dumps(orig_obj, indent=2) + "\n").encode("utf-8")
+        (self.state_dir / "plan-ledger.json").write_bytes(orig_bytes)
+        sig_orig = self.hs.sign_ledger_host(str(self.home), str(self.state_dir), orig_bytes)
+        assert sig_orig is not None
+        (self.state_dir / ".ledger-digest").write_text(
+            self.hs._sha256_bytes(self.hs._canonical_json_bytes(orig_obj)) + "\n",
+            encoding="utf-8",
+        )
+        verdict = {"phase_id": "P1", "verdict": "PASS", "tree_fingerprint": "fp-keep"}
+        self.hs.issue_cli_ticket(
+            str(self.home),
+            str(self.state_dir),
+            "t-v",
+            "record-verdict",
+            hashlib.sha256(orig_bytes).hexdigest(),
+            agent_type="plan-engine:phase-verifier",
+        )
+        self.assertTrue(
+            self.hs.consume_cli_ticket_and_sign(
+                str(self.home), str(self.state_dir), "t-v", orig_bytes, verdict_record=verdict
+            )
+        )
+        self.hs.record_gate_pass(str(self.home), str(self.state_dir), "P1", "fp-keep", "dig-keep")
+        (self.state_dir / "decisions-adr.jsonl").write_text(
+            '{"id":"ADR-1"}\n\n{"id":"ADR-2"}\n',
+            encoding="utf-8",
+        )
+
+        # Already sealed -> idempotent
+        already = self.hs.reseal_single_plan(str(self.home), str(self.state_dir))
+        expected_keys = {
+            "status",
+            "plan_state",
+            "state_dir",
+            "project_root",
+            "ledger_path",
+            "has_previous_snapshot",
+            "previous_text",
+            "current_text",
+            "summary",
+            "preserved_verdicts",
+            "preserved_gate_passes",
+        }
+        self.assertEqual(set(already.keys()), expected_keys)
+        self.assertEqual(already["status"], "already_sealed")
+        self.assertEqual(already["preserved_verdicts"], 1)
+        self.assertEqual(already["preserved_gate_passes"], 1)
+        self.assertEqual(
+            already["summary"],
+            {
+                "plan_id": "demo-plan",
+                "active_phase_id": "P1",
+                "phases": [
+                    {"id": "P1", "status": "in_progress", "passed": 1, "total": 2},
+                    {"id": "P2", "status": "pending", "passed": 0, "total": 1},
+                ],
+                "adr_count": 2,
+            },
+        )
+
+        # Hand-edit plan-ledger.json with non-canonical 4-space indentation
+        edited_obj = json.loads(orig_bytes.decode("utf-8"))
+        edited_obj["phases"][0]["acceptance_criteria"][1]["passes"] = True
+        edited_raw = (json.dumps(edited_obj, indent=4) + "\n").encode("utf-8")
+        (self.state_dir / "plan-ledger.json").write_bytes(edited_raw)
+        reminder_path = self.state_dir / ".last-reminder-state.json"
+        reminder_path.write_text('{"tampered":true}\n', encoding="utf-8")
+
+        # dry_run=True -> would_reseal, writes nothing
+        dry = self.hs.reseal_single_plan(str(self.home), str(self.state_dir), dry_run=True)
+        self.assertEqual(set(dry.keys()), expected_keys)
+        self.assertEqual(dry["status"], "would_reseal")
+        self.assertIs(dry["has_previous_snapshot"], True)
+        self.assertEqual(dry["previous_text"], orig_bytes.decode("utf-8"))
+        self.assertEqual(dry["current_text"], edited_raw.decode("utf-8"))
+        self.assertEqual(dry["preserved_verdicts"], 1)
+        self.assertEqual(dry["preserved_gate_passes"], 1)
+        self.assertFalse(self.hs.verify_ledger_hmac(str(self.home), str(self.state_dir), edited_raw))
+        self.assertTrue(reminder_path.exists())
+
+        # Real reseal -> resealed, raw 4-space bytes exact, verdicts & gate_passes preserved
+        res = self.hs.reseal_single_plan(str(self.home), str(self.state_dir), dry_run=False)
+        self.assertEqual(set(res.keys()), expected_keys)
+        self.assertEqual(res["status"], "resealed")
+        self.assertEqual(res["preserved_verdicts"], 1)
+        self.assertEqual(res["preserved_gate_passes"], 1)
+        self.assertEqual((self.state_dir / "plan-ledger.json").read_bytes(), edited_raw)
+        self.assertEqual((self.state_dir / ".ledger.last-good.json").read_bytes(), edited_raw)
+        self.assertEqual((self.state_dir / self.hs.PLAN_SEALED_MIRROR).read_bytes(), edited_raw)
+        self.assertEqual(
+            self.hs._plan_sealed_snapshot_path(str(self.home), str(self.state_dir)).read_bytes(),
+            edited_raw,
+        )
+        self.assertTrue((self.state_dir / self.hs.PLAN_SEALED_MARKER).is_file())
+        self.assertFalse(reminder_path.exists())
+        expected_dig = self.hs._sha256_bytes(self.hs._canonical_json_bytes(edited_obj))
+        self.assertEqual((self.state_dir / ".ledger-digest").read_text(encoding="utf-8").strip(), expected_dig)
+        self.assertTrue(self.hs.verify_ledger_hmac(str(self.home), str(self.state_dir), edited_raw))
+        self.assertTrue(self.hs.verify_verdict_hmac(str(self.home), str(self.state_dir), verdict))
+        self.assertTrue(self.hs.lookup_gate_pass(str(self.home), str(self.state_dir), "P1", "fp-keep", "dig-keep"))
+        self.assertEqual(self.hs.audit_sealed_plans(str(self.home)), [])
+        # valid_ledger_hmacs preserves prior sig + new sig
+        pstate = json.loads(self.hs._plan_state_path(str(self.home), str(self.state_dir)).read_text(encoding="utf-8"))
+        self.assertIn(sig_orig, pstate["valid_ledger_hmacs"])
+        self.assertIn(pstate["ledger_hmac"], pstate["valid_ledger_hmacs"])
+
+        # Second call -> already_sealed
+        self.assertEqual(self.hs.reseal_single_plan(str(self.home), str(self.state_dir))["status"], "already_sealed")
+
+        # No previous snapshot -> has_previous_snapshot=False, previous_text=None
+        self.hs._plan_sealed_snapshot_path(str(self.home), str(self.state_dir)).unlink()
+        (self.state_dir / ".ledger-digest").unlink()
+        no_snap = self.hs.reseal_single_plan(str(self.home), str(self.state_dir), dry_run=True)
+        self.assertEqual(no_snap["status"], "would_reseal")
+        self.assertIs(no_snap["has_previous_snapshot"], False)
+        self.assertIsNone(no_snap["previous_text"])
+
+        # degraded_drift -> PermissionError
+        cfg = _hardened_settings_dict()
+        cfg["sandbox"]["filesystem"]["denyRead"] = []
+        (self.cdir / "settings.json").write_text(json.dumps(cfg), encoding="utf-8")
+        with self.assertRaises(PermissionError):
+            self.hs.reseal_single_plan(str(self.home), str(self.state_dir))
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX reseal_plans mirror/last-good/reminder parity")
+    def test_reseal_plans_writes_last_good_snapshots_and_clears_reminder(self) -> None:
+        _write_hardened_settings(self.cdir)
+        self.hs.mint_hmac_key(str(self.home))
+
+        raw = b'{\n    "plan_id": "p-bulk",\n    "active_phase_id": "P1",\n    "project_root": "R",\n    "phases": []\n}\n'
+        (self.state_dir / "plan-ledger.json").write_bytes(raw)
+        self.hs.sign_ledger_host(str(self.home), str(self.state_dir), raw)
+        self.hs.purge_untrusted_state_and_rotate_key(str(self.home))
+        (self.state_dir / ".last-reminder-state.json").write_text("{}", encoding="utf-8")
+        (self.state_dir / ".ledger.last-good.json").unlink(missing_ok=True)
+        (self.state_dir / self.hs.PLAN_SEALED_MIRROR).unlink(missing_ok=True)
+        (self.state_dir / self.hs.PLAN_SEALED_MARKER).unlink(missing_ok=True)
+
+        res = self.hs.reseal_plans(str(self.home))
+        self.assertEqual(len(res), 1)
+        self.assertEqual(res[0]["status"], "resealed")
+        self.assertEqual((self.state_dir / ".ledger.last-good.json").read_bytes(), raw)
+        self.assertEqual((self.state_dir / self.hs.PLAN_SEALED_MIRROR).read_bytes(), raw)
+        self.assertEqual(
+            self.hs._plan_sealed_snapshot_path(str(self.home), str(self.state_dir)).read_bytes(),
+            raw,
+        )
+        self.assertTrue((self.state_dir / self.hs.PLAN_SEALED_MARKER).is_file())
+        self.assertFalse((self.state_dir / ".last-reminder-state.json").exists())
+
+    def test_win32_reseal_single_plan_and_audit_parity(self) -> None:
+        with mock.patch.object(sys, "platform", "win32"):
+            # Unhardened -> PermissionError
+            with self.assertRaises(PermissionError):
+                self.hs.reseal_single_plan(str(self.home), str(self.state_dir))
+
+            _write_hardened_settings(self.cdir, "~/.claude")
+            (self.cdir / ".claude-harness-hardening.json").write_text(
+                json.dumps({"schema": 3, "allow_uncontained_windows": True}),
+                encoding="utf-8",
+            )
+
+            raw = b'{\n    "plan_id": "p-win",\n    "active_phase_id": "P1",\n    "phases": []\n}\n'
+            (self.state_dir / "plan-ledger.json").write_bytes(raw)
+            (self.state_dir / ".last-reminder-state.json").write_text("{}", encoding="utf-8")
+
+            dry = self.hs.reseal_single_plan(str(self.home), str(self.state_dir), dry_run=True)
+            self.assertEqual(dry["status"], "would_reseal")
+            self.assertFalse((self.state_dir / ".ledger-digest").exists())
+
+            res = self.hs.reseal_single_plan(str(self.home), str(self.state_dir), dry_run=False)
+            self.assertEqual(res["status"], "resealed")
+            self.assertEqual((self.state_dir / ".ledger.last-good.json").read_bytes(), raw)
+            expected_dig = self.hs._sha256_bytes(self.hs._canonical_json_bytes(json.loads(raw.decode("utf-8"))))
+            self.assertEqual((self.state_dir / ".ledger-digest").read_text(encoding="utf-8").strip(), expected_dig)
+            self.assertFalse((self.state_dir / ".last-reminder-state.json").exists())
+            # Windows unkeyed mode must not mint hmac.key or write .sealed / sealed-<key>.json
+            self.assertFalse(self.hs.has_hmac_key(str(self.home)))
+            self.assertFalse((self.state_dir / self.hs.PLAN_SEALED_MARKER).exists())
+            self.assertFalse(self.hs._plan_sealed_snapshot_path(str(self.home), str(self.state_dir)).exists())
+
+            self.assertEqual(
+                self.hs.reseal_single_plan(str(self.home), str(self.state_dir))["status"],
+                "already_sealed",
+            )
+            self.assertEqual(self.hs.audit_sealed_plans(str(self.home)), [])
+
+            # Stray sealed=True on Windows flagged as hmac_mismatch in audit_sealed_plans
+            pstate = self.hs._plan_state_path(str(self.home), str(self.state_dir))
+            self.hs._atomic_write_json(
+                pstate,
+                {
+                    "version": 1,
+                    "state_dir": self.hs._canonical_path(str(self.state_dir)),
+                    "sealed": True,
+                    "needs_reseal": False,
+                },
+            )
+            audited = self.hs.audit_sealed_plans(str(self.home))
+            self.assertEqual(len(audited), 1)
+            self.assertEqual(audited[0]["issue"], "hmac_mismatch")
+
+            # Stray hmac.key on Windows -> PermissionError in reseal_single_plan
+            vdir = self.hs.verify_state_dir(str(self.home))
+            vdir.mkdir(parents=True, exist_ok=True)
+            (vdir / "hmac.key").write_bytes(b"k" * 32)
+            with self.assertRaises(PermissionError):
+                self.hs.reseal_single_plan(str(self.home), str(self.state_dir))
 
 
 if __name__ == "__main__":
