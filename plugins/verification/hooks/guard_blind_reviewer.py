@@ -37,6 +37,9 @@ PROTECTED_FILE_NAMES = frozenset(
         ".ledger.last-good.json",
         ".needs-reanchor",
         ".gate-retries.json",
+        ".ledger.last-sealed.json",
+        ".pending-cli-tickets.json",
+        ".sealed",
     }
 )
 FORBIDDEN_CLAUDE_MD_NAMES = frozenset({"claude.md", "claude.local.md"})

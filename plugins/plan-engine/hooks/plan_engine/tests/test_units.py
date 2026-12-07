@@ -1585,8 +1585,11 @@ class TestVerifierReadonlyConstructs(unittest.TestCase):
 
     def test_signature_takes_cwd_and_root(self):
         import inspect
-        self.assertEqual(list(inspect.signature(guards.verifier_check).parameters),
-                         ["cmd", "declared", "cwd", "root"])
+        sig = inspect.signature(guards.verifier_check)
+        self.assertEqual(list(sig.parameters),
+                         ["cmd", "declared", "cwd", "root", "scratchpad_dir"])
+        self.assertEqual(sig.parameters["scratchpad_dir"].default, None)
+        self.assertEqual(sig.parameters["scratchpad_dir"].kind, inspect.Parameter.KEYWORD_ONLY)
 
     def test_for_loop(self):
         self.allowed('for f in a b; do wc -l "$f"; done', "for f in a b\ndo\n  cat \"$f\"\ndone",
@@ -6777,6 +6780,280 @@ class TestV031Task3GitopsCoreSchema(unittest.TestCase):
         self.assertIn("adopted_dirty", phase_props)
         self.assertEqual(phase_props["adopted_dirty"]["type"], "array")
         self.assertEqual(phase_props["adopted_dirty"]["items"], {"type": "string"})
+
+
+class TestV031Task4Guards(unittest.TestCase):
+    """Task 4 TDD tests: STATE_FILE_MARKERS, _parse_transition_args, extract_deactivate_args, git stash, scratchpad_dir."""
+
+    def setUp(self):
+        _isolate_git_config(self)
+
+    def test_state_file_markers_protect_new_plan_state_files(self):
+        for marker in (".ledger.last-sealed.json", ".pending-cli-tickets.json", ".sealed"):
+            self.assertIn(marker, guards.STATE_FILE_MARKERS)
+
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            state_dir = os.path.join(d, "state")
+            os.makedirs(state_dir, exist_ok=True)
+            for fname in (".ledger.last-sealed.json", ".pending-cli-tickets.json", ".sealed"):
+                for cmd in (
+                    f"rm {fname}",
+                    f"rm {fname.upper()}",
+                    f"echo '{{}}' > {fname}",
+                    f"mv x {fname}",
+                    f"sed -i '' s/a/b/ {fname}",
+                    f"python3 -c \"open('{fname}','w').write('x')\"",
+                    f"rm {fname} \"unclosed",
+                ):
+                    self.assertIsNotNone(guards.check_bash(cmd, d, state_dir, ""), cmd)
+
+    def test_parse_transition_args_allow_in_scope_dirty(self):
+        cli_path = core.CLI_PATH
+        self.assertEqual(
+            guards._parse_transition_args(
+                ["python3", cli_path, "transition-phase", "P1", "--status", "in_progress", "--allow-in-scope-dirty"]
+            ),
+            ("P1", "in_progress"),
+        )
+        self.assertEqual(
+            guards._parse_transition_args(
+                ["python3", cli_path, "transition-phase", "P2", "--allow-in-scope-dirty", "--status=in_progress", "--cwd", "/tmp"]
+            ),
+            ("P2", "in_progress"),
+        )
+        self.assertEqual(
+            guards._parse_transition_args(
+                ["python3", cli_path, "transition-phase", "P1", "--status", "completed", "--allow-in-scope-dirty"]
+            ),
+            ("P1", "completed"),
+        )
+        # Abbreviated or =value variants MUST fail closed to "completed"
+        for bad_flag in ("--allow-in-scope", "--allow-in-scope-dirty=1", "--allow-in-scope-dirty=true", "--bogus"):
+            self.assertEqual(
+                guards._parse_transition_args(
+                    ["python3", cli_path, "transition-phase", "P1", "--status", "in_progress", bad_flag]
+                ),
+                ("P1", "completed"),
+                bad_flag,
+            )
+
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            with mock.patch.dict(os.environ, {"PLAN_ENGINE_CLI": cli_path}, clear=False):
+                self.assertEqual(
+                    guards.ledger_cli_ticket_info(
+                        'python3 "$PLAN_ENGINE_CLI" transition-phase P1 --status in_progress --allow-in-scope-dirty',
+                        d, None,
+                    ),
+                    ("transition-phase", "in_progress", "P1"),
+                )
+                self.assertEqual(
+                    guards.ledger_cli_ticket_info(
+                        'python3 "$PLAN_ENGINE_CLI" link-task P1 t1 && '
+                        'python3 "$PLAN_ENGINE_CLI" transition-phase P1 --status in_progress --allow-in-scope-dirty',
+                        d, None,
+                    ),
+                    ("chained", "in_progress", "P1"),
+                )
+                self.assertEqual(
+                    guards.ledger_cli_ticket_info(
+                        'python3 "$PLAN_ENGINE_CLI" transition-phase P1 --status in_progress --allow-in-scope',
+                        d, None,
+                    ),
+                    ("transition-phase", "completed", "P1"),
+                )
+
+    def test_parse_and_extract_deactivate_args(self):
+        cli_path = core.CLI_PATH
+        self.assertEqual(
+            guards._parse_deactivate_args(
+                ["python3", cli_path, "deactivate", "--abandon", "--reason", "user asked", "--prompt", "latest"]
+            ),
+            {"abandon": True, "reason": "user asked", "prompt": "latest", "adr": None},
+        )
+        self.assertEqual(
+            guards._parse_deactivate_args(
+                ["python3", cli_path, "--cwd=/repo", "deactivate", "--abandon", "--reason=stopped", "--adr=ADR-002", "--cwd", "/r2"]
+            ),
+            {"abandon": True, "reason": "stopped", "prompt": None, "adr": "ADR-002"},
+        )
+        self.assertEqual(
+            guards._parse_deactivate_args(["py", "-3", cli_path, "deactivate", "--abandon", "--reason", "r", "--prompt", "7"]),
+            {"abandon": True, "reason": "r", "prompt": "7", "adr": None},
+        )
+        self.assertEqual(
+            guards._parse_deactivate_args([cli_path, "deactivate"]),
+            {"abandon": False, "reason": None, "prompt": None, "adr": None},
+        )
+        self.assertEqual(
+            guards._parse_deactivate_args(
+                ["python3", cli_path, "deactivate", "--abandon", "--reason=--foo", "--prompt", "latest"]
+            ),
+            {"abandon": True, "reason": "--foo", "prompt": "latest", "adr": None},
+        )
+
+        # Invalid, ambiguous, missing value, or '--' fail closed (None)
+        for bad_argv in (
+            [],
+            ["python3", cli_path],
+            ["python3", cli_path, "status"],
+            ["python3", cli_path, "--cw", "/repo", "deactivate"],
+            ["python3", cli_path, "--cwd"],
+            ["python3", cli_path, "--cwd", "--abandon", "deactivate"],
+            ["python3", cli_path, "deactivate", "--bogus"],
+            ["python3", cli_path, "deactivate", "--help"],
+            ["python3", cli_path, "deactivate", "-h"],
+            ["python3", cli_path, "deactivate", "--a"],
+            ["python3", cli_path, "deactivate", "--ab", "--reason", "r", "--prompt", "latest"],
+            ["python3", cli_path, "deactivate", "--re", "r", "--prompt", "latest"],
+            ["python3", cli_path, "deactivate", "--pr", "latest"],
+            ["python3", cli_path, "deactivate", "--abandon=true", "--reason", "r", "--prompt", "latest"],
+            ["python3", cli_path, "deactivate", "--abandon", "--reason"],
+            ["python3", cli_path, "deactivate", "--abandon", "--reason", "--prompt", "--adr", "ADR-1"],
+            ["python3", cli_path, "deactivate", "--abandon", "--prompt"],
+            ["python3", cli_path, "deactivate", "--abandon", "--adr"],
+            ["python3", cli_path, "deactivate", "--abandon", "--cwd"],
+            ["python3", cli_path, "deactivate", "--abandon", "--", "--reason", "r"],
+            ["python3", cli_path, "deactivate", "--abandon", "extra"],
+        ):
+            self.assertIsNone(guards._parse_deactivate_args(bad_argv), repr(bad_argv))
+
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            with mock.patch.dict(os.environ, {"PLAN_ENGINE_CLI": cli_path}, clear=False):
+                self.assertEqual(
+                    guards.extract_deactivate_args(
+                        'python3 "$PLAN_ENGINE_CLI" deactivate --abandon --reason "scope changed" --prompt latest',
+                        d, None,
+                    ),
+                    {"abandon": True, "reason": "scope changed", "prompt": "latest", "adr": None},
+                )
+                self.assertEqual(
+                    guards.extract_deactivate_args(
+                        f'cd "{d}" && python3 "$PLAN_ENGINE_CLI" deactivate --abandon --reason=done --adr=ADR-001 2>/dev/null',
+                        d, None,
+                    ),
+                    {"abandon": True, "reason": "done", "prompt": None, "adr": "ADR-001"},
+                )
+                self.assertEqual(
+                    guards.extract_deactivate_args(
+                        'python3 "$PLAN_ENGINE_CLI" deactivate --abandon --reason "issue #42" --prompt latest',
+                        d, None,
+                    ),
+                    {"abandon": True, "reason": "issue #42", "prompt": "latest", "adr": None},
+                )
+                self.assertEqual(
+                    guards.extract_deactivate_args('python3 "$PLAN_ENGINE_CLI" deactivate', d, None),
+                    {"abandon": False, "reason": None, "prompt": None, "adr": None},
+                )
+
+                for bad_cmd in (
+                    "",
+                    'python3 "$PLAN_ENGINE_CLI" status',
+                    'python3 "$PLAN_ENGINE_CLI" status && python3 "$PLAN_ENGINE_CLI" deactivate --abandon --reason r --prompt latest',
+                    'python3 "$PLAN_ENGINE_CLI" deactivate --abandon --reason "$(whoami)" --prompt latest',
+                    'python3 "$PLAN_ENGINE_CLI" deactivate --abandon --reason "`id`" --prompt latest',
+                    'FOO=1 python3 "$PLAN_ENGINE_CLI" deactivate --abandon --reason r --prompt latest',
+                    'env python3 "$PLAN_ENGINE_CLI" deactivate --abandon --reason r --prompt latest',
+                    'rm -f x && python3 "$PLAN_ENGINE_CLI" deactivate --abandon --reason r --prompt latest',
+                    'python3 "$PLAN_ENGINE_CLI" deactivate --abandon --reason "$EVIL" --prompt latest',
+                    'python3 "$PLAN_ENGINE_CLI" deactivate --abandon --reason r --prompt latest # trailing comment',
+                    'python3 "$PLAN_ENGINE_CLI" deactivate --ab --reason r --prompt latest',
+                    'python3 "$PLAN_ENGINE_CLI" deactivate --abandon=1 --reason r --prompt latest',
+                    'python3 "$PLAN_ENGINE_CLI" deactivate --abandon -- --reason r',
+                    'python3 ./ledger-cli.py deactivate --abandon --reason r --prompt latest',
+                    'python3 "$PLAN_ENGINE_CLI" deactivate --abandon --reason r --prompt latest > out.txt',
+                    '(python3 "$PLAN_ENGINE_CLI" deactivate --abandon --reason r --prompt latest)',
+                ):
+                    self.assertIsNone(guards.extract_deactivate_args(bad_cmd, d, None), bad_cmd)
+
+    def test_git_stash_s_flag_parser_and_error_message(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            scope = (d, ["src/"], None)
+            for blocked in (
+                "git stash",
+                "git stash push -S",
+                "git stash push -S -m wip",
+                "git stash -S",
+                "git stash -S dummy list",
+                "git stash pop",
+                "git stash apply",
+            ):
+                reason = guards.check_bash(blocked, d, None, "", scope=scope)
+                self.assertIsNotNone(reason, blocked)
+                self.assertIn("disabled for Claude during an active plan", reason, blocked)
+                self.assertIn("transition-phase <Pn> --status in_progress --allow-in-scope-dirty", reason, blocked)
+                self.assertIn("never running ledger-cli.py themselves", reason, blocked)
+
+            for allowed in ("git stash list", "git stash show", "git stash show -p stash@{0}"):
+                self.assertIsNone(guards.check_bash(allowed, d, None, "", scope=scope), allowed)
+
+    def test_temp_write_problem_and_verifier_check_scratchpad_dir(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            root = os.path.join(d, "proj")
+            sys_tmp = os.path.join(d, "sys_tmp")
+            scratch = os.path.join(d, "scratchpad")
+            h = os.path.join(d, "home")
+            outside = os.path.join(d, "outside")
+            for pdir in (root, sys_tmp, scratch, h, outside):
+                os.makedirs(pdir, exist_ok=True)
+            scratch_repo = os.path.join(scratch, "repo")
+            os.makedirs(scratch_repo, exist_ok=True)
+            subprocess.run(["git", "-C", scratch_repo, "init", "-q"], check=True, capture_output=True)
+
+            with mock.patch.dict(
+                os.environ,
+                _home_env(h, CLAUDE_PLAN_STATE_HOME=os.path.join(h, ".claude", "plan-state"), TMPDIR=sys_tmp),
+                clear=False,
+            ), mock.patch.object(guards, "_temp_bases", return_value=[sys_tmp]):
+                # Default scratchpad_dir=None preserves existing rejection outside /tmp & $TMPDIR
+                self.assertIsNotNone(guards.temp_write_problem(scratch + "/out.txt", "", root))
+                self.assertIsNotNone(guards.verifier_check(f"echo hi > {scratch}/out.txt", [], root, root))
+                self.assertIsNotNone(guards.verifier_check(f"mkdir -p {scratch}/sub", [], root, root))
+                self.assertFalse(guards.verifier_writable(scratch + "/out.txt", root))
+
+                # With scratchpad_dir set, writes & mkdir into scratchpad_dir are allowed
+                self.assertIsNone(guards.temp_write_problem(scratch + "/out.txt", "", root, scratchpad_dir=scratch))
+                self.assertIsNone(
+                    guards.verifier_check(f"echo hi > {scratch}/out.txt", [], root, root, scratchpad_dir=scratch)
+                )
+                self.assertIsNone(
+                    guards.verifier_check(f"mkdir -p {scratch}/sub", [], root, root, scratchpad_dir=scratch)
+                )
+                self.assertIsNone(
+                    guards.verifier_check(
+                        f'echo "$(cat /dev/null > {scratch}/nested.txt)"', [], root, root, scratchpad_dir=scratch
+                    )
+                )
+                self.assertTrue(guards.verifier_writable(scratch + "/out.txt", root, scratchpad_dir=scratch))
+
+                # git running inside writable scratchpad_dir is rejected (verifier_writable propagates)
+                self.assertIsNone(guards.verifier_check(f"git -C {scratch_repo} status", [], root, root))
+                self.assertIn(
+                    "verifier can write",
+                    guards.verifier_check(f"git -C {scratch_repo} status", [], root, root, scratchpad_dir=scratch) or "",
+                )
+
+                # Other paths outside _temp_bases and scratchpad_dir remain rejected
+                self.assertIsNotNone(guards.temp_write_problem(outside + "/out.txt", "", root, scratchpad_dir=scratch))
+                self.assertIsNotNone(guards.temp_write_problem(scratch + "/../escape.txt", "", root, scratchpad_dir=scratch))
+                self.assertIsNotNone(guards.temp_write_problem("rel.txt", "", root, scratchpad_dir=scratch))
+                self.assertIsNotNone(guards.temp_write_problem(outside + "/out.txt", "", root, scratchpad_dir="outside"))
+
+                # Bogus scratchpad_dir inside root, plan_home, or protected paths MUST NEVER bypass protection
+                self.assertIn("project root", guards.temp_write_problem(root + "/f.txt", "", root, scratchpad_dir=root))
+                self.assertIn(
+                    "plan state home",
+                    guards.temp_write_problem(core.plan_home() + "/.sealed", "", root, scratchpad_dir=core.plan_home()),
+                )
+                hooks_dir = os.path.join(core.claude_dir(), "hooks")
+                os.makedirs(hooks_dir, exist_ok=True)
+                self.assertIsNotNone(
+                    guards.temp_write_problem(hooks_dir + "/evil.py", "", root, scratchpad_dir=hooks_dir)
+                )
 
 
 if __name__ == "__main__":

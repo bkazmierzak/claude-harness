@@ -484,6 +484,47 @@ class TestGuardBlindReviewerRM3RM4(unittest.TestCase):
                 res = self._run_guard(payload, home=home, cwd=repo)
                 self.assertEqual(res.returncode, 0, f"{call}: {res.stderr}")
 
+    def test_blocks_new_v031_plan_state_files_for_blind_reviewer(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            home = tmp / "home"
+            repo = tmp / "repo"
+            home.mkdir()
+            (repo / "docs").mkdir(parents=True)
+            (repo / "docs" / "sealed.txt").write_text("ok\n", encoding="utf-8")
+
+            blocked_calls: list[dict[str, Any]] = []
+            for fname in (".ledger.last-sealed.json", ".pending-cli-tickets.json", ".sealed"):
+                blocked_calls.extend(
+                    [
+                        {"tool_name": "Read", "tool_input": {"file_path": fname}},
+                        {"tool_name": "Read", "tool_input": {"file_path": f"sub/{fname}"}},
+                        {"tool_name": "Read", "tool_input": {"file_path": f"~/.claude/plan-state/p/{fname}"}},
+                        {"tool_name": "Grep", "tool_input": {"path": fname, "pattern": "1"}},
+                        {"tool_name": "Glob", "tool_input": {"pattern": f"**/{fname}"}},
+                    ]
+                )
+
+            for agent_type in ("verification:blind-reviewer", "blind-reviewer"):
+                for call in blocked_calls:
+                    payload = json.dumps({"agent_type": agent_type, **call})
+                    res = self._run_guard(payload, home=home, cwd=repo)
+                    self.assertEqual(res.returncode, 2, f"{agent_type} {call}: {res.stderr}")
+                    self.assertIn("BLOCKED", res.stderr)
+
+            ok_res = self._run_guard(
+                json.dumps(
+                    {
+                        "agent_type": "verification:blind-reviewer",
+                        "tool_name": "Read",
+                        "tool_input": {"file_path": "docs/sealed.txt"},
+                    }
+                ),
+                home=home,
+                cwd=repo,
+            )
+            self.assertEqual(ok_res.returncode, 0, ok_res.stderr)
+
     def test_blocks_win32_backslash_msys_and_utf8_stdin(self) -> None:
         from unittest import mock
 
