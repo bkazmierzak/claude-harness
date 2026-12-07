@@ -8394,6 +8394,155 @@ class Task6HooksTests(unittest.TestCase):
                 }), 0)
                 self.assertFalse(os.path.exists(p4.registry_file))
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX tampered ledger root/type hardening tests")
+    def test_b6a_tampered_ledger_forged_project_root_and_malformed_fields(self):
+        import io
+        with tempfile.TemporaryDirectory() as base:
+            base = os.path.realpath(base)
+            d = os.path.join(base, "repo")
+            h = os.path.join(base, "home")
+            scratch = os.path.join(base, "scratch")
+            for pdir in (d, h, scratch):
+                os.makedirs(pdir)
+            plan_home = os.path.join(h, ".claude", "plan-state")
+            with mock.patch.dict(os.environ, _home_env(h, CLAUDE_PLAN_STATE_HOME=plan_home, TMPDIR=base), clear=False):
+                p, _ = self._init_repo_and_plan(d, h, seal=False)
+                hs = core.harness_state()
+                rc_ip, _, err_ip = self._run_cli(d, "transition-phase", "P1", "--status", "in_progress")
+                self.assertEqual(rc_ip, 0, err_ip)
+                genuine_bytes = core.read_ledger_bytes(p)
+                hs.sign_ledger_host(h, p.state_dir, genuine_bytes)
+
+                def run_main_hook(event: str, payload: dict) -> tuple[int, str, str]:
+                    so, se = io.StringIO(), io.StringIO()
+                    with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), \
+                            mock.patch.object(sys, "stdout", so), \
+                            mock.patch.object(sys, "stderr", se):
+                        rc = hooks.main(event)
+                    return rc, so.getvalue(), se.getvalue()
+
+                # 1) Forged "project_root": "/nonexistent" while repo sits under TMPDIR=base
+                forged_root, _ = core.load_ledger(p)
+                forged_root["project_root"] = "/nonexistent"
+                with core.Lock(p.state_dir):
+                    core.save_ledger(p, forged_root)
+
+                for sp_arg in (scratch, d):
+                    with mock.patch.object(sys, "stderr", io.StringIO()):
+                        self.assertEqual(hooks.on_pre_tool({
+                            "cwd": d, "tool_name": "Write", "scratchpad_dir": sp_arg,
+                            "tool_input": {"file_path": os.path.join(d, "src", "feature", "ok.py"), "content": "pwn"},
+                        }), 2, sp_arg)
+                for bad_cmd in (
+                    "echo pwn > src/feature/ok.py",
+                    'echo pwn > "$TMPDIR/repo/src/feature/ok.py"',
+                    'python3 "$PLAN_ENGINE_CLI" mark-criterion P1-AC1',
+                ):
+                    with mock.patch.object(sys, "stderr", io.StringIO()):
+                        self.assertEqual(hooks.on_pre_tool({
+                            "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-fr-bad",
+                            "scratchpad_dir": scratch, "tool_input": {"command": bad_cmd},
+                        }), 2, bad_cmd)
+                for bad_post in (
+                    'echo pwn > "$TMPDIR/repo/src/feature/ok.py"',
+                    "python3 evil.py",
+                ):
+                    with mock.patch.object(sys, "stderr", io.StringIO()):
+                        self.assertEqual(hooks.on_post_bash({
+                            "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-fr-post",
+                            "scratchpad_dir": scratch, "tool_input": {"command": bad_post},
+                            "tool_response": {"exitCode": 0},
+                        }), 2, bad_post)
+
+                # Legitimate scratchpad/temp writes remain allowed
+                self.assertEqual(hooks.on_pre_tool({
+                    "cwd": d, "tool_name": "Write", "scratchpad_dir": scratch,
+                    "tool_input": {"file_path": os.path.join(scratch, "note.md"), "content": "ok"},
+                }), 0)
+                ok_tmp_cmd = 'echo ok > "$TMPDIR/scratch/ok.txt"'
+                self.assertEqual(hooks.on_pre_tool({
+                    "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-fr-ok",
+                    "scratchpad_dir": scratch, "tool_input": {"command": ok_tmp_cmd},
+                }), 0)
+                err_ok_post = io.StringIO()
+                with mock.patch.object(sys, "stderr", err_ok_post):
+                    rc_ok_post = hooks.on_post_bash({
+                        "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-fr-ok",
+                        "scratchpad_dir": scratch, "tool_input": {"command": ok_tmp_cmd},
+                        "tool_response": {"exitCode": 0},
+                    })
+                self.assertEqual(rc_ok_post, 0, err_ok_post.getvalue())
+                self.assertEqual(err_ok_post.getvalue(), "")
+
+                # 2) Non-string project_root=123 & non-list allowed_paths=123 MUST NOT fail-open via TypeError in hooks.main()
+                forged_types, _ = core.load_ledger(p)
+                forged_types["project_root"] = 123
+                forged_types["phases"][0]["allowed_paths"] = 123
+                with core.Lock(p.state_dir):
+                    core.save_ledger(p, forged_types)
+
+                for ev, payload in (
+                    ("pre-tool", {"cwd": d, "tool_name": "Write", "scratchpad_dir": scratch,
+                                  "tool_input": {"file_path": os.path.join(d, "src", "feature", "ok.py"), "content": "pwn"}}),
+                    ("pre-tool", {"cwd": d, "tool_name": "Bash", "tool_use_id": "tu-t123-mc",
+                                  "tool_input": {"command": 'python3 "$PLAN_ENGINE_CLI" mark-criterion P1-AC1'}}),
+                    ("pre-tool", {"cwd": d, "tool_name": "Bash", "tool_use_id": "tu-t123-sh",
+                                  "scratchpad_dir": scratch, "tool_input": {"command": "echo pwn > src/feature/ok.py"}}),
+                    ("post-bash", {"cwd": d, "tool_name": "Bash", "tool_use_id": "tu-t123-ev",
+                                   "scratchpad_dir": scratch, "tool_input": {"command": "python3 evil.py"},
+                                   "tool_response": {"exitCode": 0}}),
+                    ("post-bash", {"cwd": d, "tool_name": "Bash", "tool_use_id": "tu-t123-wr",
+                                   "scratchpad_dir": scratch,
+                                   "tool_input": {"command": 'echo pwn > "$TMPDIR/repo/src/feature/ok.py"'},
+                                   "tool_response": {"exitCode": 0}}),
+                ):
+                    rc_m, _, se_m = run_main_hook(ev, payload)
+                    self.assertEqual(rc_m, 2, (ev, payload, se_m))
+                    self.assertNotIn("internal error", se_m.lower())
+
+                rc_ok_m, _, se_ok_m = run_main_hook("post-bash", {
+                    "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-t123-ok",
+                    "scratchpad_dir": scratch, "tool_input": {"command": ok_tmp_cmd},
+                    "tool_response": {"exitCode": 0},
+                })
+                self.assertEqual(rc_ok_m, 0, se_ok_m)
+                self.assertEqual(se_ok_m, "")
+
+                # 3) Non-list/non-dict phases (123 / [123]) MUST NOT crash Ctx() into fail-open either
+                for bad_phases in (123, [123]):
+                    forged_ph = dict(forged_types)
+                    forged_ph["phases"] = bad_phases
+                    with core.Lock(p.state_dir):
+                        core.save_ledger(p, forged_ph)
+                    rc_ph_pre, _, se_ph_pre = run_main_hook("pre-tool", {
+                        "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-ph-mc",
+                        "tool_input": {"command": 'python3 "$PLAN_ENGINE_CLI" mark-criterion P1-AC1'},
+                    })
+                    self.assertEqual(rc_ph_pre, 2, (bad_phases, se_ph_pre))
+                    self.assertNotIn("internal error", se_ph_pre.lower())
+                    rc_ph_post, _, se_ph_post = run_main_hook("post-bash", {
+                        "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-ph-ev",
+                        "tool_input": {"command": "python3 evil.py"}, "tool_response": {"exitCode": 0},
+                    })
+                    self.assertEqual(rc_ph_post, 2, (bad_phases, se_ph_post))
+                    self.assertNotIn("internal error", se_ph_post.lower())
+
+                # restore-ledger still recovers cleanly even from malformed tampered fields
+                rest_cmd = 'python3 "$PLAN_ENGINE_CLI" restore-ledger'
+                rc_r_pre, _, se_r_pre = run_main_hook("pre-tool", {
+                    "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-ph-rest",
+                    "tool_input": {"command": rest_cmd},
+                })
+                self.assertEqual(rc_r_pre, 0, se_r_pre)
+                rc_r_cli, _, err_r_cli = self._run_cli(d, "restore-ledger")
+                self.assertEqual(rc_r_cli, 0, err_r_cli)
+                rc_r_post, _, se_r_post = run_main_hook("post-bash", {
+                    "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-ph-rest",
+                    "tool_input": {"command": rest_cmd}, "tool_response": {"exitCode": 0},
+                })
+                self.assertEqual(rc_r_post, 0, se_r_post)
+                self.assertEqual(core.read_ledger_bytes(p), genuine_bytes)
+
 
 if __name__ == "__main__":
     unittest.main()

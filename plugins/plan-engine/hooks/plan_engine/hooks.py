@@ -122,13 +122,31 @@ _CLAIM_SUFFIX_DISQUALIFY_RE = re.compile(
 )
 
 
+def _safe_active_phase(ledger: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(ledger, dict):
+        return None
+    phases = ledger.get("phases")
+    if not isinstance(phases, list) or not all(isinstance(p, dict) for p in phases):
+        return None
+    return active_phase(ledger)
+
+
+def _trusted_plan_root(ctx: "Ctx") -> str:
+    """Resolve canonical plan root, ignoring untrusted ledger fields when corrupt or tampered."""
+    if not (ctx.corrupt or ctx.tampered) and isinstance(ctx.ledger, dict):
+        raw_root = ctx.ledger.get("project_root")
+        if isinstance(raw_root, str) and raw_root:
+            return _canon(raw_root)
+    return _canon(ctx.proj.root)
+
+
 class Ctx:
     def __init__(self, proj: Project, ledger: Dict[str, Any], tampered: bool, corrupt: bool = False):
         self.proj = proj
         self.ledger = ledger
         self.tampered = tampered
         self.corrupt = corrupt
-        self.phase = None if corrupt else active_phase(ledger)
+        self.phase = None if corrupt else _safe_active_phase(ledger)
         self.reanchor = core.reanchor_state(proj)
 
 
@@ -857,10 +875,11 @@ def _issue_cli_ticket_if_eligible(
     raw_bytes = core.read_ledger_bytes(proj)
     pre_sha = hashlib.sha256(raw_bytes).hexdigest() if raw_bytes is not None else ""
     pre_verdicts = sum(1 for r in core.progress(proj) if r.get("type") == "verifier_verdict")
+    raw_phases = ctx.ledger.get("phases") if isinstance(ctx.ledger, dict) else None
     pre_completed = [
         p["id"]
-        for p in ((ctx.ledger or {}).get("phases") or [])
-        if isinstance(p, dict) and p.get("status") == "completed"
+        for p in (raw_phases if isinstance(raw_phases, list) else [])
+        if isinstance(p, dict) and isinstance(p.get("id"), str) and p.get("status") == "completed"
     ]
     ticket_id = _bash_ticket_id(data, cmd)
     try:
@@ -898,8 +917,14 @@ def on_pre_tool(data: Dict[str, Any]) -> int:
     cwd = _canon(data.get("cwd") or os.getcwd())
     proj = ctx.proj
     lock_msg = core.lockout_reason(proj)
-    plan_root = _canon(proj.root if ctx.corrupt else (ctx.ledger.get("project_root") or proj.root))
-    strict = (not ctx.corrupt) and bool(ctx.ledger.get("strict_scope_lock", True)) and ctx.phase is not None
+    trust_ledger = not (ctx.corrupt or ctx.tampered)
+    plan_root = _trusted_plan_root(ctx)
+    strict = (
+        trust_ledger
+        and isinstance(ctx.ledger, dict)
+        and bool(ctx.ledger.get("strict_scope_lock", True))
+        and ctx.phase is not None
+    )
     if tool == "Bash":
         cmd = ti.get("command") or ""
         if _matches_agent(agent, "phase-verifier"):
@@ -954,9 +979,10 @@ def on_pre_tool(data: Dict[str, Any]) -> int:
     target = guards.resolve(path, cwd)
     what = guards.protected_reason(target, proj.state_dir)
     if what:
+        raw_pid = ctx.ledger.get("plan_id") if isinstance(ctx.ledger, dict) else None
         plan_ref = (
-            f"plan {ctx.ledger['plan_id']}"
-            if (not ctx.corrupt and ctx.ledger.get("plan_id"))
+            f"plan {raw_pid}"
+            if (not ctx.corrupt and isinstance(raw_pid, str) and raw_pid)
             else f"plan state in {proj.state_dir}"
         )
         return block(ctx, "pre-tool", (
@@ -1066,7 +1092,7 @@ def _post_bash_verify_hmac(ctx: Ctx, data: Dict[str, Any]) -> Tuple[Optional[int
             if ctx.tampered and not ctx.corrupt:
                 from . import render
 
-                with contextlib.suppress(OSError):
+                with contextlib.suppress(OSError, ValueError, TypeError, KeyError, AttributeError):
                     render.write_checkpoint(ctx.proj, ctx.ledger, True)
             return (None, False)
 
@@ -1131,10 +1157,11 @@ def _post_bash_verify_hmac(ctx: Ctx, data: Dict[str, Any]) -> Tuple[Optional[int
                 )
             if led_after is not None:
                 pre_completed = set(ticket.get("pre_completed") or [])
+                raw_after_phases = led_after.get("phases") if isinstance(led_after, dict) else None
                 completed_after = [
                     p["id"]
-                    for p in (led_after.get("phases") or [])
-                    if isinstance(p, dict) and p.get("status") == "completed"
+                    for p in (raw_after_phases if isinstance(raw_after_phases, list) else [])
+                    if isinstance(p, dict) and isinstance(p.get("id"), str) and p.get("status") == "completed"
                 ]
                 check_pids = [pid for pid in completed_after if pid not in pre_completed]
                 if (
@@ -1178,7 +1205,7 @@ def _post_bash_verify_hmac(ctx: Ctx, data: Dict[str, Any]) -> Tuple[Optional[int
         from . import guards
 
         cwd = _canon(data.get("cwd") or os.getcwd())
-        plan_root = _canon((ctx.ledger or {}).get("project_root") or ctx.proj.root)
+        plan_root = _trusted_plan_root(ctx)
         subcmd, _ts, _tp = guards.ledger_cli_ticket_info(cmd, cwd, sdir, agent)
         if (
             _cli_only_in(cmd, subcmd, _TAMPER_READONLY_SUBS)
@@ -1258,7 +1285,7 @@ def on_post_bash(data: Dict[str, Any]) -> int:
             subcmds = _all_cli_subcmds(cmd)
             if subcmds and all(s in _PENDING_NON_REPO_SUBS for s in subcmds):
                 return 0
-    plan_root = _canon(ctx.ledger.get("project_root") or ctx.proj.root)
+    plan_root = _trusted_plan_root(ctx)
     allowed = ctx.phase.get("allowed_paths", [])
     from . import gitops, guards
 
