@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -35,7 +36,8 @@ HARDENING_FILENAME = ".claude-harness-hardening.json"
 HARDENING_PENDING_FILENAME = ".claude-harness-hardening.pending.json"
 LEGACY_MANIFEST_FILENAME = ".claude-harness-manifest.json"
 VOLATILE_HARDENING_KEYS = frozenset({"applied_at"})
-PURGE_DIRS = ("verify-state", "plan-state")
+PURGE_VERIFY_DIRS: tuple[str, ...] = ("verify-state",)
+PURGE_PLAN_DIRS: tuple[str, ...] = ("plan-state",)
 LEGACY_CLEANUP_PARENTS = frozenset({"hooks", "agents", "skills", "verification-kit"})
 _JSON_LOAD_ERRORS = (OSError, ValueError)
 _RUNTIME_ERRORS = (OSError, PermissionError)
@@ -1118,24 +1120,91 @@ def cmd_harden(
     }
 
 
+def _enumerate_plan_state_dirs(claude_dir: str) -> list[dict[str, Any]]:
+    projects_dir = Path(claude_dir) / "plan-state" / "projects"
+    out: list[dict[str, Any]] = []
+    if not projects_dir.is_dir() or projects_dir.is_symlink():
+        return out
+    for entry in sorted(projects_dir.iterdir(), key=lambda p: p.name):
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        ledger_path = entry / "plan-ledger.json"
+        active = ledger_path.is_file()
+        plan_id: str | None = None
+        if active:
+            data = _read_json_if_dict(str(ledger_path))
+            if isinstance(data, dict):
+                raw_id = data.get("plan_id")
+                if isinstance(raw_id, str) and raw_id:
+                    plan_id = raw_id
+        archive_dir = entry / "archive"
+        archive_count = 0
+        if archive_dir.is_dir() and not archive_dir.is_symlink():
+            with contextlib.suppress(OSError):
+                archive_count = sum(
+                    1
+                    for item in archive_dir.iterdir()
+                    if not item.name.startswith(".") and not item.is_symlink()
+                )
+        out.append(
+            {
+                "key": entry.name,
+                "plan_id": plan_id,
+                "active": active,
+                "archive_count": archive_count,
+            }
+        )
+    return out
+
+
+def _format_plan_state_lines(claude_dir: str, entries: list[dict[str, Any]]) -> list[str]:
+    plan_root = os.path.join(claude_dir, "plan-state")
+    if not entries:
+        return [f"Plan-state directory ({plan_root}) contains non-empty data."]
+    lines = [f"Discovered plan-state entries under {plan_root}:"]
+    for ent in entries:
+        pid = ent.get("plan_id") or "(unknown)"
+        lines.append(
+            f"  - key={ent.get('key')} plan_id={pid} active={ent.get('active')} "
+            f"archives={ent.get('archive_count', 0)}"
+        )
+    return lines
+
+
+def _is_nonempty_plan_state(target: str, entries: list[dict[str, Any]]) -> bool:
+    if not os.path.lexists(target):
+        return False
+    if os.path.islink(target) or not os.path.isdir(target):
+        return True
+    if entries:
+        return True
+    for dirpath, dirnames, filenames in os.walk(target, followlinks=False):
+        if filenames:
+            return True
+        for dname in dirnames:
+            if os.path.islink(os.path.join(dirpath, dname)):
+                return True
+    return False
+
+
 def cmd_unharden(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     claude_dir = _resolve_claude_dir_arg(args.claude_dir)
     hardening_path = os.path.join(claude_dir, HARDENING_FILENAME)
     pending_path = os.path.join(claude_dir, HARDENING_PENDING_FILENAME)
-    reconciled_record = _reconcile_pending_hardening(claude_dir, mutate=not args.dry_run)
+    reconciled_record = _reconcile_pending_hardening(claude_dir, mutate=False)
     if reconciled_record is not None:
         record: dict[str, Any] | None = reconciled_record
     else:
         record, _ = _load_hardening_record(hardening_path, allow_corrupt=bool(args.force))
     settings_path = os.path.join(claude_dir, "settings.json")
     purge_state = bool(getattr(args, "purge_state", False) or getattr(args, "purge", False))
+    purge_plan_state = bool(getattr(args, "purge_plan_state", False))
+    yes_flag = bool(getattr(args, "yes", False))
     max_backups = getattr(args, "max_backups", 3)
     backup_ts = getattr(args, "backup_ts", None)
 
     settings_action = "unchanged"
-    removed_hardening_file = False
-    purged_paths: list[str] = []
-
+    stripped_settings: dict[str, Any] | None = None
     if record is not None and os.path.isfile(settings_path) and isinstance(record.get("owned_settings"), dict):
         try:
             live_settings = load_json_dict(settings_path, "settings.json", usage_on_error=False)
@@ -1149,18 +1218,49 @@ def cmd_unharden(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             )
             if stripped != live_settings:
                 settings_action = "stripped_owned"
-                if not args.dry_run:
-                    _backup_file(settings_path, max_backups=max_backups, backup_ts=backup_ts)
-                    atomic_write_text(
-                        settings_path,
-                        json.dumps(stripped, indent=2, ensure_ascii=False) + "\n",
-                        mode=0o600,
-                    )
+                stripped_settings = stripped
             elif not args.force:
                 forced = _strip_owned_layer(live_settings, record["owned_settings"], only_if_unchanged=False)
                 if forced != live_settings:
                     settings_action = "preserved_modified"
 
+    plan_state_entries = _enumerate_plan_state_dirs(claude_dir) if purge_plan_state else []
+    plan_targets = [
+        os.path.join(claude_dir, pdir)
+        for pdir in PURGE_PLAN_DIRS
+        if os.path.lexists(os.path.join(claude_dir, pdir))
+    ]
+    purged_plan_state = bool(purge_plan_state and plan_targets)
+
+    if (
+        purged_plan_state
+        and not args.dry_run
+        and not (yes_flag or args.force)
+        and any(_is_nonempty_plan_state(pt, plan_state_entries) for pt in plan_targets)
+    ):
+        if not sys.stdin.isatty():
+            raise RefusalError(
+                "refusing --purge-plan-state on non-interactive stdin without --yes or --force"
+            )
+        for line in _format_plan_state_lines(claude_dir, plan_state_entries):
+            sys.stderr.write(line + "\n")
+        sys.stderr.write("Delete plan-state/ permanently? [y/N] ")
+        sys.stderr.flush()
+        ans = sys.stdin.readline().strip().lower()
+        if ans not in ("y", "yes"):
+            raise RefusalError("aborted by user")
+
+    if not args.dry_run and reconciled_record is not None:
+        _reconcile_pending_hardening(claude_dir, mutate=True)
+    if not args.dry_run and stripped_settings is not None:
+        _backup_file(settings_path, max_backups=max_backups, backup_ts=backup_ts)
+        atomic_write_text(
+            settings_path,
+            json.dumps(stripped_settings, indent=2, ensure_ascii=False) + "\n",
+            mode=0o600,
+        )
+
+    removed_hardening_file = False
     if os.path.lexists(hardening_path) or (args.dry_run and reconciled_record is not None):
         removed_hardening_file = True
         if not args.dry_run:
@@ -1168,18 +1268,24 @@ def cmd_unharden(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     if not args.dry_run and os.path.lexists(pending_path):
         _unlink_path_if_exists(pending_path)
 
+    purged_paths: list[str] = []
     if purge_state:
-        for pdir in PURGE_DIRS:
+        for pdir in PURGE_VERIFY_DIRS:
             target = os.path.join(claude_dir, pdir)
             if os.path.lexists(target):
                 purged_paths.append(pdir)
                 if not args.dry_run:
-                    if os.path.isdir(target) and not os.path.islink(target):
-                        shutil.rmtree(target)
-                    else:
-                        os.unlink(target)
+                    _unlink_path_if_exists(target)
 
-    status_str = "ok" if (record is not None or purged_paths or removed_hardening_file) else "not_hardened"
+    if purged_plan_state and not args.dry_run:
+        for target in plan_targets:
+            _unlink_path_if_exists(target)
+
+    status_str = (
+        "ok"
+        if (record is not None or purged_paths or purged_plan_state or removed_hardening_file)
+        else "not_hardened"
+    )
     return 0, {
         "status": status_str,
         "action": "unharden",
@@ -1188,6 +1294,8 @@ def cmd_unharden(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "settings_action": settings_action,
         "removed_hardening_file": removed_hardening_file,
         "purged_paths": purged_paths,
+        "purged_plan_state": purged_plan_state,
+        "plan_state_entries": plan_state_entries,
     }
 
 
@@ -1498,7 +1606,7 @@ def cmd_migrate(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             except UsageError:
                 continue
             top = safe_rel.split("/")[0]
-            if top in PURGE_DIRS:
+            if top in PURGE_VERIFY_DIRS or top in PURGE_PLAN_DIRS:
                 continue
             target = os.path.join(claude_dir, safe_rel)
             if not os.path.lexists(target):
@@ -1792,9 +1900,315 @@ def cmd_check(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     return (1 if has_drift else 0), payload
 
 
+def _project_key(root: str) -> str:
+    key_str = _harness_platform.path_key_str(root)
+    base_src = root.replace("\\", "/").rstrip("/")
+    base = re.sub(r"[^A-Za-z0-9._-]", "-", os.path.basename(base_src) or "root")[:40]
+    digest = hashlib.sha256(key_str.encode("utf-8", "surrogateescape")).hexdigest()[:10]
+    return f"{base}-{digest}"
+
+
+def _resolve_git_root(path_canon: str) -> str:
+    if os.path.isdir(path_canon):
+        try:
+            out = subprocess.run(
+                ["git", "-C", path_canon, "rev-parse", "--show-toplevel"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+                **_harness_platform.UTF8_SUBPROCESS_KWARGS,
+            )
+            if out.returncode == 0 and out.stdout.strip():
+                return _harness_platform.canonical_path(out.stdout.strip())
+        except (OSError, subprocess.SubprocessError):
+            pass
+    cur = path_canon
+    while True:
+        if os.path.lexists(os.path.join(cur, ".git")):
+            return cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return path_canon
+        cur = parent
+
+
+def _resolve_reseal_target(target_arg: str, claude_dir: str) -> str:
+    if not isinstance(target_arg, str) or not target_arg.strip():
+        raise UsageError("reseal-plan target cannot be empty")
+    expanded = os.path.expanduser(target_arg)
+    if _harness_platform.is_windows():
+        expanded = _harness_platform.msys_to_win_path(expanded, force_win32=True)
+    cand = Path(expanded)
+    if cand.name == "plan-ledger.json":
+        if not cand.is_file():
+            raise UsageError(f"plan-ledger.json not found: {target_arg}")
+        return _harness_platform.canonical_path(str(cand.parent))
+    if not cand.exists():
+        raise UsageError(f"target path does not exist: {target_arg}")
+    if cand.is_file():
+        raise UsageError(f"target file must be plan-ledger.json, got: {target_arg}")
+    if cand.is_dir() and (cand / "plan-ledger.json").is_file():
+        return _harness_platform.canonical_path(str(cand))
+
+    cand_canon = _harness_platform.canonical_path(expanded)
+    root = _resolve_git_root(cand_canon)
+    key = _project_key(root)
+    state_dir = Path(claude_dir) / "plan-state" / "projects" / key
+    ledger_path = state_dir / "plan-ledger.json"
+    if not ledger_path.is_file():
+        raise UsageError(
+            f"no plan-ledger.json found for target {target_arg!r} (checked {ledger_path})"
+        )
+    return _harness_platform.canonical_path(str(state_dir))
+
+
+def _find_plan_engine_hooks_dir(claude_dir: str, harness_dir: str) -> str | None:
+    local_hooks = Path(harness_dir) / "plugins" / "plan-engine" / "hooks"
+    if (local_hooks / "plan_engine" / "render.py").is_file():
+        return str(local_hooks)
+    inst_path = Path(claude_dir) / "plugins" / "installed_plugins.json"
+    data = _read_json_if_dict(str(inst_path))
+    if isinstance(data, dict):
+        raw_plugins = data.get("plugins") if isinstance(data.get("plugins"), dict) else data
+        if isinstance(raw_plugins, dict):
+            for key in ("plan-engine@claude-harness", "plan-engine"):
+                val = raw_plugins.get(key)
+                entries = val if isinstance(val, list) else ([val] if isinstance(val, dict) else [])
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    ip = entry.get("installPath")
+                    if not isinstance(ip, str) or not ip:
+                        continue
+                    ip_norm = ip.replace("\\", "/")
+                    if ip_norm == "~" or ip_norm.startswith("~/"):
+                        ip_norm = _harness_platform.resolve_home() + ip_norm[1:]
+                    elif _harness_platform.is_windows():
+                        ip_norm = _harness_platform.msys_to_win_path(ip_norm)
+                    cand = Path(ip_norm) / "hooks"
+                    if (cand / "plan_engine" / "render.py").is_file():
+                        return str(cand)
+    return None
+
+
+def _refresh_reconcile_checkpoint(
+    state_dir: str,
+    claude_dir: str,
+    harness_dir: str,
+    project_root: str,
+) -> bool:
+    cp_path = Path(state_dir) / "reconcile-checkpoint.md"
+    if not cp_path.is_file() or cp_path.is_symlink():
+        return False
+
+    hooks_dir = _find_plan_engine_hooks_dir(claude_dir, harness_dir)
+    if hooks_dir is not None:
+        import importlib
+
+        added_path = False
+        old_cdir = os.environ.get("CLAUDE_DIR")
+        old_plan_home = os.environ.get("CLAUDE_PLAN_STATE_HOME")
+        try:
+            os.environ["CLAUDE_DIR"] = claude_dir
+            os.environ["CLAUDE_PLAN_STATE_HOME"] = str(Path(claude_dir) / "plan-state")
+            if hooks_dir not in sys.path:
+                sys.path.insert(0, hooks_dir)
+                added_path = True
+            plan_core = importlib.import_module("plan_engine.core")
+            plan_render = importlib.import_module("plan_engine.render")
+            ledger = plan_core.read_json(os.path.join(state_dir, plan_core.LEDGER))
+            if isinstance(ledger, dict):
+                proj = plan_core.Project.__new__(plan_core.Project)
+                proj.root = project_root or state_dir
+                proj.cwd = proj.root
+                proj.is_git = bool(project_root and os.path.lexists(os.path.join(project_root, ".git")))
+                proj.key = os.path.basename(state_dir)
+                proj.state_dir = state_dir
+                proj.shipped_state = None
+                plan_render.write_checkpoint(proj, ledger, tampered=False)
+                return True
+        except (
+            ImportError,
+            OSError,
+            KeyError,
+            TypeError,
+            ValueError,
+            AttributeError,
+            subprocess.SubprocessError,
+        ):
+            pass
+        finally:
+            if added_path and hooks_dir in sys.path:
+                sys.path.remove(hooks_dir)
+            if old_cdir is None:
+                os.environ.pop("CLAUDE_DIR", None)
+            else:
+                os.environ["CLAUDE_DIR"] = old_cdir
+            if old_plan_home is None:
+                os.environ.pop("CLAUDE_PLAN_STATE_HOME", None)
+            else:
+                os.environ["CLAUDE_PLAN_STATE_HOME"] = old_plan_home
+
+    try:
+        orig_text = cp_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    tamper_markers = (
+        "!! LEDGER TAMPER DETECTED",
+        "plan-ledger.json was modified outside ledger-cli.py",
+        "No trusted restore snapshot exists",
+    )
+    if not any(marker in orig_text for marker in tamper_markers):
+        return False
+    cleaned: list[str] = []
+    for line in orig_text.splitlines():
+        if "!! LEDGER TAMPER DETECTED" in line:
+            continue
+        if (
+            "plan-ledger.json was modified outside ledger-cli.py" in line
+            or "No trusted restore snapshot exists" in line
+        ):
+            cleaned.append("Plan resealed via claude-harness reseal-plan.")
+        else:
+            cleaned.append(line)
+    atomic_write_text(str(cp_path), "\n".join(cleaned).rstrip("\n") + "\n", mode=0o644)
+    return True
+
+
+def _format_reseal_inspection(res: dict[str, Any], diff_text: str) -> list[str]:
+    summary = res.get("summary") or {}
+    plan_id = summary.get("plan_id") or "(unknown)"
+    active_phase = summary.get("active_phase_id")
+    lines = [
+        f"Plan: {plan_id} (active_phase={active_phase})",
+        f"Project: {res.get('project_root') or '(unknown)'}",
+        f"State dir: {res.get('state_dir')}",
+        f"Ledger: {res.get('ledger_path')}",
+        (
+            f"ADRs: {summary.get('adr_count', 0)} | "
+            f"Preserved verdicts: {res.get('preserved_verdicts', 0)} | "
+            f"Preserved gate passes: {res.get('preserved_gate_passes', 0)}"
+        ),
+    ]
+    if res.get("has_previous_snapshot"):
+        if diff_text:
+            lines.append("Changes since last host-sealed snapshot:")
+            lines.extend(diff_text.splitlines())
+        else:
+            lines.append("No byte changes since last host-sealed snapshot (re-signing metadata/key).")
+            lines.append("Phases:")
+            for ph in summary.get("phases") or []:
+                lines.append(
+                    f"  - {ph.get('id')}: status={ph.get('status')} "
+                    f"criteria={ph.get('passed')}/{ph.get('total')}"
+                )
+    else:
+        lines.append("No previous host-sealed snapshot found; current ledger summary:")
+        lines.append("Phases:")
+        for ph in summary.get("phases") or []:
+            lines.append(
+                f"  - {ph.get('id')}: status={ph.get('status')} "
+                f"criteria={ph.get('passed')}/{ph.get('total')}"
+            )
+    return lines
+
+
+def cmd_reseal_plan(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    claude_dir = _resolve_claude_dir_arg(args.claude_dir)
+    harness_dir = os.path.abspath(os.path.expanduser(args.harness_dir))
+    home = str(Path(claude_dir).parent)
+    target_arg = getattr(args, "target", ".") or "."
+    state_dir = _resolve_reseal_target(target_arg, claude_dir)
+
+    try:
+        preview = _harness_state.reseal_single_plan(
+            home, state_dir, claude_dir=claude_dir, dry_run=True
+        )
+    except (PermissionError, ValueError) as exc:
+        raise RefusalError(str(exc)) from exc
+
+    diff_text = ""
+    if preview.get("has_previous_snapshot") and preview.get("previous_text") is not None:
+        diff_lines = list(
+            difflib.unified_diff(
+                str(preview["previous_text"]).splitlines(),
+                str(preview["current_text"]).splitlines(),
+                fromfile="sealed/plan-ledger.json",
+                tofile="current/plan-ledger.json",
+                lineterm="",
+            )
+        )
+        diff_text = "\n".join(diff_lines)
+
+    def _build_payload(
+        res: dict[str, Any],
+        *,
+        dry_run: bool,
+        checkpoint_refreshed: bool,
+    ) -> dict[str, Any]:
+        return {
+            "status": res["status"],
+            "action": "reseal-plan",
+            "dry_run": dry_run,
+            "claude_dir": claude_dir,
+            "plan_state": res["plan_state"],
+            "state_dir": res["state_dir"],
+            "project_root": res["project_root"],
+            "ledger_path": res["ledger_path"],
+            "has_previous_snapshot": res["has_previous_snapshot"],
+            "diff": diff_text,
+            "summary": res["summary"],
+            "preserved_verdicts": res["preserved_verdicts"],
+            "preserved_gate_passes": res["preserved_gate_passes"],
+            "checkpoint_refreshed": checkpoint_refreshed,
+        }
+
+    if preview["status"] == "already_sealed":
+        return 0, _build_payload(preview, dry_run=bool(args.dry_run), checkpoint_refreshed=False)
+
+    if args.dry_run:
+        return 0, _build_payload(preview, dry_run=True, checkpoint_refreshed=False)
+
+    if not getattr(args, "yes", False):
+        if not sys.stdin.isatty():
+            raise RefusalError(
+                "refusing reseal-plan on non-interactive stdin without --yes; "
+                "inspect with --dry-run and pass --yes to confirm"
+            )
+        for line in _format_reseal_inspection(preview, diff_text):
+            sys.stderr.write(line + "\n")
+        sys.stderr.write("Reseal this plan? [y/N] ")
+        sys.stderr.flush()
+        ans = sys.stdin.readline().strip().lower()
+        if ans not in ("y", "yes"):
+            raise RefusalError("aborted by user")
+
+    try:
+        final_res = _harness_state.reseal_single_plan(
+            home, state_dir, claude_dir=claude_dir, dry_run=False
+        )
+    except (PermissionError, ValueError) as exc:
+        raise RefusalError(str(exc)) from exc
+
+    checkpoint_refreshed = _refresh_reconcile_checkpoint(
+        final_res["state_dir"],
+        claude_dir,
+        harness_dir,
+        final_res["project_root"],
+    )
+    return 0, _build_payload(
+        final_res,
+        dry_run=False,
+        checkpoint_refreshed=checkpoint_refreshed,
+    )
+
+
 def cmd_status(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     win32 = _harness_platform.is_windows()
     claude_dir = _resolve_claude_dir_arg(args.claude_dir)
+    home = str(Path(claude_dir).parent)
     hardening_path = os.path.join(claude_dir, HARDENING_FILENAME)
     reconciled_record = _reconcile_pending_hardening(claude_dir, mutate=False)
     record = reconciled_record if reconciled_record is not None else _read_json_if_dict(hardening_path)
@@ -1803,7 +2217,22 @@ def cmd_status(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     key_info = _hmac_key_info(claude_dir)
     plugins = _collect_installed_plugins(claude_dir)
     legacy_findings = _harness_state.detect_legacy_v2(claude_dir)
-    unresealed_plans = _collect_unresealed_plans(claude_dir)
+    audited = _harness_state.audit_sealed_plans(home, claude_dir=claude_dir)
+    unresealed_plans = [
+        {
+            "plan_state": item["plan_state"],
+            "project_root": item["project_root"],
+            "state_dir": item["state_dir"],
+            "ledger_path": item["ledger_path"],
+        }
+        for item in audited
+        if item.get("issue") == "needs_reseal"
+    ]
+    tampered_plans = [
+        item
+        for item in audited
+        if item.get("issue") in ("hmac_mismatch", "missing_ledger", "corrupt_ledger", "corrupt_state")
+    ]
 
     return 0, {
         "status": "ok",
@@ -1820,6 +2249,7 @@ def cmd_status(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "plugins": plugins,
         "legacy_findings": legacy_findings,
         "unresealed_plans": unresealed_plans,
+        "tampered_plans": tampered_plans,
         "settings_exists": os.path.isfile(os.path.join(claude_dir, "settings.json")),
     }
 
@@ -1871,9 +2301,31 @@ def _format_human(payload: dict[str, Any]) -> str:
         prefix = "[dry-run] " if payload.get("dry_run") else ""
         if payload.get("status") == "not_hardened":
             return f"{prefix}host is not hardened ({payload.get('claude_dir')})"
-        return (
+        lines = [
             f"{prefix}unhardened {payload.get('claude_dir')}: "
             f"settings={payload.get('settings_action')}, purged={payload.get('purged_paths')}"
+        ]
+        if payload.get("purged_plan_state"):
+            entries = payload.get("plan_state_entries") or []
+            lines.append(f"{prefix}purged_plan_state: True (plans={len(entries)})")
+            if payload.get("dry_run") and entries:
+                lines.extend(_format_plan_state_lines(str(payload.get("claude_dir") or ""), entries))
+        return "\n".join(lines)
+    if action == "reseal-plan":
+        status_val = payload.get("status")
+        plan_id = (payload.get("summary") or {}).get("plan_id") or "(unknown)"
+        ledger_path = payload.get("ledger_path")
+        if status_val == "already_sealed":
+            return f"already sealed: {plan_id} ({ledger_path})"
+        if status_val == "would_reseal":
+            lines = [f"[dry-run] would reseal: {plan_id} ({ledger_path})"]
+            lines.extend(_format_reseal_inspection(payload, payload.get("diff") or ""))
+            return "\n".join(lines)
+        return (
+            f"resealed: {plan_id} ({ledger_path})\n"
+            f"preserved: verdicts={payload.get('preserved_verdicts', 0)}, "
+            f"gate_passes={payload.get('preserved_gate_passes', 0)}, "
+            f"checkpoint_refreshed={payload.get('checkpoint_refreshed', False)}"
         )
     if action == "migrate":
         prefix = "[dry-run] " if payload.get("dry_run") else ""
@@ -1918,6 +2370,18 @@ def _format_human(payload: dict[str, Any]) -> str:
             lines.append("unresealed_plans:")
             for up in payload["unresealed_plans"]:
                 lines.append(f"  - {up.get('ledger_path') or up.get('plan_state')}")
+        if payload.get("tampered_plans"):
+            lines.append("tampered_plans:")
+            for tp in payload["tampered_plans"]:
+                issue = tp.get("issue") or "unknown"
+                target = tp.get("project_root") or tp.get("state_dir") or ""
+                loc = tp.get("ledger_path") or tp.get("plan_state")
+                if target:
+                    lines.append(
+                        f'  - [{issue}] {loc} (recover: claude-harness reseal-plan "{target}")'
+                    )
+                else:
+                    lines.append(f"  - [{issue}] {loc}")
         return "\n".join(lines)
     return json.dumps(payload, indent=2)
 
@@ -1963,8 +2427,37 @@ def build_parser() -> argparse.ArgumentParser:
                 "--purge",
                 dest="purge_state",
                 action="store_true",
-                help="Remove verify-state/ and plan-state/ on unharden",
+                help="Remove disposable verify-state/ on unharden (preserves plan-state/)",
             )
+            sp.add_argument(
+                "--purge-plan-state",
+                dest="purge_plan_state",
+                action="store_true",
+                help="Permanently remove plan-state/ on unharden (requires confirmation or --yes/--force)",
+            )
+            sp.add_argument(
+                "-y",
+                "--yes",
+                action="store_true",
+                help="Skip interactive confirmation for --purge-plan-state",
+            )
+    sp_reseal = sub.add_parser("reseal-plan")
+    sp_reseal.add_argument(
+        "target",
+        nargs="?",
+        default=".",
+        help="Project root/subdir, plan-state directory, or plan-ledger.json path (default: .)",
+    )
+    sp_reseal.add_argument("--claude-dir", default=None, help="Target .claude directory")
+    sp_reseal.add_argument("--harness-dir", default=default_harness, help="Path to claude-harness root")
+    sp_reseal.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="Confirm reseal without interactive prompt",
+    )
+    sp_reseal.add_argument("--dry-run", action="store_true", help="Preview diff/summary without writing")
+    sp_reseal.add_argument("--json", action="store_true", help="Emit machine-readable JSON on stdout")
     return parser
 
 
@@ -1991,6 +2484,8 @@ def main(argv: list[str] | None = None) -> int:
             rc, payload = cmd_check(args)
         elif args.command == "status":
             rc, payload = cmd_status(args)
+        elif args.command == "reseal-plan":
+            rc, payload = cmd_reseal_plan(args)
         else:
             raise UsageError(f"unknown subcommand: {args.command}")
     except UsageError as exc:

@@ -15,15 +15,16 @@ usage() {
 Usage: claude-harness <subcommand> [options]
 
 Subcommands:
-  harden [options]            Merge host hardening profile into $CLAUDE_DIR/settings.json and seal hmac.key
-  unharden [options]          Remove only harness-owned hardening entries from $CLAUDE_DIR/settings.json
-  migrate [options]           Cleanly remove legacy v0.1.0/v0.2.0 artifacts while preserving user state
-  init-repo [dir] [options]   Install Tier-1 verification-kit into a Python/uv git repo
-  status [--json]             Show hardening state, hmac.key, installed plugins, legacy findings, unresealed plans
-  check [options]             Read-only semantic drift check against $CLAUDE_DIR (refuses legacy v0.2.0)
-  uninstall [options]         Unharden host, remove CLI & share dir, and print plugin uninstall commands
-  --help, -h                  Show this help message
-  --version, -V               Print version
+  harden [options]               Merge host hardening profile into $CLAUDE_DIR/settings.json and seal hmac.key
+  unharden [options]             Remove only harness-owned hardening entries from $CLAUDE_DIR/settings.json
+  migrate [options]              Cleanly remove legacy v0.1.0/v0.2.0 artifacts while preserving user state
+  init-repo [dir] [options]      Install Tier-1 verification-kit into a Python/uv git repo
+  reseal-plan [target] [options] Inspect and re-sign a single plan ledger with active hmac.key
+  status [--json]                Show hardening state, hmac.key, installed plugins, legacy findings, plan state
+  check [options]                Read-only semantic drift check against $CLAUDE_DIR (refuses legacy v0.2.0)
+  uninstall [options]            Unharden host, remove CLI & share dir, and print plugin uninstall commands
+  --help, -h                     Show this help message
+  --version, -V                  Print version
 
 Options (harden):
   --base <file>               Merge user settings.base.json beneath hardening profile
@@ -35,9 +36,16 @@ Options (harden):
   --json                      Emit machine-readable JSON output
 
 Options (unharden, uninstall):
-  --purge-state               Also remove verify-state/ and plan-state/
+  --purge-state               Also remove disposable verify-state/ (preserves plan-state/)
+  --purge-plan-state          Also permanently delete plan-state/ (lists plans & requires confirmation)
+  --yes                       Skip interactive confirmation for --purge-plan-state
   --dry-run                   Preview removals without modifying disk
-  --force                     Force removal of modified entries / invalid JSON
+  --force                     Force removal of modified entries / invalid JSON / plan-state/
+  --json                      Emit machine-readable JSON output
+
+Options (reseal-plan):
+  --yes                       Skip interactive [y/N] confirmation (required on non-TTY)
+  --dry-run                   Preview diff or summary without modifying disk
   --json                      Emit machine-readable JSON output
 
 Options (migrate):
@@ -339,10 +347,12 @@ run_harden() {
 }
 
 run_unharden() {
-  local purge_state=0 dry_run=0 force=0 json_mode=0
+  local purge_state=0 purge_plan_state=0 yes_flag=0 dry_run=0 force=0 json_mode=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --purge-state | --purge) purge_state=1; shift ;;
+      --purge-plan-state) purge_plan_state=1; shift ;;
+      -y | --yes) yes_flag=1; shift ;;
       --dry-run) dry_run=1; shift ;;
       --force) force=1; shift ;;
       --json) json_mode=1; shift ;;
@@ -365,6 +375,8 @@ run_unharden() {
     --backup-ts "$ts"
   )
   [ "$purge_state" = 1 ] && args+=(--purge-state)
+  [ "$purge_plan_state" = 1 ] && args+=(--purge-plan-state)
+  [ "$yes_flag" = 1 ] && args+=(--yes)
   [ "$dry_run" = 1 ] && args+=(--dry-run)
   [ "$force" = 1 ] && args+=(--force)
   [ "$json_mode" = 1 ] && args+=(--json)
@@ -460,6 +472,44 @@ run_status() {
     --harness-dir "$HARNESS_DIR"
   )
   [ "$json_mode" = 1 ] && args+=(--json)
+
+  "${PYTHON_CMD[@]}" -X utf8 "$HARNESS_DIR/core/harden.py" "${args[@]}"
+}
+
+run_reseal_plan() {
+  local target="" has_target=0 yes_flag=0 dry_run=0 json_mode=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      -y | --yes) yes_flag=1; shift ;;
+      --dry-run) dry_run=1; shift ;;
+      --json) json_mode=1; shift ;;
+      -h | --help) usage; exit 0 ;;
+      -*) die "unknown option for reseal-plan: $1" ;;
+      *)
+        if [ "$has_target" = 1 ]; then
+          die "reseal-plan accepts at most one target argument"
+        fi
+        target=$1
+        has_target=1
+        shift ;;
+    esac
+  done
+
+  resolve_python
+  require_harness_dir
+  check_d7_guard
+
+  local args=(
+    reseal-plan
+    --claude-dir "$CLAUDE_DIR"
+    --harness-dir "$HARNESS_DIR"
+  )
+  [ "$yes_flag" = 1 ] && args+=(--yes)
+  [ "$dry_run" = 1 ] && args+=(--dry-run)
+  [ "$json_mode" = 1 ] && args+=(--json)
+  if [ "$has_target" = 1 ]; then
+    args+=("$target")
+  fi
 
   "${PYTHON_CMD[@]}" -X utf8 "$HARNESS_DIR/core/harden.py" "${args[@]}"
 }
@@ -590,10 +640,12 @@ run_init_repo() {
 }
 
 run_uninstall() {
-  local purge_state=0 dry_run=0 force=0 json_mode=0
+  local purge_state=0 purge_plan_state=0 yes_flag=0 dry_run=0 force=0 json_mode=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --purge-state | --purge) purge_state=1; shift ;;
+      --purge-plan-state) purge_plan_state=1; shift ;;
+      -y | --yes) yes_flag=1; shift ;;
       --dry-run) dry_run=1; shift ;;
       --force) force=1; shift ;;
       --json) json_mode=1; shift ;;
@@ -617,6 +669,8 @@ run_uninstall() {
     --json
   )
   [ "$purge_state" = 1 ] && unharden_args+=(--purge-state)
+  [ "$purge_plan_state" = 1 ] && unharden_args+=(--purge-plan-state)
+  [ "$yes_flag" = 1 ] && unharden_args+=(--yes)
   [ "$dry_run" = 1 ] && unharden_args+=(--dry-run)
   [ "$force" = 1 ] && unharden_args+=(--force)
 
@@ -703,6 +757,15 @@ if json_mode:
 else:
     prefix = "[dry-run] " if dry else ""
     print(f"{prefix}uninstalled claude-harness host hardening ({claude_dir})")
+    if unharden_data.get("purged_plan_state"):
+        entries = unharden_data.get("plan_state_entries") or []
+        print(f"{prefix}purged plan-state/ ({len(entries)} plan dir(s))")
+        if dry and entries:
+            for ent in entries:
+                print(
+                    f"  - key={ent.get('key')} plan_id={ent.get('plan_id') or '(unknown)'} "
+                    f"active={ent.get('active')} archives={ent.get('archive_count', 0)}"
+                )
     if payload["removed_bin"]:
         print(f"{prefix}removed CLI: {payload['removed_bin']}")
     if payload["removed_share"]:
@@ -741,6 +804,9 @@ case "$SUBCMD" in
     ;;
   init-repo)
     run_init_repo "$@"
+    ;;
+  reseal-plan)
+    run_reseal_plan "$@"
     ;;
   status)
     run_status "$@"
