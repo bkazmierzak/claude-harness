@@ -27,6 +27,57 @@ def out(obj: Any) -> None:
     print(json.dumps(obj, indent=2, ensure_ascii=False) if not isinstance(obj, str) else obj)
 
 
+def _unticketed_error_msg(subcmd: str, reason: str = "") -> str:
+    if reason:
+        return reason[len("ledger-cli: "):] if reason.startswith("ledger-cli: ") else reason
+    return (
+        f"refused mutating '{subcmd}' on sealed plan without a Claude session hook ticket. "
+        "Mutating ledger-cli.py commands must be run by Claude inside the session (never via '!' or Terminal) "
+        "so PreToolUse/PostToolUse hooks can sign the ledger. "
+        "If you need to re-sign an already-modified ledger from Terminal, run 'claude-harness reseal-plan'."
+    )
+
+
+def _require_cli_ticket(proj: Project, subcmd: str) -> str:
+    """Enforce Layer A (host verify-state) + Layer B (sandbox .sealed mirror) ticket check.
+
+    Returns Layer A status ('allow' or 'unreadable') so callers like cmd_restore know
+    whether host verify-state/hmac.key is readable in this process.
+    """
+    hs = core.harness_state()
+    status = "allow"
+    if hs is not None:
+        status, reason = hs.check_cli_mutation_ticket(core.home(), proj.state_dir, subcmd)
+        if status == "allow":
+            return status
+        if status == "refuse":
+            raise EngineError(_unticketed_error_msg(subcmd, reason))
+    if os.path.lexists(proj.path(core.SEALED_MARKER)):
+        if not core.has_live_pending_cli_ticket(proj, subcmd):
+            raise EngineError(_unticketed_error_msg(subcmd))
+    return status
+
+
+def _save_ledger_checked(proj: Project, ledger: Dict[str, Any], subcmd: str) -> None:
+    """Low-level ticket backstop before calling core.save_ledger from CLI commands."""
+    _require_cli_ticket(proj, subcmd)
+    core.save_ledger(proj, ledger)
+
+
+def _host_hmac_tampered(proj: Project, sec: Dict[str, Any]) -> bool:
+    """True when host verify-state is readable and sealed, and the ledger HMAC fails verification."""
+    if not (sec["sealed"] and sec["has_hmac_key"]):
+        return False
+    hs = core.harness_state()
+    raw_bytes = core.read_ledger_bytes(proj)
+    if hs is None or raw_bytes is None:
+        return True
+    try:
+        return not bool(hs.verify_ledger_hmac(core.home(), proj.state_dir, raw_bytes, seal_if_missing=False))
+    except OSError:
+        return True
+
+
 def load(args: argparse.Namespace, allow_tampered: bool = False) -> Tuple[Project, Dict[str, Any], bool]:
     proj = Project(args.cwd)
     ledger, tampered = core.load_ledger(proj)
@@ -37,8 +88,8 @@ def load(args: argparse.Namespace, allow_tampered: bool = False) -> Tuple[Projec
                               "re-run /plan-init")
         raise EngineError(f"no plan ledger for {proj.root} (state dir {proj.state_dir}); run /plan-init")
     if tampered and not allow_tampered:
-        raise EngineError("plan-ledger.json was modified outside ledger-cli.py; run "
-                          f"`{core.cli_cmd()} restore-ledger` first")
+        raise EngineError("plan-ledger.json was modified outside ledger-cli.py. "
+                          f"{core.tamper_recovery_hint(proj)[1]}")
     return proj, ledger, tampered
 
 
@@ -46,7 +97,8 @@ def fresh(proj: Project) -> Dict[str, Any]:
     """Reload the ledger under lock and refuse if it was tampered meanwhile."""
     ledger, tampered = core.load_ledger(proj)
     if ledger is None or tampered:
-        raise EngineError("ledger missing or modified outside ledger-cli.py; run restore-ledger")
+        raise EngineError("ledger missing or modified outside ledger-cli.py. "
+                          f"{core.tamper_recovery_hint(proj)[1]}")
     return ledger
 
 
@@ -89,6 +141,9 @@ def cmd_resolve_dir(args: argparse.Namespace) -> int:
 def cmd_status(args: argparse.Namespace) -> int:
     warn_shipped_state(Project(args.cwd))
     proj, ledger, tampered = load(args, allow_tampered=True)
+    sec = core.host_security_state(proj)
+    if not tampered and _host_hmac_tampered(proj, sec):
+        tampered = True
     for name in (core.PROGRESS_LOG, core.ADR_LOG, core.PROMPTS_LOG):
         bad = core.count_corrupt_jsonl(proj.path(name))
         if bad > 0:
@@ -115,14 +170,26 @@ def cmd_status(args: argparse.Namespace) -> int:
             core.register(proj)  # e.g. the registry entry was removed
         except OSError as exc:
             print(f"plan-engine: warning: could not refresh registry ({exc})", file=sys.stderr)
-    try:
-        text = render.write_checkpoint(proj, ledger, tampered, fp)
-    except OSError as exc:
-        print(f"plan-engine: warning: could not write checkpoint ({exc})", file=sys.stderr)
-        text = render.checkpoint(proj, ledger, tampered, fp)
+    sandbox_unverifiable = (not tampered) and bool(sec["hardened"]) and (not sec["has_hmac_key"])
+    preserved_cp: Optional[str] = None
+    if sandbox_unverifiable:
+        try:
+            with open(proj.path(core.CHECKPOINT), encoding="utf-8", errors="replace") as fh:
+                existing_cp = fh.read()
+            if "!! LEDGER TAMPER DETECTED" in existing_cp:
+                preserved_cp = existing_cp
+        except OSError:
+            preserved_cp = None
+    if preserved_cp is not None:
+        text = preserved_cp
+    else:
+        try:
+            text = render.write_checkpoint(proj, ledger, tampered, fp)
+        except OSError as exc:
+            print(f"plan-engine: warning: could not write checkpoint ({exc})", file=sys.stderr)
+            text = render.checkpoint(proj, ledger, tampered, fp)
     if args.json:
-        sec = core.host_security_state(proj)
-        out({
+        payload: Dict[str, Any] = {
             "plan_id": ledger["plan_id"], "active_phase_id": ledger.get("active_phase_id"),
             "tampered": tampered, "needs_reanchor": core.reanchor_state(proj) is not None,
             "hardened": sec["hardened"],
@@ -132,7 +199,10 @@ def cmd_status(args: argparse.Namespace) -> int:
             "phases": [{"id": p["id"], "status": p["status"], "task_id": p.get("task_id"),
                         "unpassed": [a["id"] for a in unpassed(p)],
                         "checkpoint_commit": p.get("checkpoint_commit")} for p in ledger["phases"]],
-        })
+        }
+        if sandbox_unverifiable:
+            payload["hmac_status"] = "sandbox_unverifiable"
+        out(payload)
     else:
         print(text)
     return 0
@@ -272,6 +342,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     if existing is not None:
         raise EngineError(f"a plan ({existing.get('plan_id')}) already exists for {proj.root}; "
                           "run `deactivate` first")
+    _require_cli_ticket(proj, "init")
     red = []
     for cmd in spec.get("baseline_regression_commands", []):
         res = gate.run_cmd(cmd, proj.root, float(spec.get("command_timeout_s", 900)))
@@ -294,7 +365,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         out(summary)
         return 0
     with Lock(proj.state_dir):
-        core.save_ledger(proj, ledger)
+        _save_ledger_checked(proj, ledger, "init")
         core.atomic_write_json(proj.path(core.META), {
             "canonical_root": proj.root, "project_key": proj.key, "created_at": core.now_iso(),
             "is_git": proj.is_git, "engine_version": ENGINE_VERSION,
@@ -336,27 +407,71 @@ def _abandon_auth(proj: Project, args: argparse.Namespace) -> str:
 
 
 def cmd_deactivate(args: argparse.Namespace) -> int:
-    proj, ledger, tampered = load(args, allow_tampered=True)
-    incomplete = [p["id"] for p in ledger["phases"] if p.get("status") != "completed"]
-    if incomplete and not args.abandon:
-        raise EngineError(f"phases {incomplete} are not completed; pass --abandon --reason '…' to archive anyway")
+    proj = Project(args.cwd)
+    _require_cli_ticket(proj, "deactivate")
+    sec = core.host_security_state(proj)
+    sealed = sec["sealed"] or os.path.lexists(proj.path(core.SEALED_MARKER))
+    ledger, tampered = core.load_ledger(proj)
+    corrupt = False
+    incomplete: List[str] = []
+    if ledger is None:
+        if tampered or sealed or os.path.exists(proj.registry_file):
+            corrupt = True
+            plan_id = "corrupt"
+        else:
+            raise EngineError(f"no plan ledger for {proj.root} (state dir {proj.state_dir}); run /plan-init")
+    else:
+        if _host_hmac_tampered(proj, sec):
+            tampered = True
+        raw_plan_id = ledger.get("plan_id")
+        raw_phases = ledger.get("phases")
+        if (
+            not isinstance(raw_plan_id, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", raw_plan_id)
+            or not isinstance(raw_phases, list)
+        ):
+            corrupt = True
+            plan_id = "corrupt"
+        else:
+            plan_id = raw_plan_id
+            for p in raw_phases:
+                if not isinstance(p, dict) or not isinstance(p.get("id"), str):
+                    corrupt = True
+                    incomplete = []
+                    break
+                if p.get("status") != "completed":
+                    incomplete.append(p["id"])
+    lock_msg = core.lockout_reason(proj)
+    if (incomplete or tampered or corrupt or lock_msg) and not args.abandon:
+        why = (
+            lock_msg
+            or ("plan ledger is corrupt or missing" if corrupt else None)
+            or ("plan-ledger.json failed integrity/HMAC verification" if tampered else None)
+            or f"phases {incomplete} are not completed"
+        )
+        raise EngineError(
+            f"{why}; pass --abandon --reason '…' with --prompt latest|<seq> or --adr <ADR-ID> "
+            "backed by AskUserQuestion to archive anyway"
+        )
     auth_ref = None
     if args.abandon:
-        if not args.reason:
+        if not args.reason or not args.reason.strip():
             raise EngineError("--abandon requires --reason")
         auth_ref = _abandon_auth(proj, args)
     stamp = core.now_iso().replace(":", "").replace("-", "")
-    archive = os.path.join(proj.state_dir, "archive", f"{ledger['plan_id']}-{stamp}")
+    archive = os.path.join(proj.state_dir, "archive", f"{plan_id}-{stamp}")
     with Lock(proj.state_dir):
         core.log(proj, "deactivated", abandoned=bool(args.abandon), reason=args.reason,
-                 authorization_ref=auth_ref, incomplete=incomplete, tampered=tampered)
+                 authorization_ref=auth_ref, incomplete=incomplete, tampered=tampered,
+                 corrupt=True if corrupt else None)
         os.makedirs(archive, exist_ok=True)
         for name in (core.LEDGER, core.ADR_LOG, core.PROGRESS_LOG, core.PROMPTS_LOG, core.CHECKPOINT,
-                     core.LAST_GOOD, core.DIGEST, core.META):
+                     core.LAST_GOOD, core.LAST_SEALED, core.DIGEST, core.META):
             src = proj.path(name)
-            if os.path.exists(src):
+            if os.path.lexists(src):
                 shutil.move(src, os.path.join(archive, name))
-        for name in (core.NEEDS_REANCHOR, core.GATE_RETRIES, core.ALLOW_DIRTY, core.LAST_REMINDER_STATE):
+        for name in (core.NEEDS_REANCHOR, core.GATE_RETRIES, core.ALLOW_DIRTY,
+                     core.LAST_REMINDER_STATE, core.PENDING_CLI_TICKETS, core.SEALED_MARKER):
             core.remove(proj.path(name))
         core.unregister(proj)
     out({"archived_to": archive, "hooks": "standing down for this project",
@@ -637,6 +752,7 @@ def _tier1_rejection_reason(ops: List[Dict[str, Any]], weak: List[str]) -> Optio
 
 
 def cmd_log_adr(args: argparse.Namespace) -> int:
+    _require_cli_ticket(Project(args.cwd), "log-adr")
     proj, ledger, _ = load(args)
     prompt_source: Optional[str] = None
     matched_entry: Optional[Dict[str, Any]] = None
@@ -730,7 +846,7 @@ def cmd_log_adr(args: argparse.Namespace) -> int:
             "requires_context_reset": bool(args.requires_context_reset), "patch_ops": ops,
         }
         if changes:
-            core.save_ledger(proj, new)
+            _save_ledger_checked(proj, new, "log-adr")
         core.append_jsonl(proj.path(core.ADR_LOG), record)
         core.log(proj, "adr_applied", adr_id=adr_id, changes=changes, disposition=args.disposition)
         if args.requires_context_reset:
@@ -753,6 +869,7 @@ def cmd_log_adr(args: argparse.Namespace) -> int:
 
 
 def cmd_mark_criterion(args: argparse.Namespace) -> int:
+    _require_cli_ticket(Project(args.cwd), "mark-criterion")
     proj, ledger, _ = load(args)
     phase, ac = find_criterion(ledger, args.criterion)
     if ac.get("retired_by"):
@@ -784,7 +901,7 @@ def cmd_mark_criterion(args: argparse.Namespace) -> int:
         target["passes"] = passes
         if evidence:
             target["evidence"] = evidence
-        core.save_ledger(proj, current)
+        _save_ledger_checked(proj, current, "mark-criterion")
         core.log(proj, "criterion_check", criterion=ac["id"], phase_id=phase["id"], passes=passes,
                  cmd=ac.get("verify_cmd"), exit=res["exit"] if res else None,
                  output_sha256=res["output_sha256"] if res else None, evidence=evidence)
@@ -895,6 +1012,9 @@ def _undo_rewritten_checkpoint(proj: Project, ledger: Dict[str, Any], phase: Dic
 
 
 def cmd_transition(args: argparse.Namespace) -> int:
+    _require_cli_ticket(Project(args.cwd), "transition-phase")
+    if getattr(args, "allow_in_scope_dirty", False) and args.status != "in_progress":
+        raise EngineError("--allow-in-scope-dirty may only be used with --status in_progress")
     proj, ledger, tampered = load(args)
     phase = require_phase(ledger, args.phase)
     target = args.status
@@ -928,6 +1048,7 @@ def cmd_transition(args: argparse.Namespace) -> int:
         ledger = fresh(proj)
         phase = require_phase(ledger, pid)
         status = phase.get("status")
+        adopted_dirty: Optional[List[str]] = None
         if target == "in_progress":
             if status == "completed":
                 raise EngineError(f"{pid} is already completed")
@@ -940,12 +1061,34 @@ def cmd_transition(args: argparse.Namespace) -> int:
             if not phase.get("base_commit") and not phase.get("started_at"):
                 if proj.is_git:
                     st = gitops.status(proj.root, True)
+                    if st.get("error"):
+                        raise EngineError(f"cannot inspect git working tree: {st['error']}")
                     if st["dirty"]:
-                        raise EngineError(f"working tree must be clean to start {pid} (dirty: {st['dirty'][:10]}); "
-                                          "ask the user to commit or stash unrelated work")
+                        from . import guards
+
+                        allowed = phase.get("allowed_paths", [])
+                        in_scope = [p for p in st["dirty"] if guards.path_allowed(p, allowed)]
+                        out_of_scope = [p for p in st["dirty"] if not guards.path_allowed(p, allowed)]
+                        if out_of_scope:
+                            raise EngineError(
+                                f"working tree has dirty paths outside {pid} allowed_paths {allowed} "
+                                f"({out_of_scope[:10]}); ask the user to commit or stash unrelated work "
+                                "(never running ledger-cli.py themselves)"
+                            )
+                        if not args.allow_in_scope_dirty:
+                            raise EngineError(
+                                f"working tree is dirty ({in_scope[:10]}), but all dirty paths are within "
+                                f"{pid} allowed_paths {allowed}; confirm with the user that this uncommitted "
+                                f"work belongs to {pid}, then re-run `{core.cli_cmd()} transition-phase {pid} "
+                                "--status in_progress --allow-in-scope-dirty` (otherwise ask the user to "
+                                "commit or stash it)"
+                            )
+                        adopted_dirty = sorted(in_scope)
                     if not st["head"]:
                         raise EngineError("repository has no commits; make an initial commit first")
                     phase["base_commit"] = st["head"]
+                    if adopted_dirty is not None:
+                        phase["adopted_dirty"] = adopted_dirty
                 phase["started_at"] = core.now_iso()
             phase["status"] = "in_progress"
             ledger["active_phase_id"] = pid
@@ -979,7 +1122,10 @@ def cmd_transition(args: argparse.Namespace) -> int:
                 raise EngineError("--status blocked requires --reason")
             phase["status"] = "blocked"
             phase["blocked_reason"] = args.reason
-        core.save_ledger(proj, ledger)
+        _save_ledger_checked(proj, ledger, "transition-phase")
+        if adopted_dirty is not None:
+            core.log(proj, "phase_started", phase_id=pid, base_commit=phase.get("base_commit"),
+                     adopted_dirty=adopted_dirty)
         core.log(proj, "phase_transition", phase_id=pid, from_status=status, to_status=target,
                  reason=args.reason, gate=gate_note, checkpoint_commit=phase.get("checkpoint_commit"))
         if ledger.get("active_phase_id") is None:
@@ -1023,12 +1169,13 @@ def cmd_ack(args: argparse.Namespace) -> int:
 
 
 def cmd_link_task(args: argparse.Namespace) -> int:
+    _require_cli_ticket(Project(args.cwd), "link-task")
     proj, _, _ = load(args)
     with Lock(proj.state_dir):
         ledger = fresh(proj)
         phase = require_phase(ledger, args.phase)
         phase["task_id"] = str(args.task_id)
-        core.save_ledger(proj, ledger)
+        _save_ledger_checked(proj, ledger, "link-task")
         core.log(proj, "task_linked", phase_id=phase["id"], task_id=str(args.task_id))
     render.write_checkpoint(proj, ledger)
     print(f"{phase['id']} -> task {args.task_id}")
@@ -1096,8 +1243,11 @@ def cmd_run_checks(args: argparse.Namespace) -> int:
 
 def cmd_restore(args: argparse.Namespace) -> int:
     proj = Project(args.cwd)
+    layer_a_status = _require_cli_ticket(proj, "restore-ledger")
+    if layer_a_status != "unreadable" and not core.can_restore_trusted(proj):
+        raise EngineError(core.tamper_recovery_hint(proj)[1])
     with Lock(proj.state_dir):
-        ledger = core.restore_last_good(proj)
+        ledger = core.restore_last_sealed(proj)
         core.log(proj, "ledger_restored")
     render.write_checkpoint(proj, ledger)
     print("Restored plan-ledger.json from the last ledger-cli write.")
@@ -1151,6 +1301,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--status", required=True,
                    choices=("in_progress", "awaiting_verification", "completed", "blocked"))
     s.add_argument("--reason")
+    s.add_argument("--allow-in-scope-dirty", action="store_true")
     s.set_defaults(fn=cmd_transition)
     s = sub.add_parser("deactivate", parents=[common])
     s.add_argument("--abandon", action="store_true")

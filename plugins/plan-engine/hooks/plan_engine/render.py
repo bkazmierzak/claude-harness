@@ -34,8 +34,11 @@ def next_step(proj: Project, ledger: Dict[str, Any], tampered: bool,
     if lock_msg:
         return lock_msg
     if tampered:
-        return (f"plan-ledger.json was modified outside ledger-cli.py. Run `{cli} restore-ledger`; "
-                "record intended changes with /plan-triage (log-adr).")
+        can_restore, hint = core.tamper_recovery_hint(proj)
+        if can_restore:
+            return (f"plan-ledger.json was modified outside ledger-cli.py. {hint} "
+                    "Record intended changes with /plan-triage (log-adr).")
+        return f"plan-ledger.json was modified outside ledger-cli.py. {hint}"
     if reanchor:
         return (f"Read {proj.path(core.CHECKPOINT)} in full, then run "
                 f"`{core.ack_cmd()} <REANCHOR-TOKEN from that file>` before editing code.")
@@ -240,7 +243,8 @@ def reminder(proj: Project, ledger: Dict[str, Any], tampered: bool) -> str:
     if lock_msg:
         lines.append(f"PLAN LOCKED: {lock_msg}")
     elif tampered:
-        lines.append(f"LEDGER TAMPERED: run `{core.cli_cmd()} restore-ledger` before anything else.")
+        _can_restore, hint = core.tamper_recovery_hint(proj)
+        lines.append(f"LEDGER TAMPERED: {hint}")
     if reanchor:
         lines.append(f"Re-anchor REQUIRED: read {proj.path(core.CHECKPOINT)} then "
                      f"`{core.ack_cmd()} <REANCHOR-TOKEN>`.")
@@ -266,7 +270,8 @@ def delta_reminder(
     elif sec["status"] == "degraded_drift":
         flag = " [LOCKED: claude-harness harden --rotate-key]"
     elif tampered:
-        flag = " [TAMPERED: restore-ledger]"
+        can_restore, _hint = core.tamper_recovery_hint(proj)
+        flag = " [TAMPERED: restore-ledger]" if can_restore else " [TAMPERED: claude-harness reseal-plan]"
     elif reanchor:
         flag = " [REANCHOR REQUIRED: ack-reanchor]"
     else:
