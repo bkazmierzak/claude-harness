@@ -930,6 +930,87 @@ class TestCanonicalHarnessState(unittest.TestCase):
                 ("unreadable", ""),
             )
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX Linux bwrap verify-state tmpfs check")
+    def test_check_cli_mutation_ticket_linux_bwrap_missing_verify_state(self) -> None:
+        # Unhardened + missing verify-state -> allow
+        self.assertEqual(
+            self.hs.check_cli_mutation_ticket(str(self.home), str(self.state_dir), "mark-criterion"),
+            ("allow", ""),
+        )
+
+        # Hardened settings.json + missing verify-state (simulating Linux bwrap --tmpfs) -> unreadable
+        _write_hardened_settings(self.cdir)
+        self.assertEqual(
+            self.hs.check_cli_mutation_ticket(str(self.home), str(self.state_dir), "mark-criterion"),
+            ("unreadable", ""),
+        )
+        self.assertEqual(
+            self.hs.check_cli_mutation_ticket(str(self.home), str(self.state_dir), "restore-ledger"),
+            ("unreadable", ""),
+        )
+
+        # Hardened settings.json + empty verify-state directory (exact bwrap --tmpfs shape) -> unreadable
+        vdir = self.hs.verify_state_dir(str(self.home))
+        vdir.mkdir(parents=True, exist_ok=True)
+        self.assertEqual(
+            self.hs.check_cli_mutation_ticket(str(self.home), str(self.state_dir), "restore-ledger"),
+            ("unreadable", ""),
+        )
+
+        # Windows does not use bwrap tmpfs -> missing plan-<key>.json returns allow
+        with mock.patch.object(sys, "platform", "win32"):
+            self.assertEqual(
+                self.hs.check_cli_mutation_ticket(str(self.home), str(self.state_dir), "mark-criterion"),
+                ("allow", ""),
+            )
+
+        # On hardened host with hmac.key present and no plan-<key>.json -> allow
+        self.hs.mint_hmac_key(str(self.home))
+        self.assertEqual(
+            self.hs.check_cli_mutation_ticket(str(self.home), str(self.state_dir), "mark-criterion"),
+            ("allow", ""),
+        )
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX revoke_cli_ticket")
+    def test_revoke_cli_ticket_pops_target_prunes_expired_and_preserves_siblings(self) -> None:
+        # Missing plan-<key>.json -> False without creating file
+        pstate = self.hs._plan_state_path(str(self.home), str(self.state_dir))
+        self.assertFalse(self.hs.revoke_cli_ticket(str(self.home), str(self.state_dir), "t-missing"))
+        self.assertFalse(pstate.exists())
+
+        _write_hardened_settings(self.cdir)
+        self.hs.mint_hmac_key(str(self.home))
+        raw = b'{"plan_id":"p1","phases":[]}\n'
+        (self.state_dir / "plan-ledger.json").write_bytes(raw)
+        self.hs.sign_ledger_host(str(self.home), str(self.state_dir), raw)
+        pre_sha = hashlib.sha256(raw).hexdigest()
+
+        self.hs.issue_cli_ticket(str(self.home), str(self.state_dir), "t-1", "restore-ledger", pre_sha)
+        self.hs.issue_cli_ticket(str(self.home), str(self.state_dir), "t-2", "mark-criterion", pre_sha)
+        state = json.loads(pstate.read_text(encoding="utf-8"))
+        state["tickets"]["t-old"] = {
+            "subcmd": "deactivate",
+            "pre_sha256": pre_sha,
+            "issued_at": time.time() - self.hs.TICKET_TTL_S - 10,
+        }
+        self.hs._atomic_write_json(pstate, state)
+
+        # Revoking t-1 returns True, prunes t-old, and preserves t-2
+        self.assertTrue(self.hs.revoke_cli_ticket(str(self.home), str(self.state_dir), "t-1"))
+        self.assertIsNone(self.hs.get_ticket(str(self.home), str(self.state_dir), "t-1"))
+        self.assertIsNotNone(self.hs.get_ticket(str(self.home), str(self.state_dir), "t-2"))
+        self.assertNotIn("t-old", json.loads(pstate.read_text(encoding="utf-8"))["tickets"])
+        self.assertEqual(
+            self.hs.check_cli_mutation_ticket(str(self.home), str(self.state_dir), "restore-ledger")[0],
+            "refuse",
+        )
+        self.assertEqual(
+            self.hs.check_cli_mutation_ticket(str(self.home), str(self.state_dir), "mark-criterion"),
+            ("allow", ""),
+        )
+        # Second revoke returns False
+        self.assertFalse(self.hs.revoke_cli_ticket(str(self.home), str(self.state_dir), "t-1"))
+
     @unittest.skipIf(sys.platform == "win32", "POSIX can_restore_trusted precedence")
     def test_can_restore_trusted_three_tier_precedence_and_fail_closed(self) -> None:
         _write_hardened_settings(self.cdir)
@@ -1056,9 +1137,28 @@ class TestCanonicalHarnessState(unittest.TestCase):
         # 1. Healthy sealed plan -> excluded
         s1 = self.tmp / "plan-state" / "projects" / "p-ok"
         s1.mkdir(parents=True)
-        b1 = json.dumps({"plan_id": "p-ok", "project_root": str(self.repo), "phases": []}).encode("utf-8")
+        d1 = {"plan_id": "p-ok", "project_root": str(self.repo), "phases": []}
+        b1 = json.dumps(d1).encode("utf-8")
         (s1 / "plan-ledger.json").write_bytes(b1)
+        (s1 / ".ledger-digest").write_text(
+            self.hs._sha256_bytes(self.hs._canonical_json_bytes(d1)) + "\n",
+            encoding="utf-8",
+        )
         self.hs.sign_ledger_host(str(self.home), str(s1), b1)
+
+        # 1b. Sealed plan with valid HMAC but missing or mismatched .ledger-digest -> digest_mismatch
+        s_dig_miss = self.tmp / "plan-state" / "projects" / "p-dig-miss"
+        s_dig_miss.mkdir(parents=True)
+        b_dm = json.dumps({"plan_id": "p-dm", "project_root": "/tmp/r-dm", "phases": []}).encode("utf-8")
+        (s_dig_miss / "plan-ledger.json").write_bytes(b_dm)
+        self.hs.sign_ledger_host(str(self.home), str(s_dig_miss), b_dm)
+
+        s_dig_bad = self.tmp / "plan-state" / "projects" / "p-dig-bad"
+        s_dig_bad.mkdir(parents=True)
+        b_db = json.dumps({"plan_id": "p-db", "project_root": "/tmp/r-db", "phases": []}).encode("utf-8")
+        (s_dig_bad / "plan-ledger.json").write_bytes(b_db)
+        (s_dig_bad / ".ledger-digest").write_text("0" * 64 + "\n", encoding="utf-8")
+        self.hs.sign_ledger_host(str(self.home), str(s_dig_bad), b_db)
 
         # 2. Unsealed plan -> excluded
         s_unsealed = self.tmp / "plan-state" / "projects" / "p-unsealed"
@@ -1124,6 +1224,8 @@ class TestCanonicalHarnessState(unittest.TestCase):
 
         self.assertNotIn(str(self.hs._plan_state_path(str(self.home), str(s1))), by_state)
         self.assertNotIn(str(self.hs._plan_state_path(str(self.home), str(s_unsealed))), by_state)
+        self.assertEqual(by_state[str(self.hs._plan_state_path(str(self.home), str(s_dig_miss)))]["issue"], "digest_mismatch")
+        self.assertEqual(by_state[str(self.hs._plan_state_path(str(self.home), str(s_dig_bad)))]["issue"], "digest_mismatch")
         self.assertEqual(by_state[str(self.hs._plan_state_path(str(self.home), str(s_hmac)))]["issue"], "hmac_mismatch")
         self.assertEqual(by_state[str(self.hs._plan_state_path(str(self.home), str(s_miss)))]["issue"], "missing_ledger")
         self.assertEqual(by_state[str(self.hs._plan_state_path(str(self.home), str(s_cor_led)))]["issue"], "corrupt_ledger")

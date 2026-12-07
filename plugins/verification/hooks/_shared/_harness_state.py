@@ -863,6 +863,35 @@ def consume_cli_ticket_and_sign(
         return True
 
 
+def revoke_cli_ticket(
+    home: str,
+    state_dir: str,
+    ticket_id: str,
+    *,
+    claude_dir: Path | str | None = None,
+) -> bool:
+    cdir = resolve_claude_dir(home, claude_dir)
+    path = _plan_state_path(home, state_dir, claude_dir=cdir)
+    if not path.is_file():
+        return False
+    with _locked(path):
+        try:
+            if not path.is_file():
+                return False
+            state = _read_json_dict(path)
+        except STATE_ERRORS:
+            return False
+        if not isinstance(state, dict):
+            return False
+        raw_tickets = state.get("tickets")
+        tickets = _prune_tickets(raw_tickets if isinstance(raw_tickets, dict) else {})
+        existed = tickets.pop(ticket_id, None) is not None
+        if existed or (isinstance(raw_tickets, dict) and len(tickets) != len(raw_tickets)):
+            state["tickets"] = tickets
+            _atomic_write_json(path, state)
+        return existed
+
+
 def _unticketed_refusal_reason(subcmd: str) -> str:
     return (
         f"ledger-cli: refused mutating '{subcmd}' on sealed plan without a Claude session hook ticket. "
@@ -879,12 +908,19 @@ def check_cli_mutation_ticket(
     *,
     claude_dir: Path | str | None = None,
 ) -> tuple[str, str]:
-    path = _plan_state_path(home, state_dir, claude_dir=claude_dir)
+    cdir = resolve_claude_dir(home, claude_dir)
+    path = _plan_state_path(home, state_dir, claude_dir=cdir)
     try:
         data = _read_json_dict(path)
     except PermissionError:
         return "unreadable", ""
     except FileNotFoundError:
+        if (
+            not _harness_platform.is_windows()
+            and not has_hmac_key(home, claude_dir=cdir)
+            and host_hardening_status(cdir)[0] == "hardened"
+        ):
+            return "unreadable", ""
         return "allow", ""
     except STATE_ERRORS:
         return "refuse", _unticketed_refusal_reason(subcmd)
@@ -1181,6 +1217,16 @@ def _summarize_ledger(state_dir: str, ledger_obj: dict[str, Any]) -> dict[str, A
     }
 
 
+def _ledger_digest_matches(state_dir: str | Path, ledger_obj: dict[str, Any]) -> bool:
+    expected = _sha256_bytes(_canonical_json_bytes(ledger_obj))
+    digest_path = Path(state_dir) / ".ledger-digest"
+    try:
+        stored = digest_path.read_text(encoding="utf-8").strip() if digest_path.is_file() else ""
+    except _LEDGER_READ_ERRORS:
+        stored = ""
+    return bool(stored) and hmac.compare_digest(stored, expected)
+
+
 def _audit_entry(
     issue: str,
     plan_state: Path,
@@ -1264,6 +1310,9 @@ def audit_sealed_plans(
             or not hmac.compare_digest(expected, compute_hmac(key, ledger_bytes))
         ):
             out.append(_audit_entry("hmac_mismatch", ppath, proj_root, sdir, str(ledger_path)))
+            continue
+        if not _ledger_digest_matches(sdir, ledger_obj):
+            out.append(_audit_entry("digest_mismatch", ppath, proj_root, sdir, str(ledger_path)))
 
     return out
 
@@ -1309,13 +1358,7 @@ def reseal_single_plan(
             has_previous_snapshot = False
 
     summary = _summarize_ledger(sdir_canon, ledger_obj)
-    expected_digest = _sha256_bytes(_canonical_json_bytes(ledger_obj))
-    digest_path = Path(sdir_canon) / ".ledger-digest"
-    try:
-        stored_digest = digest_path.read_text(encoding="utf-8").strip() if digest_path.is_file() else ""
-    except OSError:
-        stored_digest = ""
-    digest_matches = bool(stored_digest) and hmac.compare_digest(stored_digest, expected_digest)
+    digest_matches = _ledger_digest_matches(sdir_canon, ledger_obj)
 
     ppath = _plan_state_path(home, sdir_canon, claude_dir=cdir)
     with _locked(ppath):

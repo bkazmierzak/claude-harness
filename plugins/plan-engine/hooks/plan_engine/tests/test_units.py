@@ -8626,5 +8626,408 @@ class Task6HooksTests(unittest.TestCase):
                 self.assertEqual(core.read_ledger_bytes(p), genuine_bytes)
 
 
+class FinalReviewFixTests(unittest.TestCase):
+    """TDD coverage for Final Review Fix Wave items 1-4."""
+
+    def setUp(self):
+        _isolate_git_config(self)
+
+    def _init_repo_and_plan(self, root: str, home_dir: str, *, seal: bool = True):
+        return Task6HooksTests._init_repo_and_plan(self, root, home_dir, seal=seal)
+
+    def _run_cli(self, cwd: str, *argv: str, stdin_text: str = ""):
+        return Task6HooksTests._run_cli(self, cwd, *argv, stdin_text=stdin_text)
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX Linux bwrap Layer B & restore-ledger test")
+    def test_fix1_linux_bwrap_layer_b_enforced_and_restore_ledger_succeeds(self):
+        with tempfile.TemporaryDirectory() as base:
+            base = os.path.realpath(base)
+            d = os.path.join(base, "repo")
+            h = os.path.join(base, "home")
+            os.makedirs(d)
+            os.makedirs(h)
+            plan_home = os.path.join(h, ".claude", "plan-state")
+            with mock.patch.dict(os.environ, _home_env(h, CLAUDE_PLAN_STATE_HOME=plan_home), clear=False):
+                p, _ = self._init_repo_and_plan(d, h, seal=True)
+                hs = core.harness_state()
+                genuine_bytes = core.read_ledger_bytes(p)
+
+                # Tamper plan-ledger.json
+                forged, _ = core.load_ledger(p)
+                forged["phases"][0]["acceptance_criteria"][0]["passes"] = True
+                with core.Lock(p.state_dir):
+                    core.save_ledger(p, forged)
+
+                # Simulate Linux bwrap masking ~/.claude/verify-state with an empty --tmpfs
+                vdir = os.path.join(h, ".claude", "verify-state")
+                shutil.rmtree(vdir)
+                os.makedirs(vdir)
+                self.assertTrue(os.path.isfile(os.path.join(h, ".claude", "settings.json")))
+                self.assertTrue(os.path.isfile(p.path(core.SEALED_MARKER)))
+                self.assertTrue(os.path.isfile(p.path(core.LAST_SEALED)))
+
+                # Layer A reports unreadable rather than allow
+                self.assertEqual(
+                    hs.check_cli_mutation_ticket(h, p.state_dir, "mark-criterion"),
+                    ("unreadable", ""),
+                )
+
+                # (a) Unticketed mutating CLI calls are refused via Layer B
+                for argv in (["mark-criterion", "P1-AC1"], ["restore-ledger"]):
+                    rc_u, _, err_u = self._run_cli(d, *argv)
+                    self.assertEqual(rc_u, 1, argv)
+                    self.assertIn("refused mutating", err_u, argv)
+
+                # (b) Ticketed restore-ledger with live Layer B ticket succeeds and restores genuine ledger
+                core.record_pending_cli_ticket(p, "tuid:bwrap-rest", "restore-ledger")
+                rc_r, _, err_r = self._run_cli(d, "restore-ledger")
+                core.clear_pending_cli_ticket(p, "tuid:bwrap-rest")
+                self.assertEqual(rc_r, 0, err_r)
+                self.assertEqual(core.read_ledger_bytes(p), genuine_bytes)
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX malformed tampered ledger fail-closed test")
+    def test_fix2_malformed_tampered_ledger_never_crashes_into_fail_open(self):
+        import io
+
+        with tempfile.TemporaryDirectory() as base:
+            base = os.path.realpath(base)
+            d = os.path.join(base, "repo")
+            h = os.path.join(base, "home")
+            os.makedirs(d)
+            os.makedirs(h)
+            plan_home = os.path.join(h, ".claude", "plan-state")
+            with mock.patch.dict(os.environ, _home_env(h, CLAUDE_PLAN_STATE_HOME=plan_home), clear=False):
+                p, _ = self._init_repo_and_plan(d, h, seal=False)
+                hs = core.harness_state()
+                rc_ip, _, err_ip = self._run_cli(d, "transition-phase", "P1", "--status", "in_progress")
+                self.assertEqual(rc_ip, 0, err_ip)
+                hs.sign_ledger_host(h, p.state_dir, core.read_ledger_bytes(p))
+
+                def run_main_hook(event: str, payload: dict) -> tuple[int, str, str]:
+                    so, se = io.StringIO(), io.StringIO()
+                    with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), \
+                            mock.patch.object(sys, "stdout", so), \
+                            mock.patch.object(sys, "stderr", se):
+                        rc = hooks.main(event)
+                    return rc, so.getvalue(), se.getvalue()
+
+                malformed_cases = (
+                    ("missing_plan_id_phases_int", {"phases": 123}),
+                    (
+                        "missing_plan_id_ac_int",
+                        {
+                            "active_phase_id": "P1",
+                            "global_invariants": 123,
+                            "phases": [
+                                {
+                                    "id": "P1",
+                                    "status": "in_progress",
+                                    "title": 123,
+                                    "allowed_paths": 123,
+                                    "acceptance_criteria": 123,
+                                    "composition_checks": 123,
+                                }
+                            ],
+                        },
+                    ),
+                    (
+                        "non_dict_ac_item",
+                        {
+                            "active_phase_id": "P1",
+                            "phases": [
+                                {
+                                    "id": "P1",
+                                    "status": "in_progress",
+                                    "acceptance_criteria": [123, {"passes": False}],
+                                }
+                            ],
+                        },
+                    ),
+                )
+
+                for idx, (label, bad_ledger) in enumerate(malformed_cases):
+                    with self.subTest(case=label):
+                        with core.Lock(p.state_dir):
+                            core.save_ledger(p, dict(bad_ledger))
+                            core.remove(p.path(core.LAST_REMINDER_STATE))
+
+                        # task-completed (matched and unmatched) MUST exit 2 with recovery hint, zero internal errors
+                        for subj in ("[task6-plan:P1] Feature", "unrelated"):
+                            rc_tc, _, se_tc = run_main_hook(
+                                "task-completed",
+                                {"cwd": d, "task_id": "1", "task_subject": subj},
+                            )
+                            self.assertEqual(rc_tc, 2, (label, subj, se_tc))
+                            self.assertIn("restore-ledger", se_tc, (label, subj))
+                            self.assertNotIn("internal error", se_tc.lower(), (label, subj))
+
+                        # stop on completion claim MUST exit 2 with recovery hint, zero internal errors
+                        rc_st, _, se_st = run_main_hook(
+                            "stop",
+                            {
+                                "cwd": d,
+                                "session_id": f"s-mal-{idx}",
+                                "last_assistant_message": "Phase P1 is complete.",
+                            },
+                        )
+                        self.assertEqual(rc_st, 2, (label, se_st))
+                        self.assertIn("restore-ledger", se_st, label)
+                        self.assertNotIn("internal error", se_st.lower(), label)
+
+                        # prompt-submit (full + delta) exits 0 with tamper recovery message and zero stderr errors
+                        for p_num in (1, 2):
+                            rc_ps, so_ps, se_ps = run_main_hook(
+                                "prompt-submit",
+                                {"cwd": d, "session_id": f"s-mal-{idx}", "prompt": f"hello {p_num}"},
+                            )
+                            self.assertEqual(rc_ps, 0, (label, p_num, se_ps))
+                            self.assertEqual(se_ps, "", (label, p_num))
+                            self.assertIn("restore-ledger", so_ps, (label, p_num))
+
+                        # session-start exits 0 with tamper banner + recovery hint and zero stderr errors
+                        rc_ss, so_ss, se_ss = run_main_hook(
+                            "session-start",
+                            {"cwd": d, "source": "clear", "session_id": f"s-mal-{idx}"},
+                        )
+                        self.assertEqual(rc_ss, 0, (label, se_ss))
+                        self.assertNotIn("internal error", se_ss.lower(), label)
+                        ctx_text = json.loads(so_ss)["hookSpecificOutput"]["additionalContext"]
+                        self.assertIn("LEDGER TAMPER DETECTED", ctx_text, label)
+                        self.assertIn("restore-ledger", ctx_text, label)
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX post-bash post-restore scope audit test")
+    def test_fix3_post_bash_audits_against_post_restore_ledger(self):
+        import io
+
+        with tempfile.TemporaryDirectory() as base:
+            base = os.path.realpath(base)
+            d = os.path.join(base, "repo")
+            h = os.path.join(base, "home")
+            os.makedirs(d)
+            os.makedirs(h)
+            plan_home = os.path.join(h, ".claude", "plan-state")
+            with mock.patch.dict(os.environ, _home_env(h, CLAUDE_PLAN_STATE_HOME=plan_home), clear=False):
+                p, _ = self._init_repo_and_plan(d, h, seal=False)
+                hs = core.harness_state()
+                rc_ip, _, err_ip = self._run_cli(d, "transition-phase", "P1", "--status", "in_progress")
+                self.assertEqual(rc_ip, 0, err_ip)
+                hs.sign_ledger_host(h, p.state_dir, core.read_ledger_bytes(p))
+
+                # Dirty in-scope file for genuine P1 (src/), which is OUT-OF-SCOPE for P2 (tests/)
+                w(os.path.join(d, "src", "feature", "ok.py"), "x = 2\n")
+
+                # Tamper ledger to swap active_phase_id to P2
+                forged_p2, _ = core.load_ledger(p)
+                forged_p2["active_phase_id"] = "P2"
+                with core.Lock(p.state_dir):
+                    core.save_ledger(p, forged_p2)
+
+                rest_cmd = 'python3 "$PLAN_ENGINE_CLI" restore-ledger'
+                self.assertEqual(hooks.on_pre_tool({
+                    "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-rest-p2",
+                    "tool_input": {"command": rest_cmd},
+                }), 0)
+                rc_r1, _, err_r1 = self._run_cli(d, "restore-ledger")
+                self.assertEqual(rc_r1, 0, err_r1)
+                err_pb1 = io.StringIO()
+                with mock.patch.object(sys, "stderr", err_pb1):
+                    rc_pb1 = hooks.on_post_bash({
+                        "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-rest-p2",
+                        "tool_input": {"command": rest_cmd}, "tool_response": {"exitCode": 0},
+                    })
+                self.assertEqual(rc_pb1, 0, err_pb1.getvalue())
+
+                # Conversely, dirty out-of-scope file + tampered strict_scope_lock=false -> post-restore catches it!
+                w(os.path.join(d, "outside", "a.py"), "a = 999\n")
+                forged_sl, _ = core.load_ledger(p)
+                forged_sl["strict_scope_lock"] = False
+                with core.Lock(p.state_dir):
+                    core.save_ledger(p, forged_sl)
+
+                self.assertEqual(hooks.on_pre_tool({
+                    "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-rest-sl",
+                    "tool_input": {"command": rest_cmd},
+                }), 0)
+                rc_r2, _, err_r2 = self._run_cli(d, "restore-ledger")
+                self.assertEqual(rc_r2, 0, err_r2)
+                err_pb2 = io.StringIO()
+                with mock.patch.object(sys, "stderr", err_pb2):
+                    rc_pb2 = hooks.on_post_bash({
+                        "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-rest-sl",
+                        "tool_input": {"command": rest_cmd}, "tool_response": {"exitCode": 0},
+                    })
+                self.assertEqual(rc_pb2, 2)
+                self.assertIn("outside/a.py", err_pb2.getvalue())
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX Layer A ticket revocation on failed PostToolUse")
+    def test_fix4_failed_post_bash_revokes_layer_a_ticket(self):
+        import io
+
+        with tempfile.TemporaryDirectory() as base:
+            base = os.path.realpath(base)
+            d = os.path.join(base, "repo")
+            h = os.path.join(base, "home")
+            os.makedirs(d)
+            os.makedirs(h)
+            plan_home = os.path.join(h, ".claude", "plan-state")
+            with mock.patch.dict(os.environ, _home_env(h, CLAUDE_PLAN_STATE_HOME=plan_home), clear=False):
+                p, _ = self._init_repo_and_plan(d, h, seal=True)
+                hs = core.harness_state()
+
+                # 1) Failed deactivate --abandon on tampered ledger revokes Layer A ticket
+                hooks.on_capture_answers({
+                    "cwd": d, "tool_name": "AskUserQuestion",
+                    "tool_response": {"answers": {"Abandon?": "Yes"}},
+                })
+                forged, _ = core.load_ledger(p)
+                forged["phases"][0]["status"] = "completed"
+                forged["active_phase_id"] = None
+                with core.Lock(p.state_dir):
+                    core.save_ledger(p, forged)
+
+                deact_cmd = 'python3 "$PLAN_ENGINE_CLI" deactivate --abandon --reason "abandon test" --prompt latest'
+                self.assertEqual(hooks.on_pre_tool({
+                    "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-rev-deact",
+                    "tool_input": {"command": deact_cmd},
+                }), 0)
+                self.assertIsNotNone(hs.get_ticket(h, p.state_dir, "tuid:tu-rev-deact"))
+                with mock.patch.object(sys, "stderr", io.StringIO()):
+                    rc_deact_pb = hooks.on_post_bash({
+                        "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-rev-deact",
+                        "hook_event_name": "PostToolUseFailure",
+                        "tool_input": {"command": deact_cmd},
+                        "error": "interrupted",
+                    })
+                self.assertEqual(rc_deact_pb, 2)
+                self.assertIsNone(hs.get_ticket(h, p.state_dir, "tuid:tu-rev-deact"))
+                rc_deact_cli, _, err_deact_cli = self._run_cli(
+                    d, "deactivate", "--abandon", "--reason", "after fail", "--prompt", "latest"
+                )
+                self.assertEqual(rc_deact_cli, 1)
+                self.assertIn("refused mutating", err_deact_cli)
+
+                # 2) Failed restore-ledger revokes Layer A ticket
+                rest_cmd = 'python3 "$PLAN_ENGINE_CLI" restore-ledger'
+                self.assertEqual(hooks.on_pre_tool({
+                    "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-rev-rest",
+                    "tool_input": {"command": rest_cmd},
+                }), 0)
+                self.assertIsNotNone(hs.get_ticket(h, p.state_dir, "tuid:tu-rev-rest"))
+                forged2 = dict(forged, title="changed-during-failed-restore")
+                with core.Lock(p.state_dir):
+                    core.save_ledger(p, forged2)
+                with mock.patch.object(sys, "stderr", io.StringIO()):
+                    rc_rest_pb = hooks.on_post_bash({
+                        "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-rev-rest",
+                        "hook_event_name": "PostToolUseFailure",
+                        "tool_input": {"command": rest_cmd},
+                        "error": "Exit code 1",
+                    })
+                self.assertEqual(rc_rest_pb, 2)
+                self.assertIsNone(hs.get_ticket(h, p.state_dir, "tuid:tu-rev-rest"))
+                rc_rest_cli, _, err_rest_cli = self._run_cli(d, "restore-ledger")
+                self.assertEqual(rc_rest_cli, 1)
+                self.assertIn("refused mutating", err_rest_cli)
+
+                # Restore cleanly before testing transition-phase & dig_tampered
+                self.assertEqual(hooks.on_pre_tool({
+                    "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-rest-ok",
+                    "tool_input": {"command": rest_cmd},
+                }), 0)
+                self.assertEqual(self._run_cli(d, "restore-ledger")[0], 0)
+                self.assertEqual(hooks.on_post_bash({
+                    "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-rest-ok",
+                    "tool_input": {"command": rest_cmd}, "tool_response": {"exitCode": 0},
+                }), 0)
+
+                # 3) Interrupted transition-phase --status completed revokes Layer A ticket
+                for tid, cmd_str, cli_args in (
+                    ("tu-ip", 'python3 "$PLAN_ENGINE_CLI" transition-phase P1 --status in_progress',
+                     ("transition-phase", "P1", "--status", "in_progress")),
+                    ("tu-mc", 'python3 "$PLAN_ENGINE_CLI" mark-criterion P1-AC1',
+                     ("mark-criterion", "P1-AC1")),
+                    ("tu-aw", 'python3 "$PLAN_ENGINE_CLI" transition-phase P1 --status awaiting_verification',
+                     ("transition-phase", "P1", "--status", "awaiting_verification")),
+                ):
+                    self.assertEqual(hooks.on_pre_tool({
+                        "cwd": d, "tool_name": "Bash", "tool_use_id": tid,
+                        "tool_input": {"command": cmd_str},
+                    }), 0)
+                    self.assertEqual(self._run_cli(d, *cli_args)[0], 0)
+                    self.assertEqual(hooks.on_post_bash({
+                        "cwd": d, "tool_name": "Bash", "tool_use_id": tid,
+                        "tool_input": {"command": cmd_str}, "tool_response": {"exitCode": 0},
+                    }), 0)
+
+                verdict_payload = json.dumps({
+                    "phase_id": "P1", "verdict": "PASS", "discrepancy_type": "NONE", "counterexamples": [],
+                })
+                rv_cmd = f'printf \'%s\' \'{verdict_payload}\' | python3 "$PLAN_ENGINE_CLI" record-verdict'
+                self.assertEqual(hooks.on_pre_tool({
+                    "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-rv",
+                    "agent_type": "phase-verifier", "tool_input": {"command": rv_cmd},
+                }), 0)
+                self.assertEqual(self._run_cli(d, "record-verdict", stdin_text=verdict_payload)[0], 0)
+                self.assertEqual(hooks.on_post_bash({
+                    "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-rv",
+                    "agent_type": "phase-verifier", "tool_input": {"command": rv_cmd},
+                    "tool_response": {"exitCode": 0},
+                }), 0)
+
+                tp_comp = 'python3 "$PLAN_ENGINE_CLI" transition-phase P1 --status completed'
+                self.assertEqual(hooks.on_pre_tool({
+                    "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-rev-tp",
+                    "tool_input": {"command": tp_comp},
+                }), 0)
+                self.assertIsNotNone(hs.get_ticket(h, p.state_dir, "tuid:tu-rev-tp"))
+                mut_tp, _ = core.load_ledger(p)
+                mut_tp["title"] = "changed-before-interrupt"
+                with core.Lock(p.state_dir):
+                    core.save_ledger(p, mut_tp)
+                with mock.patch.object(sys, "stderr", io.StringIO()):
+                    rc_tp_pb = hooks.on_post_bash({
+                        "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-rev-tp",
+                        "hook_event_name": "PostToolUseFailure",
+                        "tool_input": {"command": tp_comp},
+                        "error": "interrupted",
+                    })
+                self.assertEqual(rc_tp_pb, 2)
+                self.assertIsNone(hs.get_ticket(h, p.state_dir, "tuid:tu-rev-tp"))
+                rc_tp_cli, _, err_tp_cli = self._run_cli(
+                    d, "transition-phase", "P1", "--status", "completed"
+                )
+                self.assertEqual(rc_tp_cli, 1)
+                self.assertIn("refused mutating", err_tp_cli)
+
+                # 4) dig_tampered block path also revokes Layer A ticket
+                self.assertEqual(hooks.on_pre_tool({
+                    "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-rev-rest2",
+                    "tool_input": {"command": rest_cmd},
+                }), 0)
+                self.assertEqual(self._run_cli(d, "restore-ledger")[0], 0)
+                self.assertEqual(hooks.on_post_bash({
+                    "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-rev-rest2",
+                    "tool_input": {"command": rest_cmd}, "tool_response": {"exitCode": 0},
+                }), 0)
+
+                lt_cmd = 'python3 "$PLAN_ENGINE_CLI" link-task P2 2'
+                self.assertEqual(hooks.on_pre_tool({
+                    "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-rev-dig",
+                    "tool_input": {"command": lt_cmd},
+                }), 0)
+                self.assertIsNotNone(hs.get_ticket(h, p.state_dir, "tuid:tu-rev-dig"))
+                w(p.path(core.DIGEST), "0" * 64 + "\n")
+                with mock.patch.object(sys, "stderr", io.StringIO()):
+                    rc_dig_pb = hooks.on_post_bash({
+                        "cwd": d, "tool_name": "Bash", "tool_use_id": "tu-rev-dig",
+                        "tool_input": {"command": lt_cmd}, "tool_response": {"exitCode": 0},
+                    })
+                self.assertEqual(rc_dig_pb, 2)
+                self.assertIsNone(hs.get_ticket(h, p.state_dir, "tuid:tu-rev-dig"))
+                rc_lt_cli, _, err_lt_cli = self._run_cli(d, "link-task", "P2", "2")
+                self.assertEqual(rc_lt_cli, 1)
+                self.assertIn("refused mutating", err_lt_cli)
+
+
 if __name__ == "__main__":
     unittest.main()

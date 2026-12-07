@@ -2231,7 +2231,8 @@ def cmd_status(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     tampered_plans = [
         item
         for item in audited
-        if item.get("issue") in ("hmac_mismatch", "missing_ledger", "corrupt_ledger", "corrupt_state")
+        if item.get("issue")
+        in ("hmac_mismatch", "digest_mismatch", "missing_ledger", "corrupt_ledger", "corrupt_state")
     ]
 
     return 0, {

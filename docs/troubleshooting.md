@@ -192,11 +192,11 @@ claude-harness harden --reseal-plans
   # or:
   claude-harness uninstall --purge-state
   ```
-- To permanently delete all user plans under `~/.claude/plan-state/` as well, pass `--purge-plan-state` (lists existing plans and requires `[y/N]` confirmation, or `--yes`/`--force`; supports `--dry-run`):
+- To permanently delete all user plans under `~/.claude/plan-state/` (`--purge-plan-state` operates independently of `--purge-state`; combine both flags `--purge-state --purge-plan-state` to remove both `verify-state/` and `plan-state/` — lists existing plans and requires `[y/N]` confirmation, or `--yes`/`--force`; supports `--dry-run`):
   ```bash
-  claude-harness unharden --purge-plan-state
+  claude-harness unharden --purge-state --purge-plan-state
   # or:
-  claude-harness uninstall --purge-plan-state
+  claude-harness uninstall --purge-state --purge-plan-state
   ```
 
 ---

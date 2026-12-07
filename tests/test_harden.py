@@ -1853,9 +1853,24 @@ class TestHardenEngine(unittest.TestCase):
         r_ok = self.tmp / "repos" / "ok"
         s_ok.mkdir(parents=True)
         r_ok.mkdir(parents=True)
-        b_ok = (json.dumps({"plan_id": "ok", "project_root": str(r_ok), "phases": []}) + "\n").encode("utf-8")
+        d_ok = {"plan_id": "ok", "project_root": str(r_ok), "phases": []}
+        b_ok = (json.dumps(d_ok) + "\n").encode("utf-8")
         (s_ok / "plan-ledger.json").write_bytes(b_ok)
+        (s_ok / ".ledger-digest").write_text(
+            hs._sha256_bytes(hs._canonical_json_bytes(d_ok)) + "\n",
+            encoding="utf-8",
+        )
         hs.sign_ledger_host(str(self.home), str(s_ok), b_ok, claude_dir=self.claude_dir)
+
+        # 1b. Digest mismatch (valid HMAC, mismatched .ledger-digest)
+        s_dig = self.tmp / "plans" / "dig"
+        r_dig = self.tmp / "repos" / "dig"
+        s_dig.mkdir(parents=True)
+        r_dig.mkdir(parents=True)
+        b_dig = (json.dumps({"plan_id": "dig", "project_root": str(r_dig), "phases": []}) + "\n").encode("utf-8")
+        (s_dig / "plan-ledger.json").write_bytes(b_dig)
+        (s_dig / ".ledger-digest").write_text("0" * 64 + "\n", encoding="utf-8")
+        hs.sign_ledger_host(str(self.home), str(s_dig), b_dig, claude_dir=self.claude_dir)
 
         # 2. HMAC mismatch
         s_hmac = self.tmp / "plans" / "hmac"
@@ -1921,7 +1936,7 @@ class TestHardenEngine(unittest.TestCase):
         tampered_issues = {item["issue"]: item for item in d_st["tampered_plans"]}
         self.assertEqual(
             set(tampered_issues.keys()),
-            {"hmac_mismatch", "missing_ledger", "corrupt_ledger", "corrupt_state"},
+            {"hmac_mismatch", "digest_mismatch", "missing_ledger", "corrupt_ledger", "corrupt_state"},
         )
         self.assertEqual(tampered_issues["corrupt_state"]["plan_state"], str(corrupt_state_path))
 
@@ -1931,6 +1946,7 @@ class TestHardenEngine(unittest.TestCase):
         self.assertEqual(rc_hum, 0, o_hum + e_hum)
         self.assertIn("tampered_plans:", o_hum)
         self.assertIn("hmac_mismatch", o_hum)
+        self.assertIn("digest_mismatch", o_hum)
         self.assertIn(f"[corrupt_state] {corrupt_state_path}", o_hum)
         self.assertIn(f'claude-harness reseal-plan "{hs._canonical_path(str(r_hmac))}"', o_hum)
 
