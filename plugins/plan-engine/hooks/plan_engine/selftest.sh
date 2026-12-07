@@ -1149,6 +1149,24 @@ EOF
     cli_hooked "$G6" - restore-ledger >/dev/null 2>&1
     [ $? = 0 ] && [ "$(jget "$G6_STATE/plan-ledger.json" phases 0 acceptance_criteria 0 passes)" = False ]
     check 12.6c "Phase 2 restore-ledger discards forged .ledger.last-good.json and restores sealed snapshot" $?
+    run_py - "$H/_shared" "$HOME" "$G6_STATE" <<'EOF'
+import json, os, sys
+sys.path.insert(0, sys.argv[1])
+import _harness_state as hs
+home, sd = sys.argv[2], sys.argv[3]
+snap = hs._plan_sealed_snapshot_path(home, sd)
+for path in (str(snap), os.path.join(sd, ".ledger.last-sealed.json"), os.path.join(sd, ".ledger.last-good.json")):
+    if os.path.exists(path):
+        os.remove(path)
+with open(os.path.join(sd, "plan-ledger.json"), encoding="utf-8") as fh:
+    d = json.load(fh)
+d["phases"][0]["acceptance_criteria"][0]["passes"] = True
+with open(os.path.join(sd, "plan-ledger.json"), "w", encoding="utf-8") as fh:
+    fh.write(json.dumps(d, indent=2) + "\n")
+EOF
+    run_hook pre-tool-scope-and-integrity.sh "$(bash_json "$G6" "python3 \"$H/ledger-cli.py\" restore-ledger")"
+    [ "$RC" = 2 ] && [[ $ERR == *"claude-harness reseal-plan"* ]] && [[ $ERR != *"restore-ledger"* ]]
+    check 12.6d "B4 missing/untrusted host snapshot exits 2 in PreToolUse before cmd_restore runs" $?
     (cd "$A" && run_cli link-task P2 99 >/dev/null 2>"$ERRF"); RC_UNT=$?; ERR_UNT=$(cat "$ERRF")
     [ "$RC_UNT" = 1 ] && [[ $ERR_UNT == *"refused mutating 'link-task'"* ]] && [[ $ERR_UNT == *"claude-harness reseal-plan"* ]]
     check 12.6e "B2 unticketed mutating CLI call on sealed plan refused with reseal-plan hint" $?

@@ -447,7 +447,7 @@ def on_session_start(data: Dict[str, Any]) -> int:
         if ctx.corrupt:
             parts.append(
                 f"plan-engine: plan-ledger.json and .ledger.last-good.json are both unreadable in "
-                f"{ctx.proj.state_dir}. Recover or remove corrupt state and re-run /plan-init."
+                f"{ctx.proj.state_dir}. {core.tamper_recovery_hint(ctx.proj)[1]}"
             )
         else:
             from . import render
@@ -532,6 +532,7 @@ def _prompt_reminder_state(ctx: Ctx) -> Dict[str, Any]:
         "unpassed_ids": [a.get("id") for a in unpassed(ctx.phase)] if ctx.phase else [],
         "reanchor": bool(reanchor),
         "tampered": bool(ctx.tampered),
+        "can_restore": core.can_restore_trusted(ctx.proj) if ctx.tampered else True,
     }
 
 
@@ -556,7 +557,10 @@ def on_prompt_submit(data: Dict[str, Any]) -> int:
         source, user_text = core.classify_prompt(prompt)
         _capture(ctx, source, prompt, data, user_text)
     if ctx.corrupt:
-        print(f"plan-engine: plan-ledger.json and .ledger.last-good.json are both unreadable in {ctx.proj.state_dir}. Recover or remove corrupt state and re-run /plan-init.")
+        print(
+            f"plan-engine: plan-ledger.json and .ledger.last-good.json are both unreadable in "
+            f"{ctx.proj.state_dir}. {core.tamper_recovery_hint(ctx.proj)[1]}"
+        )
         return 0
     if source == "user_prompt" and data.get("session_id"):
         _clear_strikes(ctx.proj, f"stop:{data.get('session_id')}")
@@ -589,10 +593,15 @@ def on_capture_answers(data: Dict[str, Any]) -> int:
 
 # ---------------------------------------------------------------- tool guard
 
-_TAMPER_ALLOWED_SUBS = frozenset({"restore-ledger", "status", "resolve-dir"})
+_TAMPER_ALLOWED_SUBS = frozenset({"restore-ledger", "status", "resolve-dir", "deactivate"})
+_TAMPER_READONLY_SUBS = frozenset({"status", "resolve-dir"})
+_PENDING_NON_REPO_SUBS = frozenset({
+    "init", "link-task", "log-adr", "mark-criterion", "log-event",
+    "status", "resolve-dir", "detect-baseline", "ack-reanchor",
+})
 _REANCHOR_ALLOWED_SUBS = frozenset({"ack-reanchor", "status", "resolve-dir"})
 _LOCKOUT_ALLOWED_SUBS = frozenset({"status", "resolve-dir", "deactivate"})
-_LOCKOUT_READONLY_SUBS = frozenset({"status", "resolve-dir"})
+_LOCKOUT_READONLY_SUBS = _TAMPER_READONLY_SUBS
 _UNTICKETED_CLI_MSG = (
     "Blocked: mutating ledger-cli.py command could not be authorized with a host HMAC ticket. "
     "Invoke `{cli} <subcommand>` directly (no shell variable aliases like `C=\"$PLAN_ENGINE_CLI\"`, "
@@ -688,6 +697,128 @@ def _is_readonly_bash(cmd: str, cwd: str) -> bool:
     return subcmds is not None and not subcmds
 
 
+def _is_readonly_or_temp_bash(
+    cmd: str, cwd: str, plan_root: Optional[str], scratchpad_dir: Optional[str],
+) -> bool:
+    """True for read-only inspection or writes strictly inside $TMPDIR / /tmp / scratchpad_dir."""
+    from . import guards
+
+    if guards.verifier_check(cmd, [], cwd, plan_root, scratchpad_dir=scratchpad_dir) is not None:
+        return False
+    subcmds = _all_cli_subcmds(cmd)
+    return subcmds is not None and not subcmds
+
+
+def _verify_host_abandon_auth(ctx: Ctx, cmd: str, cwd: str) -> Optional[str]:
+    """Verify host-side `deactivate --abandon --reason ... --prompt|--adr` AskUserQuestion auth."""
+    import types
+    from . import cli, guards
+
+    dargs = guards.extract_deactivate_args(cmd, cwd, ctx.proj.state_dir)
+    if dargs is None:
+        return (
+            "Blocked: `deactivate` under tampered, corrupt, or locked plan state requires a sole "
+            "sanctioned command with explicit flags (`--abandon --reason '...' "
+            "--prompt latest|<seq>|--adr <ADR-ID>`)."
+        )
+    reason = dargs.get("reason")
+    if not dargs.get("abandon") or not isinstance(reason, str) or not reason.strip():
+        return (
+            "Blocked: cannot deactivate a tampered, corrupt, or locked plan without "
+            "`--abandon --reason '...'` backed by AskUserQuestion (`--prompt latest|<seq>` "
+            "or `--adr <ADR-ID>`)."
+        )
+    try:
+        cli._abandon_auth(
+            ctx.proj,
+            types.SimpleNamespace(prompt=dargs.get("prompt"), adr=dargs.get("adr")),
+        )
+    except core.EngineError as exc:
+        return f"Blocked: {exc}"
+    return None
+
+
+def _repair_or_block_restore(ctx: Ctx, prefix: str) -> Optional[int]:
+    """Ensure a trusted restore snapshot exists (repairing local mirror from host if needed)."""
+    proj = ctx.proj
+    can_restore, hint = core.tamper_recovery_hint(proj)
+    if not can_restore:
+        return block(ctx, "pre-tool", f"{prefix} {hint}")
+    hs = core.harness_state()
+    home = core.home()
+    if hs is not None and hs.is_sealed(home, proj.state_dir):
+        _host_valid, repaired = hs.repair_sealed_mirror_from_host(home, proj.state_dir)
+        if repaired:
+            with contextlib.suppress(OSError):
+                core.log(proj, "tamper_mirror_repaired")
+            print(
+                "plan-engine: warning: local .ledger.last-sealed.json was missing or modified; "
+                "repaired from host sealed snapshot before restore-ledger.",
+                file=sys.stderr,
+            )
+    return None
+
+
+def _pre_bash_restricted_check(
+    ctx: Ctx,
+    data: Dict[str, Any],
+    cmd: str,
+    cwd: str,
+    subcmd: Optional[str],
+    plan_root: str,
+    lock_msg: Optional[str],
+) -> Tuple[bool, Optional[int]]:
+    """Enforce PreToolUse(Bash) rules under lockout, corrupt, or tampered state.
+
+    Returns (handled, exit_code). When handled is False, caller proceeds to ticket issuance.
+    """
+    proj = ctx.proj
+    scratchpad_dir = data.get("scratchpad_dir")
+    if lock_msg:
+        if _cli_only_in(cmd, subcmd, _TAMPER_READONLY_SUBS) or (
+            subcmd is None and _is_readonly_or_temp_bash(cmd, cwd, plan_root, scratchpad_dir)
+        ):
+            return (True, 0)
+        if _cli_only_in(cmd, subcmd, frozenset({"deactivate"})):
+            err = _verify_host_abandon_auth(ctx, cmd, cwd)
+            if err:
+                return (True, block(ctx, "pre-tool", err))
+            return (False, None)
+        return (True, block(ctx, "pre-tool", f"Blocked: {lock_msg}"))
+
+    if _cli_only_in(cmd, subcmd, _TAMPER_READONLY_SUBS):
+        if ctx.corrupt and core.read_ledger_bytes(proj) is None:
+            return (True, 0)
+        return (False, None)
+    if subcmd is None and _is_readonly_or_temp_bash(cmd, cwd, plan_root, scratchpad_dir):
+        return (True, 0)
+
+    hs = core.harness_state()
+    sealed = bool(hs is not None and hs.is_sealed(core.home(), proj.state_dir))
+    if ctx.corrupt:
+        prefix = (
+            "Blocked: sealed plan ledger disappeared or is corrupt."
+            if sealed
+            else "Blocked: plan-ledger.json and .ledger.last-good.json are both unreadable (corrupt)."
+        )
+    else:
+        prefix = "Blocked: plan-ledger.json failed integrity/HMAC verification (modified outside ledger-cli.py)."
+
+    if _cli_only_in(cmd, subcmd, frozenset({"restore-ledger"})):
+        blk = _repair_or_block_restore(ctx, prefix)
+        if blk is not None:
+            return (True, blk)
+        return (False, None)
+    if _cli_only_in(cmd, subcmd, frozenset({"deactivate"})):
+        err = _verify_host_abandon_auth(ctx, cmd, cwd)
+        if err:
+            return (True, block(ctx, "pre-tool", err))
+        return (False, None)
+
+    _can_restore, hint = core.tamper_recovery_hint(proj)
+    return (True, block(ctx, "pre-tool", f"{prefix} {hint}"))
+
+
 def _issue_cli_ticket_if_eligible(
     ctx: Ctx,
     data: Dict[str, Any],
@@ -731,11 +862,12 @@ def _issue_cli_ticket_if_eligible(
         for p in ((ctx.ledger or {}).get("phases") or [])
         if isinstance(p, dict) and p.get("status") == "completed"
     ]
+    ticket_id = _bash_ticket_id(data, cmd)
     try:
         hs.issue_cli_ticket(
             home,
             proj.state_dir,
-            _bash_ticket_id(data, cmd),
+            ticket_id,
             subcmd,
             pre_sha,
             agent_type=agent,
@@ -745,6 +877,12 @@ def _issue_cli_ticket_if_eligible(
     except OSError:
         if hs.has_state(home, proj.state_dir):
             return block(ctx, "pre-tool", "Blocked: could not record CLI ticket in verify-state.")
+    else:
+        if subcmd not in _TAMPER_READONLY_SUBS and (
+            hs.has_hmac_key(home) or os.path.lexists(proj.path(core.SEALED_MARKER))
+        ):
+            with contextlib.suppress(*_LOCK_ERRORS):
+                core.record_pending_cli_ticket(proj, ticket_id, subcmd)
     return None
 
 
@@ -760,64 +898,12 @@ def on_pre_tool(data: Dict[str, Any]) -> int:
     cwd = _canon(data.get("cwd") or os.getcwd())
     proj = ctx.proj
     lock_msg = core.lockout_reason(proj)
-    if ctx.corrupt:
-        if tool == "Bash":
-            cmd = ti.get("command") or ""
-            if _matches_agent(agent, "phase-verifier"):
-                reason = guards.verifier_check(cmd, (), cwd, proj.root)
-                if reason:
-                    return block(ctx, "pre-tool", f"Blocked (phase-verifier is read-only): {reason}")
-            reason = guards.check_bash(cmd, cwd, proj.state_dir, agent, scope=None)
-            if reason:
-                return block(ctx, "pre-tool", f"Blocked by plan-engine: {reason} Plan state changes go "
-                                              f"through `{core.cli_cmd()} <subcommand>`.")
-            hs = core.harness_state()
-            sealed = bool(hs is not None and hs.is_sealed(core.home(), proj.state_dir))
-            subcmd, target_status, target_phase = guards.ledger_cli_ticket_info(
-                cmd, cwd, proj.state_dir, agent
-            )
-            if lock_msg:
-                if _cli_only_in(cmd, subcmd, _LOCKOUT_READONLY_SUBS) or (
-                    subcmd is None and _is_readonly_bash(cmd, cwd)
-                ):
-                    return 0
-                if not _cli_only_in(cmd, subcmd, frozenset({"deactivate"})):
-                    return block(ctx, "pre-tool", f"Blocked: {lock_msg}")
-            elif sealed and not _cli_only_in(cmd, subcmd, _TAMPER_ALLOWED_SUBS):
-                return block(
-                    ctx,
-                    "pre-tool",
-                    "Blocked: sealed plan ledger disappeared or is corrupt. Recover with "
-                    f"`{core.cli_cmd()} restore-ledger` first.",
-                )
-            if (
-                subcmd is None
-                and hs is not None
-                and sealed
-                and guards.mentions_mutating_ledger_cli(cmd, cwd, proj.state_dir)
-            ):
-                return block(ctx, "pre-tool", _UNTICKETED_CLI_MSG.format(cli=core.cli_cmd()))
-            if subcmd is not None:
-                blocked = _issue_cli_ticket_if_eligible(
-                    ctx, data, cmd, cwd, agent, subcmd, target_status, target_phase
-                )
-                if blocked is not None:
-                    return blocked
-            return 0
-        if tool in EDIT_TOOLS:
-            if lock_msg:
-                return block(ctx, "pre-tool", f"Blocked: {lock_msg}")
-            return block(ctx, "pre-tool", (
-                f"Blocked: plan-ledger.json and .ledger.last-good.json are both unreadable "
-                f"(corrupt plan state in {proj.state_dir}). Recover the ledger or remove the "
-                "corrupt state and re-initialize with /plan-init before editing code."))
-        return 0
-    plan_root = _canon(ctx.ledger.get("project_root") or proj.root)
-    strict = bool(ctx.ledger.get("strict_scope_lock", True)) and ctx.phase is not None
+    plan_root = _canon(proj.root if ctx.corrupt else (ctx.ledger.get("project_root") or proj.root))
+    strict = (not ctx.corrupt) and bool(ctx.ledger.get("strict_scope_lock", True)) and ctx.phase is not None
     if tool == "Bash":
         cmd = ti.get("command") or ""
         if _matches_agent(agent, "phase-verifier"):
-            declared = [] if ctx.tampered else declared_commands(ctx.ledger)
+            declared = [] if (ctx.corrupt or ctx.tampered) else declared_commands(ctx.ledger)
             reason = guards.verifier_check(cmd, declared, cwd, plan_root)
             if reason:
                 return block(ctx, "pre-tool", f"Blocked (phase-verifier is read-only): {reason}")
@@ -829,23 +915,10 @@ def on_pre_tool(data: Dict[str, Any]) -> int:
         subcmd, target_status, target_phase = guards.ledger_cli_ticket_info(
             cmd, cwd, proj.state_dir, agent
         )
-        if lock_msg:
-            if _cli_only_in(cmd, subcmd, _LOCKOUT_READONLY_SUBS) or (
-                subcmd is None and _is_readonly_bash(cmd, cwd)
-            ):
-                return 0
-            if not _cli_only_in(cmd, subcmd, frozenset({"deactivate"})):
-                return block(ctx, "pre-tool", f"Blocked: {lock_msg}")
-        elif ctx.tampered:
-            if not _cli_only_in(cmd, subcmd, _TAMPER_ALLOWED_SUBS) and not (
-                subcmd is None and _is_readonly_bash(cmd, cwd)
-            ):
-                return block(
-                    ctx,
-                    "pre-tool",
-                    "Blocked: plan-ledger.json failed integrity/HMAC verification (modified outside "
-                    f"ledger-cli.py). Run `{core.cli_cmd()} restore-ledger` before running commands.",
-                )
+        if lock_msg or ctx.corrupt or ctx.tampered:
+            handled, rc = _pre_bash_restricted_check(ctx, data, cmd, cwd, subcmd, plan_root, lock_msg)
+            if handled:
+                return int(rc or 0)
         elif ctx.reanchor:
             if not _cli_only_in(cmd, subcmd, _REANCHOR_ALLOWED_SUBS) and not (
                 subcmd is None and _is_readonly_bash(cmd, cwd)
@@ -881,18 +954,28 @@ def on_pre_tool(data: Dict[str, Any]) -> int:
     target = guards.resolve(path, cwd)
     what = guards.protected_reason(target, proj.state_dir)
     if what:
+        plan_ref = (
+            f"plan {ctx.ledger['plan_id']}"
+            if (not ctx.corrupt and ctx.ledger.get("plan_id"))
+            else f"plan state in {proj.state_dir}"
+        )
         return block(ctx, "pre-tool", (
-            f"Blocked: {target} is {what} and may not be edited directly while plan "
-            f"{ctx.ledger['plan_id']} is active. Ledger changes go through `{core.cli_cmd()}` "
+            f"Blocked: {target} is {what} and may not be edited directly while {plan_ref} "
+            f"is active. Ledger changes go through `{core.cli_cmd()}` "
             "(use /plan-triage for scope/constraint changes)."))
     if _matches_agent(agent, "phase-verifier"):
         return block(ctx, "pre-tool", "Blocked: plan-engine:phase-verifier is read-only (verify, do not repair).")
-    if lock_msg:
-        return block(ctx, "pre-tool", f"Blocked: {lock_msg}")
-    if ctx.tampered:
-        return block(ctx, "pre-tool", (
-            "Blocked: plan-ledger.json was modified outside ledger-cli.py. Run "
-            f"`{core.cli_cmd()} restore-ledger` and record intended changes via /plan-triage."))
+    if lock_msg or ctx.corrupt or ctx.tampered:
+        if not guards.under(target, plan_root) and guards.outside_root_allowed(target, data.get("scratchpad_dir")):
+            return 0
+        if lock_msg:
+            return block(ctx, "pre-tool", f"Blocked: {lock_msg}")
+        _can_restore, hint = core.tamper_recovery_hint(proj)
+        if ctx.corrupt:
+            return block(ctx, "pre-tool", (
+                f"Blocked: plan-ledger.json and .ledger.last-good.json are both unreadable "
+                f"(corrupt plan state in {proj.state_dir}). {hint}"))
+        return block(ctx, "pre-tool", f"Blocked: plan-ledger.json was modified outside ledger-cli.py. {hint}")
     if ctx.reanchor:
         return block(ctx, "pre-tool", (
             "Blocked: Context compaction or a major requirement shift occurred. Read "
@@ -948,6 +1031,10 @@ def _post_bash_verify_hmac(ctx: Ctx, data: Dict[str, Any]) -> Tuple[Optional[int
     ticket = hs.get_ticket(home, sdir, ticket_id)
     sealed = hs.is_sealed(home, sdir)
 
+    if ticket is not None or os.path.lexists(ctx.proj.path(core.PENDING_CLI_TICKETS)):
+        with contextlib.suppress(*_LOCK_ERRORS):
+            core.clear_pending_cli_ticket(ctx.proj, ticket_id)
+
     if ticket is not None:
         subcmd = str(ticket.get("subcmd") or "")
         if raw_bytes is None:
@@ -964,6 +1051,23 @@ def _post_bash_verify_hmac(ctx: Ctx, data: Dict[str, Any]) -> Tuple[Optional[int
                     ),
                     False,
                 )
+            return (None, False)
+
+        if subcmd in _TAMPER_READONLY_SUBS and (ctx.tampered or ctx.corrupt):
+            if not hs.consume_cli_ticket_and_sign(home, sdir, ticket_id, raw_bytes):
+                return (
+                    block(
+                        ctx,
+                        "post-bash",
+                        "Blocked (HMAC tamper): plan-ledger.json modified during read-only CLI command.",
+                    ),
+                    False,
+                )
+            if ctx.tampered and not ctx.corrupt:
+                from . import render
+
+                with contextlib.suppress(OSError):
+                    render.write_checkpoint(ctx.proj, ctx.ledger, True)
             return (None, False)
 
         led_after, dig_tampered = core.load_ledger(ctx.proj)
@@ -1015,6 +1119,16 @@ def _post_bash_verify_hmac(ctx: Ctx, data: Dict[str, Any]) -> Tuple[Optional[int
                     ),
                     False,
                 )
+            if subcmd == "deactivate" and ctx.tampered:
+                return (
+                    block(
+                        ctx,
+                        "post-bash",
+                        "Blocked (HMAC tamper): plan-ledger.json remains tampered after failed deactivate. "
+                        f"{core.tamper_recovery_hint(ctx.proj)[1]}",
+                    ),
+                    False,
+                )
             if led_after is not None:
                 pre_completed = set(ticket.get("pre_completed") or [])
                 completed_after = [
@@ -1047,7 +1161,8 @@ def _post_bash_verify_hmac(ctx: Ctx, data: Dict[str, Any]) -> Tuple[Optional[int
             ok = hs.consume_cli_ticket_and_sign(home, sdir, ticket_id, raw_bytes)
             if not ok:
                 msg = (
-                    "Blocked (HMAC tamper): restore-ledger refused unauthenticated .ledger.last-good.json."
+                    "Blocked (HMAC tamper): restore-ledger refused unauthenticated .ledger.last-good.json. "
+                    f"{core.tamper_recovery_hint(ctx.proj)[1]}"
                     if subcmd == "restore-ledger"
                     else "Blocked (HMAC tamper): plan-ledger.json modified without valid ticket authorization."
                 )
@@ -1057,30 +1172,39 @@ def _post_bash_verify_hmac(ctx: Ctx, data: Dict[str, Any]) -> Tuple[Optional[int
             return (0, False)
         return (None, True)
 
-    # No matching CLI ticket: enforce seal / digest integrity.
+    # No matching CLI ticket: allow read-only/temp Bash and read-only CLI silently under tamper/corrupt/lockout.
+    lock_msg = core.lockout_reason(ctx.proj)
+    if ctx.tampered or ctx.corrupt or lock_msg:
+        from . import guards
+
+        cwd = _canon(data.get("cwd") or os.getcwd())
+        plan_root = _canon((ctx.ledger or {}).get("project_root") or ctx.proj.root)
+        subcmd, _ts, _tp = guards.ledger_cli_ticket_info(cmd, cwd, sdir, agent)
+        if (
+            _cli_only_in(cmd, subcmd, _TAMPER_READONLY_SUBS)
+            or (
+                subcmd is None
+                and _is_readonly_or_temp_bash(cmd, cwd, plan_root, data.get("scratchpad_dir"))
+            )
+        ) and (raw_bytes is not None or ctx.corrupt):
+            return (None, False)
+
+    # Enforce seal / digest integrity.
     if raw_bytes is None:
         if sealed:
             return (
                 block(
                     ctx,
                     "post-bash",
-                    "Blocked (HMAC tamper): plan-ledger.json was removed without a valid ledger-cli ticket.",
+                    "Blocked (HMAC tamper): plan-ledger.json was removed without a valid ledger-cli ticket. "
+                    f"{core.tamper_recovery_hint(ctx.proj)[1]}",
                 ),
                 False,
             )
         return (None, False)
-    lock_msg = core.lockout_reason(ctx.proj)
     if sealed:
         led_after, dig_tampered = core.load_ledger(ctx.proj)
         if lock_msg and not dig_tampered and led_after is not None:
-            from . import guards
-
-            cwd = _canon(data.get("cwd") or os.getcwd())
-            subcmd, _ts, _tp = guards.ledger_cli_ticket_info(cmd, cwd, sdir, agent)
-            if _cli_only_in(cmd, subcmd, _LOCKOUT_READONLY_SUBS) or (
-                subcmd is None and _is_readonly_bash(cmd, cwd)
-            ):
-                return (None, False)
             return (block(ctx, "post-bash", f"Blocked: {lock_msg}"), False)
         if led_after is None or dig_tampered or not hs.verify_ledger_hmac(
             home, sdir, raw_bytes, seal_if_missing=False
@@ -1092,7 +1216,7 @@ def _post_bash_verify_hmac(ctx: Ctx, data: Dict[str, Any]) -> Tuple[Optional[int
                     ctx,
                     "post-bash",
                     "Blocked (HMAC tamper): plan-ledger.json modified outside a ticketed ledger-cli.py call "
-                    "(host HMAC mismatch).",
+                    f"(host HMAC mismatch). {core.tamper_recovery_hint(ctx.proj)[1]}",
                 ),
                 False,
             )
@@ -1100,7 +1224,12 @@ def _post_bash_verify_hmac(ctx: Ctx, data: Dict[str, Any]) -> Tuple[Optional[int
         return (block(ctx, "post-bash", f"Blocked: {lock_msg}"), False)
     elif ctx.tampered or ctx.corrupt:
         return (
-            block(ctx, "post-bash", "Blocked: plan-ledger.json failed integrity verification after Bash command."),
+            block(
+                ctx,
+                "post-bash",
+                "Blocked: plan-ledger.json failed integrity verification after Bash command. "
+                f"{core.tamper_recovery_hint(ctx.proj)[1]}",
+            ),
             False,
         )
     return (None, True)
@@ -1117,6 +1246,18 @@ def on_post_bash(data: Dict[str, Any]) -> int:
         return 0
     if not ctx.ledger.get("strict_scope_lock", True) or ctx.phase is None or not ctx.proj.is_git:
         return 0
+    if ctx.phase.get("status") == "pending":
+        from . import guards
+
+        ti = data.get("tool_input") or {}
+        raw_cmd = ti.get("command") or ""
+        cmd = raw_cmd if isinstance(raw_cmd, str) else ""
+        cwd = _canon(data.get("cwd") or os.getcwd())
+        agent = data.get("agent_type") or ""
+        if guards.ledger_cli_ticket_subcmd(cmd, cwd, ctx.proj.state_dir, agent) is not None:
+            subcmds = _all_cli_subcmds(cmd)
+            if subcmds and all(s in _PENDING_NON_REPO_SUBS for s in subcmds):
+                return 0
     plan_root = _canon(ctx.ledger.get("project_root") or ctx.proj.root)
     allowed = ctx.phase.get("allowed_paths", [])
     from . import gitops, guards
@@ -1171,7 +1312,7 @@ def on_task_completed(data: Dict[str, Any]) -> int:
     if ctx.corrupt:
         return block(ctx, "task-completed", (
             f"Blocked: plan-ledger.json and .ledger.last-good.json are both unreadable in {ctx.proj.state_dir}; "
-            "recover plan state before marking tasks complete."))
+            f"{core.tamper_recovery_hint(ctx.proj)[1]}"))
     ledger = ctx.ledger
     subject = str(data.get("task_subject") or "")
     task_id = str(data.get("task_id") or "")
@@ -1189,7 +1330,7 @@ def on_task_completed(data: Dict[str, Any]) -> int:
         if ctx.tampered:
             return block(ctx, "task-completed", (
                 f"Blocked: plan-ledger.json failed integrity/HMAC verification in {ctx.proj.state_dir}. "
-                f"Run `{core.cli_cmd()} restore-ledger` first."))
+                f"{core.tamper_recovery_hint(ctx.proj)[1]}"))
         return 0
     lock_msg = core.lockout_reason(ctx.proj)
     if lock_msg:
@@ -1474,7 +1615,7 @@ def on_stop(data: Dict[str, Any]) -> int:
     if ctx.corrupt:
         return block(ctx, "stop", (
             f"Blocked: plan-ledger.json and .ledger.last-good.json are both unreadable in {ctx.proj.state_dir}; "
-            "recover plan state before claiming completion."))
+            f"{core.tamper_recovery_hint(ctx.proj)[1]}"))
     phase = ctx.phase
     lock_msg = core.lockout_reason(ctx.proj)
     if phase is None or phase.get("status") not in ("in_progress", "awaiting_verification"):
