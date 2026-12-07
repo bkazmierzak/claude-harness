@@ -20,7 +20,8 @@ Schema with examples: `${CLAUDE_PLUGIN_ROOT}/schema/plan-ledger.schema.json`.
    command/interpreter you plan to put in `verify_cmd`, and keep only commands that are green,
    deterministic and reasonably fast. If none are green, ask the user which command
    proves "nothing regressed". Never start a plan on a red baseline.
-3. **Draft the spec JSON** in the session scratchpad (or `$TMPDIR`):
+3. **Draft the spec JSON** using the `Write` tool into the session scratchpad or `$TMPDIR`
+   (avoid large inline Bash heredocs):
    - `plan_id`: `<repo-slug>-<plan-slug>`, using only `[A-Za-z0-9_-]`.
    - `global_invariants`: the user's constraints **verbatim**; never paraphrase. Add an optional
      `check_cmd` when one is deterministic.
@@ -47,8 +48,16 @@ Schema with examples: `${CLAUDE_PLUGIN_ROOT}/schema/plan-ledger.schema.json`.
    3. `TaskUpdate` with `addBlockedBy` set to the task IDs of the phase's `blocked_by`.
 
    The subject tag is how the TaskCompleted gate recognises a phase; keep it exact.
-7. **Start.** Run `ledger-cli transition-phase P1 --status in_progress` immediately in this
-   session. It needs a clean tree; ask the user to commit or stash unrelated work if it is dirty.
+7. **Start.** Run `ledger-cli transition-phase <first_active_phase> --status in_progress`
+   (using `first_active_phase` returned by `init`) immediately in this session. It checks for a
+   clean tree:
+   - If all dirty paths belong to `<first_active_phase>`'s `allowed_paths`, confirm with the user
+     that this uncommitted work belongs to `<first_active_phase>`, then re-run with
+     `--allow-in-scope-dirty`.
+   - Otherwise, ask the user to commit or stash unrelated work in their own shell first (Claude
+     runs `transition-phase <first_active_phase> --status in_progress`, and the user pops their
+     stash afterward). Never let the user run mutating `ledger-cli` commands via `!` or Terminal
+     — only Claude's in-session hooks can sign the ledger.
 8. **Orchestrate each phase.** The main session stays a thin orchestrator:
    1. dispatch `plan-engine:phase-implementer` with "Implement <Pn>";
    2. read its receipt; route `scope_requests` through /plan-triage;

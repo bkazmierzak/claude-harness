@@ -11,3 +11,4 @@
 - Plan state lives only on disk: `python3 "$PLAN_ENGINE_CLI" status` (or `"$PLAN_ENGINE_PY" "$PLAN_ENGINE_CLI" status`). Never reconstruct plan, scope or decisions from chat memory or a compaction summary.
 - If an edit is blocked for re-anchoring: read the checkpoint file, then `bash "$PLAN_ENGINE_ACK" <REANCHOR-TOKEN>`.
 - Never edit `plan-ledger.json`, hooks, plugin files, or settings directly, and never bypass hooks (`--no-verify`, `core.hooksPath`).
+- Mutating `ledger-cli.py` commands must only be run by Claude inside the session (never via `!` or Terminal, which leaves ledgers unsigned); user-side recovery for an unsigned ledger is `claude-harness reseal-plan`.
