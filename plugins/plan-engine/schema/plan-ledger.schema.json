@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "plan-ledger.schema.json",
   "title": "plan-engine ledger (plan-ledger.json) and /plan-init spec",
-  "description": "Documentation schema. ledger-cli.py validates specs with an equivalent stdlib validator (plan_engine/ledger.py). An init SPEC is this object without the computed fields (project_root, created_at, active_phase_id, checkpoint_policy, local_settings_applied, engine_version, and per-phase task_id/status/checkpoint_commit/base_commit/started_at/completed_at/test_change_allowlist, per-criterion passes/manual/retired_by). Only ledger-cli.py may write the ledger; out-of-band edits are detected by digest.",
+  "description": "Documentation schema. ledger-cli.py validates specs with an equivalent stdlib validator (plan_engine/ledger.py). An init SPEC is this object without the computed fields (project_root, created_at, active_phase_id, checkpoint_policy, local_settings_applied, engine_version, and per-phase task_id/status/checkpoint_commit/base_commit/started_at/completed_at/adopted_dirty/test_change_allowlist, per-criterion passes/manual/retired_by). Only ledger-cli.py may write the ledger; out-of-band edits are detected by digest.",
   "type": "object",
   "required": ["plan_id", "title", "phases"],
   "properties": {
@@ -64,6 +64,7 @@
           "base_commit": {"type": ["string", "null"], "description": "HEAD when the phase started (diff base for verifier, tamper scan, scope audit)."},
           "started_at": {"type": ["string", "null"]},
           "completed_at": {"type": ["string", "null"]},
+          "adopted_dirty": {"type": "array", "items": {"type": "string"}, "description": "In-scope pre-existing dirty/untracked paths explicitly adopted via --allow-in-scope-dirty at phase start."},
           "test_change_allowlist": {"type": "array", "items": {"type": "string"}, "description": "Test paths an ADR authorized to change (exempt from the tamper scan). Matched exactly like allowed_paths (file-or-prefix or glob), e.g. 'tests/test_p1_' exempts 'tests/test_p1_x.py'."}
         }
       }

@@ -6500,5 +6500,284 @@ class TestWindowsPortability(unittest.TestCase):
             self.assertIsNotNone(guards.check_bash(bad, "/tmp/repo", state, "", scope=scope), bad)
 
 
+class TestV031Task3GitopsCoreSchema(unittest.TestCase):
+    """Task 3 TDD tests: rename-aware gitops, raw-byte restore, Layer B tickets, tamper_recovery_hint & schema."""
+
+    def setUp(self):
+        _isolate_git_config(self)
+
+    def _init_repo(self, root: str) -> None:
+        run = lambda *a: subprocess.run(["git", "-C", root, *a], check=True, capture_output=True)  # noqa: E731
+        run("init", "-q", "-b", "main")
+        run("config", "user.email", "t@example.invalid")
+        run("config", "user.name", "t")
+        run("config", "commit.gpgsign", "false")
+        empty_excl = os.path.join(root, ".git", "empty-excludes")
+        w(empty_excl, "")
+        run("config", "core.excludesfile", empty_excl.replace("\\", "/"))
+        os.makedirs(os.path.join(root, "outside"), exist_ok=True)
+        os.makedirs(os.path.join(root, "src"), exist_ok=True)
+        os.makedirs(os.path.join(root, ".claude"), exist_ok=True)
+        w(os.path.join(root, "outside", "a.py"), "a = 1\n")
+        w(os.path.join(root, "outside", "c.py"), "c = 1\n")
+        w(os.path.join(root, "src", "keep.py"), "k = 1\n")
+        w(os.path.join(root, ".claude", "settings.local.json"), "{}\n")
+        run("add", "-A")
+        run("commit", "-qm", "init")
+
+    def test_gitops_rename_status_and_changed_since(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = os.path.realpath(d)
+            self._init_repo(root)
+            base = gitops.head(root)
+            subprocess.run(["git", "-C", root, "mv", "outside/a.py", "src/b.py"], check=True, capture_output=True)
+
+            st = gitops.status(root, True)
+            self.assertEqual(st["dirty"], ["outside/a.py", "src/b.py"])
+            self.assertEqual(gitops.changed_since(root, base), ["outside/a.py", "src/b.py"])
+
+            # Recreating outside/a.py creates both rename record + untracked/modified origPath -> deduplicated & sorted
+            w(os.path.join(root, "outside", "a.py"), "recreated\n")
+            st_dup = gitops.status(root, True)
+            self.assertEqual(st_dup["dirty"], ["outside/a.py", "src/b.py"])
+
+            # Commit the rename and verify changed_since(base) still reports both origPath and newPath
+            subprocess.run(["git", "-C", root, "add", "-A"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", root, "commit", "-qm", "rename"], check=True, capture_output=True)
+            self.assertEqual(gitops.changed_since(root, base), ["outside/a.py", "src/b.py"])
+
+            # Excluded origPath is filtered while newPath is kept; excluded newPath is filtered while origPath is kept
+            subprocess.run(["git", "-C", root, "mv", ".claude/settings.local.json", "src/moved.json"],
+                           check=True, capture_output=True)
+            os.makedirs(os.path.join(root, ".claude", "plan-state"), exist_ok=True)
+            subprocess.run(["git", "-C", root, "mv", "outside/c.py", ".claude/plan-state/c.py"],
+                           check=True, capture_output=True)
+            st_excl = gitops.status(root, True)
+            self.assertEqual(st_excl["dirty"], ["outside/c.py", "src/moved.json"])
+
+    def test_core_restore_from_bytes_raw_exactness_and_last_sealed(self):
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h, \
+                mock.patch.dict(os.environ, _home_env(h, CLAUDE_PLAN_STATE_HOME=os.path.join(h, ".claude", "plan-state"))):
+            d, h = os.path.realpath(d), os.path.realpath(h)
+            p = core.Project(d)
+            led = ledger.build_ledger(SPEC, p.root)
+            with core.Lock(p.state_dir):
+                core.save_ledger(p, led)
+            # save_ledger must NEVER create or overwrite LAST_SEALED
+            self.assertFalse(os.path.exists(p.path(core.LAST_SEALED)))
+
+            # 4-space non-canonical formatting (distinct from save_ledger's 2-space json.dumps)
+            led_4 = copy.deepcopy(led)
+            led_4["title"] = "Four Space Title"
+            raw_4 = (json.dumps(led_4, indent=4, ensure_ascii=False) + "\n").encode("utf-8")
+            self.assertIn(b"\n    \"plan_id\"", raw_4)
+
+            with core.Lock(p.state_dir):
+                restored = core.restore_from_bytes(p, raw_4)
+            self.assertEqual(restored["title"], "Four Space Title")
+            with open(p.path(core.LEDGER), "rb") as fh:
+                self.assertEqual(fh.read(), raw_4)
+            with open(p.path(core.LAST_GOOD), "rb") as fh:
+                self.assertEqual(fh.read(), raw_4)
+            self.assertEqual(r(p.path(core.DIGEST)).strip(), core.ledger_digest(led_4))
+            loaded, tampered = core.load_ledger(p)
+            self.assertFalse(tampered)
+            self.assertEqual(loaded["title"], "Four Space Title")
+
+            # Invalid/corrupt/non-dict payloads are rejected without touching existing files
+            for bad in (b"\xff\xfe", b"{not json", b"[1, 2]", b'"hello"', b"null", b"42"):
+                with self.assertRaises(EngineError, msg=repr(bad)):
+                    core.restore_from_bytes(p, bad)
+            with open(p.path(core.LEDGER), "rb") as fh:
+                self.assertEqual(fh.read(), raw_4)
+            with open(p.path(core.LAST_GOOD), "rb") as fh:
+                self.assertEqual(fh.read(), raw_4)
+
+            # save_ledger preserves existing LAST_SEALED untouched
+            with open(p.path(core.LAST_SEALED), "wb") as fh:
+                fh.write(raw_4)
+            led_2 = copy.deepcopy(led_4)
+            led_2["title"] = "Mutated 2-space"
+            with core.Lock(p.state_dir):
+                core.save_ledger(p, led_2)
+            with open(p.path(core.LAST_SEALED), "rb") as fh:
+                self.assertEqual(fh.read(), raw_4)
+
+            # Tamper LEDGER and verify restore_last_sealed prefers LAST_SEALED exact raw bytes
+            w(p.path(core.LEDGER), "{tampered")
+            with core.Lock(p.state_dir):
+                res_sealed = core.restore_last_sealed(p)
+            self.assertEqual(res_sealed["title"], "Four Space Title")
+            with open(p.path(core.LEDGER), "rb") as fh:
+                self.assertEqual(fh.read(), raw_4)
+            with open(p.path(core.LAST_GOOD), "rb") as fh:
+                self.assertEqual(fh.read(), raw_4)
+            self.assertFalse(core.load_ledger(p)[1])
+
+            # Corrupt LAST_SEALED must fail closed rather than silently falling back to LAST_GOOD
+            with open(p.path(core.LAST_SEALED), "wb") as fh:
+                fh.write(b"{corrupt")
+            with self.assertRaises(EngineError):
+                core.restore_last_sealed(p)
+
+            # When LAST_SEALED is absent, restore_last_sealed falls back to LAST_GOOD exact raw bytes
+            os.remove(p.path(core.LAST_SEALED))
+            raw_good_4 = (json.dumps(led_2, indent=4, ensure_ascii=False) + "\n").encode("utf-8")
+            with open(p.path(core.LAST_GOOD), "wb") as fh:
+                fh.write(raw_good_4)
+            w(p.path(core.LEDGER), "{tampered")
+            with core.Lock(p.state_dir):
+                res_fb = core.restore_last_sealed(p)
+            self.assertEqual(res_fb["title"], "Mutated 2-space")
+            with open(p.path(core.LEDGER), "rb") as fh:
+                self.assertEqual(fh.read(), raw_good_4)
+
+            # restore_last_good also preserves exact raw bytes and raises EngineError if missing
+            w(p.path(core.LEDGER), "{tampered2")
+            with core.Lock(p.state_dir):
+                core.restore_last_good(p)
+            with open(p.path(core.LEDGER), "rb") as fh:
+                self.assertEqual(fh.read(), raw_good_4)
+            os.remove(p.path(core.LAST_GOOD))
+            with self.assertRaises(EngineError):
+                core.restore_last_good(p)
+
+    def test_core_pending_cli_tickets_lifecycle(self):
+        self.assertEqual(core.LAST_SEALED, ".ledger.last-sealed.json")
+        self.assertEqual(core.SEALED_MARKER, ".sealed")
+        self.assertEqual(core.PENDING_CLI_TICKETS, ".pending-cli-tickets.json")
+        self.assertEqual(core.PENDING_TICKET_TTL, 60.0)
+
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h, \
+                mock.patch.dict(os.environ, _home_env(h, CLAUDE_PLAN_STATE_HOME=os.path.join(h, ".claude", "plan-state"))):
+            d, h = os.path.realpath(d), os.path.realpath(h)
+            p = core.Project(d)
+            # No phantom state_dir creation on read/clear when missing
+            self.assertFalse(core.has_live_pending_cli_ticket(p, "mark-criterion"))
+            core.clear_pending_cli_ticket(p, "missing")
+            self.assertFalse(os.path.exists(p.state_dir))
+
+            now = [1000.0]
+            with mock.patch("plan_engine.core.time.time", side_effect=lambda: now[0]):
+                core.record_pending_cli_ticket(p, "t1", "mark-criterion")
+                core.record_pending_cli_ticket(p, "t2", "link-task")
+                tpath = p.path(core.PENDING_CLI_TICKETS)
+                self.assertTrue(os.path.isfile(tpath))
+                if sys.platform != "win32":
+                    self.assertEqual(os.stat(tpath).st_mode & 0o777, 0o600)
+                data = json.loads(r(tpath))
+                self.assertEqual(set(data.keys()), {"t1", "t2"})
+                self.assertEqual(data["t1"]["subcmd"], "mark-criterion")
+                self.assertEqual(data["t1"]["expires_at"], 1060.0)
+                self.assertTrue(core.has_live_pending_cli_ticket(p, "mark-criterion"))
+                self.assertTrue(core.has_live_pending_cli_ticket(p, "link-task"))
+                self.assertFalse(core.has_live_pending_cli_ticket(p, "log-adr"))
+
+                # Clearing one ticket preserves the concurrent ticket
+                core.clear_pending_cli_ticket(p, "t1")
+                self.assertFalse(core.has_live_pending_cli_ticket(p, "mark-criterion"))
+                self.assertTrue(core.has_live_pending_cli_ticket(p, "link-task"))
+                self.assertEqual(set(json.loads(r(tpath)).keys()), {"t2"})
+
+                # Clearing the last ticket removes the file
+                core.clear_pending_cli_ticket(p, "t2")
+                self.assertFalse(os.path.exists(tpath))
+
+                # "chained" matches chainable mutating subcommands only
+                core.record_pending_cli_ticket(p, "tchain", "chained")
+                for sub in ("mark-criterion", "link-task", "log-adr", "transition-phase"):
+                    self.assertTrue(core.has_live_pending_cli_ticket(p, sub), sub)
+                for sub in ("init", "deactivate", "restore-ledger", "record-verdict", "status"):
+                    self.assertFalse(core.has_live_pending_cli_ticket(p, sub), sub)
+
+                # TTL expiry and pruning on write/clear
+                now[0] = 1059.9
+                self.assertTrue(core.has_live_pending_cli_ticket(p, "mark-criterion"))
+                now[0] = 1060.0
+                self.assertFalse(core.has_live_pending_cli_ticket(p, "mark-criterion"))
+
+                # Recording new ticket prunes expired tchain; clearing another id removes file when only expired left
+                core.record_pending_cli_ticket(p, "tfresh", "log-adr", ttl=10.0)
+                self.assertEqual(set(json.loads(r(tpath)).keys()), {"tfresh"})
+                now[0] = 1075.0
+                core.clear_pending_cli_ticket(p, "nonexistent")
+                self.assertFalse(os.path.exists(tpath))
+
+                # Re-entrant Lock compatibility (nested inside Lock(p.state_dir))
+                with core.Lock(p.state_dir):
+                    core.record_pending_cli_ticket(p, "tnest", "mark-criterion")
+                    self.assertTrue(core.has_live_pending_cli_ticket(p, "mark-criterion"))
+                    core.clear_pending_cli_ticket(p, "tnest")
+                    self.assertFalse(core.has_live_pending_cli_ticket(p, "mark-criterion"))
+
+    def test_core_can_restore_trusted_and_tamper_recovery_hint(self):
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
+            d, h = os.path.realpath(d), os.path.realpath(h)
+            plan_home = os.path.join(h, ".claude", "plan-state")
+            with mock.patch.dict(os.environ, _home_env(h, CLAUDE_PLAN_STATE_HOME=plan_home), clear=False):
+                # Unhardened mode: depends on LAST_GOOD existence
+                p = core.Project(d)
+                led = ledger.build_ledger(SPEC, p.root)
+                with core.Lock(p.state_dir):
+                    core.save_ledger(p, led)
+                self.assertTrue(core.can_restore_trusted(p))
+                ok, hint = core.tamper_recovery_hint(p)
+                self.assertTrue(ok)
+                self.assertEqual(hint, f"Run `{core.cli_cmd()} restore-ledger` to restore the last signed ledger.")
+
+                os.remove(p.path(core.LAST_GOOD))
+                self.assertFalse(core.can_restore_trusted(p))
+                ok2, hint2 = core.tamper_recovery_hint(p)
+                self.assertFalse(ok2)
+                self.assertEqual(
+                    hint2,
+                    f'No trusted restore snapshot exists. Inspect `plan-ledger.json` and run '
+                    f'`claude-harness reseal-plan "{p.root}"` in your terminal '
+                    f'(or abandon with `{core.cli_cmd()} deactivate --abandon --reason "..." --prompt latest`).',
+                )
+
+                # Hardened POSIX sealed plan: uses hs.can_restore_trusted
+                if sys.platform != "win32":
+                    with core.Lock(p.state_dir):
+                        core.save_ledger(p, led)
+                    _harden_temp_home(h)
+                    hs = core.harness_state()
+                    self.assertIsNotNone(hs)
+                    sig = hs.sign_ledger_host(h, p.state_dir, core.read_ledger_bytes(p))
+                    self.assertIsNotNone(sig)
+                    self.assertTrue(core.can_restore_trusted(p))
+                    ok3, hint3 = core.tamper_recovery_hint(p)
+                    self.assertTrue(ok3)
+                    self.assertIn("restore-ledger", hint3)
+
+                    # Delete all trusted snapshots -> unrecoverable -> reseal-plan hint
+                    snap = hs._plan_sealed_snapshot_path(h, p.state_dir)
+                    for path in (snap, p.path(core.LAST_SEALED), p.path(core.LAST_GOOD)):
+                        if os.path.exists(path):
+                            os.remove(path)
+                    self.assertFalse(core.can_restore_trusted(p))
+                    ok4, hint4 = core.tamper_recovery_hint(p)
+                    self.assertFalse(ok4)
+                    self.assertIn(f'claude-harness reseal-plan "{p.root}"', hint4)
+
+                    # Restore snapshot, then rotate key (needs_reseal=True) -> unrecoverable
+                    with core.Lock(p.state_dir):
+                        core.save_ledger(p, led)
+                    hs.sign_ledger_host(h, p.state_dir, core.read_ledger_bytes(p))
+                    hs.purge_untrusted_state_and_rotate_key(h)
+                    self.assertFalse(core.can_restore_trusted(p))
+                    ok5, hint5 = core.tamper_recovery_hint(p)
+                    self.assertFalse(ok5)
+                    self.assertIn("claude-harness reseal-plan", hint5)
+
+    def test_schema_documents_adopted_dirty(self):
+        with open(core.SCHEMA_PATH, encoding="utf-8") as fh:
+            schema = json.load(fh)
+        phase_props = schema["properties"]["phases"]["items"]["properties"]
+        self.assertIn("adopted_dirty", phase_props)
+        self.assertEqual(phase_props["adopted_dirty"]["type"], "array")
+        self.assertEqual(phase_props["adopted_dirty"]["items"], {"type": "string"})
+
+
 if __name__ == "__main__":
     unittest.main()
