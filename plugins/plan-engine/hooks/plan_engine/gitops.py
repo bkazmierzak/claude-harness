@@ -113,10 +113,12 @@ def status(root: str, is_git: bool) -> Dict[str, object]:
             dirty.append(parts[-1])
         elif tok[0] == "2":
             dirty.append(tok.split(" ", 9)[-1])
-            i += 1  # origPath follows as its own token
+            if i < len(tokens) and tokens[i]:
+                dirty.append(tokens[i])  # origPath: never drop rename/copy source
+            i += 1
         elif tok[0] == "?":
             dirty.append(tok[2:])
-    dirty = [p for p in dirty if not excluded(p)]
+    dirty = sorted({p for p in dirty if not excluded(p)})
     return {"git": True, "branch": branch, "head": head, "dirty": dirty}
 
 
@@ -298,7 +300,7 @@ def _fs_fingerprint(root: str, extra_excluded: Tuple[str, ...], cap: int = 50000
 
 def changed_since(root: str, base: str) -> List[str]:
     """Tracked files differing between base and the working tree, plus untracked files."""
-    out = git(root, "diff", "--name-only", "-z", base, "--")
+    out = git(root, "diff", "--name-only", "--no-renames", "-z", base, "--")
     paths = {p for p in out.stdout.split("\0") if p}
     ut = git(root, "ls-files", "--others", "--exclude-standard", "-z")
     paths.update(p for p in ut.stdout.split("\0") if p)

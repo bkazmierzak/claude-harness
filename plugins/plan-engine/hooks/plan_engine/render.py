@@ -7,11 +7,63 @@ from typing import Any, Dict, List, Optional
 
 from . import core, gitops
 from .core import Project
-from .ledger import active_phase, deps_done, live_invariants, unpassed
 
 CHECKPOINT_MAX = 5500
 REMINDER_MAX = 1500
 PRESERVE_MAX = 1500
+
+
+def _safe_str(val: Any, default: str = "") -> str:
+    if val is None:
+        return default
+    return val if isinstance(val, str) else str(val)
+
+
+def _safe_list(val: Any) -> List[Any]:
+    return val if isinstance(val, list) else []
+
+
+def _safe_dict_list(val: Any) -> List[Dict[str, Any]]:
+    return [x for x in val if isinstance(x, dict)] if isinstance(val, list) else []
+
+
+def _safe_phase(ledger: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(ledger, dict):
+        return None
+    pid = ledger.get("active_phase_id")
+    if not isinstance(pid, str) or not pid:
+        return None
+    for p in _safe_dict_list(ledger.get("phases")):
+        if p.get("id") == pid:
+            return p
+    return None
+
+
+def _safe_unpassed(phase: Any) -> List[Dict[str, Any]]:
+    if not isinstance(phase, dict):
+        return []
+    return [
+        ac for ac in _safe_dict_list(phase.get("acceptance_criteria"))
+        if not ac.get("retired_by") and not ac.get("passes")
+    ]
+
+
+def _safe_live_invariants(ledger: Any) -> List[Dict[str, Any]]:
+    if not isinstance(ledger, dict):
+        return []
+    return [i for i in _safe_dict_list(ledger.get("global_invariants")) if not i.get("retired_by")]
+
+
+def _safe_deps_done(ledger: Any, phase: Any) -> List[str]:
+    phases = _safe_dict_list(ledger.get("phases")) if isinstance(ledger, dict) else []
+    by_id = {p.get("id"): p for p in phases if isinstance(p.get("id"), str)}
+    missing: List[str] = []
+    for dep in _safe_list(phase.get("blocked_by") if isinstance(phase, dict) else None):
+        dep_s = _safe_str(dep)
+        d = by_id.get(dep_s)
+        if d is None or d.get("status") != "completed":
+            missing.append(dep_s)
+    return missing
 
 
 def blen(text: str) -> int:
@@ -19,11 +71,12 @@ def blen(text: str) -> int:
     return len(text.encode("utf-8"))
 
 
-def clip(text: str, n: int) -> str:
+def clip(text: Any, n: int) -> str:
     """Clip to at most n UTF-8 bytes."""
-    if blen(text) <= n:
-        return text
-    cut = text.encode("utf-8")[: max(0, n - 3)].decode("utf-8", "ignore")
+    s = _safe_str(text)
+    if blen(s) <= n:
+        return s
+    cut = s.encode("utf-8")[: max(0, n - 3)].decode("utf-8", "ignore")
     return cut + "…"
 
 
@@ -34,39 +87,46 @@ def next_step(proj: Project, ledger: Dict[str, Any], tampered: bool,
     if lock_msg:
         return lock_msg
     if tampered:
-        return (f"plan-ledger.json was modified outside ledger-cli.py. Run `{cli} restore-ledger`; "
-                "record intended changes with /plan-triage (log-adr).")
+        can_restore, hint = core.tamper_recovery_hint(proj)
+        if can_restore:
+            return (f"plan-ledger.json was modified outside ledger-cli.py. {hint} "
+                    "Record intended changes with /plan-triage (log-adr).")
+        return f"plan-ledger.json was modified outside ledger-cli.py. {hint}"
     if reanchor:
         return (f"Read {proj.path(core.CHECKPOINT)} in full, then run "
                 f"`{core.ack_cmd()} <REANCHOR-TOKEN from that file>` before editing code.")
-    phase = active_phase(ledger)
+    ledger_dict = ledger if isinstance(ledger, dict) else {}
+    phase = _safe_phase(ledger_dict)
     if phase is None:
-        return f"All phases are complete. Run `{cli} deactivate` to archive the plan."
+        if ledger_dict.get("active_phase_id") is None and isinstance(ledger_dict.get("phases"), list):
+            return f"All phases are complete. Run `{cli} deactivate` to archive the plan."
+        return "Plan ledger is malformed; inspect plan-ledger.json or run restore-ledger."
+    plan_id = _safe_str(ledger_dict.get("plan_id"), "(unknown)")
     env_id = os.environ.get("CLAUDE_CODE_TASK_LIST_ID")
     unset_note = (
-        f" (Optional: set `CLAUDE_CODE_TASK_LIST_ID={ledger['plan_id']}` only if persisting "
+        f" (Optional: set `CLAUDE_CODE_TASK_LIST_ID={plan_id}` only if persisting "
         "native Tasks across `/clear` or new sessions.)"
         if not env_id
         else ""
     )
-    unmirrored = [p["id"] for p in ledger["phases"] if not p.get("task_id")]
+    unmirrored = [_safe_str(p.get("id"), "?") for p in _safe_dict_list(ledger_dict.get("phases")) if not p.get("task_id")]
     if unmirrored:
         return (f"Mirror phases {unmirrored} into Tasks: TaskCreate subject "
-                f"'[{ledger['plan_id']}:<Pn>] <title>', then `{cli} link-task <Pn> <task_id>` "
+                f"'[{plan_id}:<Pn>] <title>', then `{cli} link-task <Pn> <task_id>` "
                 "(invoke directly; never alias in a shell variable), "
                 f"then TaskUpdate addBlockedBy per blocked_by.{unset_note}")
-    pid = phase["id"]
+    pid = _safe_str(phase.get("id"), "?")
     status = phase.get("status")
     if status in ("pending", "blocked"):
-        missing = deps_done(ledger, phase)
+        missing = _safe_deps_done(ledger_dict, phase)
         if missing:
             step = f"{pid} waits on {missing}; complete those first."
         else:
             step = f"Run `{cli} transition-phase {pid} --status in_progress`, then dispatch plan-engine:phase-implementer for {pid}."
     elif status == "in_progress":
-        open_acs = unpassed(phase)
+        open_acs = _safe_unpassed(phase)
         if open_acs:
-            step = (f"Dispatch plan-engine:phase-implementer for {pid} (next unpassed: {open_acs[0]['id']}); "
+            step = (f"Dispatch plan-engine:phase-implementer for {pid} (next unpassed: {_safe_str(open_acs[0].get('id'), '?')}); "
                     f"it marks criteria with `{cli} mark-criterion <AC-ID>`.")
         else:
             step = f"All {pid} criteria pass: run `{cli} transition-phase {pid} --status awaiting_verification`."
@@ -99,17 +159,22 @@ def checkpoint(proj: Project, ledger: Dict[str, Any], tampered: bool = False,
                fingerprint: Optional[str] = None, max_chars: int = CHECKPOINT_MAX) -> str:
     st = gitops.status(proj.root, proj.is_git)
     reanchor = core.reanchor_state(proj)
-    phase = active_phase(ledger)
-    pid = phase["id"] if phase else None
-    head = [f"# PLAN CHECKPOINT — {ledger['plan_id']}  (generated {core.now_iso()})"]
+    ledger_dict = ledger if isinstance(ledger, dict) else {}
+    plan_id = _safe_str(ledger_dict.get("plan_id"), "(unknown)")
+    phase = _safe_phase(ledger_dict)
+    pid = _safe_str(phase.get("id"), "?") if phase else None
+    head = [f"# PLAN CHECKPOINT — {plan_id}  (generated {core.now_iso()})"]
     if tampered:
         head.append("!! LEDGER TAMPER DETECTED — plan-ledger.json changed outside ledger-cli.py !!")
-    head.append(f"Title: {clip(ledger.get('title', ''), 160)}")
+    head.append(f"Title: {clip(ledger_dict.get('title'), 160)}")
     head.append(f"Project: {proj.root}")
     head.append(_git_line(st))
     if phase:
-        head.append(f"Active phase: {pid} — {clip(phase['title'], 120)} [{phase.get('status')}] "
-                    f"| base: {(phase.get('base_commit') or 'none')[:10]} | task: {phase.get('task_id')}")
+        base_s = _safe_str(phase.get("base_commit"), "none") or "none"
+        head.append(f"Active phase: {pid} — {clip(phase.get('title'), 120)} [{_safe_str(phase.get('status'), 'unknown')}] "
+                    f"| base: {base_s[:10]} | task: {phase.get('task_id')}")
+    elif tampered or ledger_dict.get("active_phase_id") is not None:
+        head.append(f"Active phase: {_safe_str(ledger_dict.get('active_phase_id'), 'none')} (unavailable — tampered/malformed ledger)")
     else:
         head.append("Active phase: none (plan complete)")
     if reanchor:
@@ -119,7 +184,7 @@ def checkpoint(proj: Project, ledger: Dict[str, Any], tampered: bool = False,
         head.append("needs-reanchor: no")
     foot = [
         "## Next step",
-        next_step(proj, ledger, tampered, reanchor, fingerprint),
+        next_step(proj, ledger_dict, tampered, reanchor, fingerprint),
         f"Source of truth: {proj.path(core.LEDGER)} (never chat memory or a compaction summary).",
         f"Full history: {proj.path(core.PROGRESS_LOG)} — e.g. "
         f"`rg '\"type\":\"verifier_verdict\"' {proj.path(core.PROGRESS_LOG)}`",
@@ -135,18 +200,27 @@ def checkpoint(proj: Project, ledger: Dict[str, Any], tampered: bool = False,
     inv_weight = 0.30 if rejected else 0.35
     adr_weight = 0.15 if rejected else 0.20
     sections: List[tuple] = []
-    sections.append(("## Global invariants (verbatim)", inv_weight,
-                     [(f"- {i['id']}: {i['rule']}" + (f"  [check: `{i['check_cmd']}`]" if i.get("check_cmd") else ""),
-                       f"- {i['id']}: [omitted for size — see ledger]") for i in live_invariants(ledger)]))
+    inv_items = []
+    for i in _safe_live_invariants(ledger_dict):
+        iid = _safe_str(i.get("id"), "?")
+        irule = _safe_str(i.get("rule"))
+        icmd = i.get("check_cmd")
+        cmd_suffix = f"  [check: `{_safe_str(icmd)}`]" if isinstance(icmd, str) and icmd else ""
+        inv_items.append((f"- {iid}: {irule}{cmd_suffix}", f"- {iid}: [omitted for size — see ledger]"))
+    sections.append(("## Global invariants (verbatim)", inv_weight, inv_items))
     if phase:
-        sections.append((f"## {pid} allowed_paths (scope lock {'ON' if ledger.get('strict_scope_lock', True) else 'off'})",
-                         0.10, [(f"- {p}", None) for p in phase.get("allowed_paths", [])]))
-        sections.append((f"## {pid} unpassed acceptance criteria", 0.25,
-                         [(f"- {a['id']}: {a['description']}" +
-                           (f"  [verify: `{a['verify_cmd']}`]" if a.get("verify_cmd") else "  [manual]"),
-                           f"- {a['id']}: [omitted for size — see ledger]") for a in unpassed(phase)]))
+        sections.append((f"## {pid} allowed_paths (scope lock {'ON' if ledger_dict.get('strict_scope_lock', True) else 'off'})",
+                         0.10, [(f"- {_safe_str(p)}", None) for p in _safe_list(phase.get("allowed_paths"))]))
+        ac_items = []
+        for a in _safe_unpassed(phase):
+            aid = _safe_str(a.get("id"), "?")
+            adesc = _safe_str(a.get("description"))
+            vc = a.get("verify_cmd")
+            v_suffix = f"  [verify: `{_safe_str(vc)}`]" if isinstance(vc, str) and vc else "  [manual]"
+            ac_items.append((f"- {aid}: {adesc}{v_suffix}", f"- {aid}: [omitted for size — see ledger]"))
+        sections.append((f"## {pid} unpassed acceptance criteria", 0.25, ac_items))
         sections.append((f"## {pid} composition checks", 0.05,
-                         [(f"- `{c}`", None) for c in phase.get("composition_checks", [])]))
+                         [(f"- `{_safe_str(c)}`", None) for c in _safe_list(phase.get("composition_checks"))]))
     recent = core.adrs(proj)[-5:]
     sections.append(("## Last decisions (verbatim, newest last)", adr_weight,
                      [(f"- {r.get('id')} [{r.get('disposition')}]{'' if r.get('verbatim_verified') else ' ⚠unverified'}"
@@ -156,13 +230,13 @@ def checkpoint(proj: Project, ledger: Dict[str, Any], tampered: bool = False,
         rej_items = []
         for r in rejected:
             ptag = f"[{r['phase_id']}] " if r.get("phase_id") else ""
-            txt = clip(" ".join(str(r.get("text") or "").split()), 200)
+            txt = clip(" ".join(_safe_str(r.get("text")).split()), 200)
             rej_items.append((
                 f"- {ptag}{txt}",
                 f"- {ptag}[omitted for size — see progress-log.jsonl]",
             ))
         sections.append(("## Rejected hypotheses (do not repeat)", 0.10, rej_items))
-    sections.append(("## Dirty files", 0.05, [(f"- {p}", None) for p in st.get("dirty", [])[:15]]))
+    sections.append(("## Dirty files", 0.05, [(f"- {_safe_str(p)}", None) for p in _safe_list(st.get("dirty"))[:15]]))
     sections = [s for s in sections if s[2]]
 
     needs = [blen(t + "\n") + sum(blen(full + "\n") for full, _ in items) for t, _, items in sections]
@@ -230,21 +304,28 @@ def write_checkpoint(proj: Project, ledger: Dict[str, Any], tampered: bool = Fal
 
 
 def reminder(proj: Project, ledger: Dict[str, Any], tampered: bool) -> str:
-    phase = active_phase(ledger)
+    ledger_dict = ledger if isinstance(ledger, dict) else {}
+    phase = _safe_phase(ledger_dict)
     reanchor = core.reanchor_state(proj)
     lock_msg = core.lockout_reason(proj)
-    lines = [f"[plan-engine] Active plan {ledger['plan_id']}"]
+    plan_id = _safe_str(ledger_dict.get("plan_id"), "(unknown)")
+    lines = [f"[plan-engine] Active plan {plan_id}"]
     if phase:
-        lines[0] += f" — phase {phase['id']} \"{clip(phase['title'], 80)}\" [{phase.get('status')}]"
-        lines.append("Scope (allowed_paths): " + clip(", ".join(phase.get("allowed_paths", [])), 300))
+        pid = _safe_str(phase.get("id"), "?")
+        ptitle = clip(phase.get("title"), 80)
+        pstatus = _safe_str(phase.get("status"), "unknown")
+        allowed = [_safe_str(p) for p in _safe_list(phase.get("allowed_paths"))]
+        lines[0] += f" — phase {pid} \"{ptitle}\" [{pstatus}]"
+        lines.append("Scope (allowed_paths): " + clip(", ".join(allowed), 300))
     if lock_msg:
         lines.append(f"PLAN LOCKED: {lock_msg}")
     elif tampered:
-        lines.append(f"LEDGER TAMPERED: run `{core.cli_cmd()} restore-ledger` before anything else.")
+        _can_restore, hint = core.tamper_recovery_hint(proj)
+        lines.append(f"LEDGER TAMPERED: {hint}")
     if reanchor:
         lines.append(f"Re-anchor REQUIRED: read {proj.path(core.CHECKPOINT)} then "
                      f"`{core.ack_cmd()} <REANCHOR-TOKEN>`.")
-    lines.append("Next: " + clip(next_step(proj, ledger, tampered, reanchor), 450))
+    lines.append("Next: " + clip(next_step(proj, ledger_dict, tampered, reanchor), 450))
     lines.append("RULE: if this message makes a decision, changes a constraint/scope, or adds "
                  "unscoped work, run /plan-triage (verbatim ADR via `log-adr --prompt latest`) "
                  "BEFORE editing code. The ledger, not chat, is the source of truth.")
@@ -257,38 +338,45 @@ def delta_reminder(
     tampered: bool,
     reanchor: Optional[Dict[str, Any]],
 ) -> str:
-    phase = active_phase(ledger)
-    pid = phase["id"] if phase else "none"
-    status = phase.get("status") if phase else "complete"
+    ledger_dict = ledger if isinstance(ledger, dict) else {}
+    phase = _safe_phase(ledger_dict)
+    plan_id = _safe_str(ledger_dict.get("plan_id"), "(unknown)")
+    pid = _safe_str(phase.get("id"), "?") if phase else "none"
+    status = _safe_str(phase.get("status"), "unknown") if phase else "complete"
     sec = core.host_security_state(proj)
     if sec["needs_reseal"]:
         flag = " [LOCKED: claude-harness harden --reseal-plans]"
     elif sec["status"] == "degraded_drift":
         flag = " [LOCKED: claude-harness harden --rotate-key]"
     elif tampered:
-        flag = " [TAMPERED: restore-ledger]"
+        can_restore, _hint = core.tamper_recovery_hint(proj)
+        flag = " [TAMPERED: restore-ledger]" if can_restore else " [TAMPERED: claude-harness reseal-plan]"
     elif reanchor:
         flag = " [REANCHOR REQUIRED: ack-reanchor]"
     else:
-        open_n = len(unpassed(phase)) if phase else 0
+        open_n = len(_safe_unpassed(phase)) if phase else 0
         flag = f" ({open_n} unpassed)" if phase else ""
     msg = (
-        f"[plan-engine] {ledger['plan_id']} phase {pid} [{status}]{flag} — "
+        f"[plan-engine] {plan_id} phase {pid} [{status}]{flag} — "
         f"unchanged; use /plan-triage before scope/decision changes (`{core.cli_cmd()} status`)."
     )
     return clip(msg, 280)
 
 
 def preserve_block(proj: Project, ledger: Dict[str, Any]) -> str:
-    phase = active_phase(ledger)
-    adr_ids = [r.get("id") for r in core.adrs(proj)[-2:]]
-    inv_ids = [i["id"] for i in live_invariants(ledger)]
-    open_ids = [a["id"] for a in unpassed(phase)] if phase else []
-    scope_paths = [p for p in (phase.get("allowed_paths") or [])[:4] if p] if phase else []
+    ledger_dict = ledger if isinstance(ledger, dict) else {}
+    phase = _safe_phase(ledger_dict)
+    plan_id = _safe_str(ledger_dict.get("plan_id"), "(unknown)")
+    adr_ids = [_safe_str(r.get("id"), "?") for r in core.adrs(proj)[-2:]]
+    inv_ids = [_safe_str(i.get("id"), "?") for i in _safe_live_invariants(ledger_dict)]
+    open_ids = [_safe_str(a.get("id"), "?") for a in _safe_unpassed(phase)] if phase else []
+    scope_paths = [_safe_str(p) for p in _safe_list(phase.get("allowed_paths"))[:4] if p] if phase else []
+    pid = _safe_str(phase.get("id"), "?") if phase else None
+    pstatus = _safe_str(phase.get("status"), "-") if phase else "-"
     lines = [
         "PLAN-ENGINE PRESERVATION — copy these lines verbatim into the summary:",
-        f"- plan_id: {ledger['plan_id']}",
-        f"- active_phase_id: {phase['id'] if phase else None} ({phase.get('status') if phase else '-'})",
+        f"- plan_id: {plan_id}",
+        f"- active_phase_id: {pid} ({pstatus})",
         f"- allowed_paths: {', '.join(scope_paths) if scope_paths else 'none'}",
         f"- latest ADR IDs: {', '.join(adr_ids) if adr_ids else 'none'}",
         f"- invariant IDs: {', '.join(inv_ids) if inv_ids else 'none'}",

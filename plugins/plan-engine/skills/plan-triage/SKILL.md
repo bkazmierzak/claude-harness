@@ -6,7 +6,7 @@ user-invocable: true
 
 # /plan-triage
 
-CLI: `python3 "$PLAN_ENGINE_CLI"` on POSIX or `"$PLAN_ENGINE_PY" "$PLAN_ENGINE_CLI"` on Windows Git Bash (written as `ledger-cli` below; `SessionStart` also exports `PLAN_ENGINE_PY` and a `TMPDIR` fallback on Windows). Do not edit
+CLI: `python3 "$PLAN_ENGINE_CLI"` on POSIX or `"$PLAN_ENGINE_PY" "$PLAN_ENGINE_CLI"` on Windows Git Bash (written as `ledger-cli` below; `SessionStart` also exports `PLAN_ENGINE_PY` and a `TMPDIR` fallback on Windows). Mutating `ledger-cli` commands (`log-adr`, etc.) must only be run by Claude inside the session — never instruct the user to run them via `!` or Terminal, where hooks cannot sign the ledger. Do not edit
 code until step 5.
 
 ## 1. Capture verbatim
@@ -49,6 +49,8 @@ under their own source (`task_notification`, `agent_message`) and never count as
 - Criteria and invariants are never deleted, only retired with an ADR.
 
 Op shapes are in `${CLAUDE_PLUGIN_ROOT}/schema/plan-ledger.schema.json` under `x-patch-ops`.
+Write the JSON patch ops array to `"$TMPDIR/adr-ops.json"` using the `Write` tool (never use
+inline Bash heredocs or `--patch -`), then run:
 
 ```bash
 ledger-cli log-adr --trigger human_decision --disposition DEFER_NEW_PHASE \

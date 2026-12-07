@@ -177,6 +177,7 @@ cli_hooked() {
   cli_out=$(cat "$out_file")
   rm -f "$out_file"
   ERR=$(cat "$ERRF")
+  local cli_err=$ERR
   post_json=$(run_py -c '
 import json, sys
 d = {"cwd": sys.argv[1], "tool_name": "Bash", "tool_input": {"command": sys.argv[2]}, "tool_response": {"exitCode": int(sys.argv[3])}}
@@ -188,6 +189,7 @@ print(json.dumps(d))' "$repo" "$cmd" "$rc" "$agent")
   if [ "$RC" != 0 ]; then
     return "$RC"
   fi
+  ERR=$cli_err
   return "$rc"
 }
 cli_hooked_stdin() {
@@ -210,6 +212,7 @@ cli_hooked_stdin() {
   OUT=$(cat "$out_file")
   rm -f "$out_file"
   ERR=$(cat "$ERRF")
+  local cli_err=$ERR
   post_json=$(run_py -c '
 import json, sys
 d = {"cwd": sys.argv[1], "tool_name": "Bash", "tool_input": {"command": sys.argv[2]}, "tool_response": {"exitCode": int(sys.argv[3])}}
@@ -220,6 +223,7 @@ print(json.dumps(d))' "$repo" "$cmd" "$rc" "$agent")
   if [ "$RC" != 0 ]; then
     return "$RC"
   fi
+  ERR=$cli_err
   return "$rc"
 }
 cli_hooked_verdict() {
@@ -670,8 +674,8 @@ expect 5.7a 2 task-completed-gate.sh "$TC" "file written outside allowed_paths v
 rm -rf "$A/docs"
 expect 5.7c 0 task-completed-gate.sh "$TC" "out-of-scope file removed"
 expect 5.8 0 task-completed-gate.sh "$(mk cwd="$A" task_id=99 task_subject=random)" "non-phase task"
-(cd "$A" && run_cli transition-phase P2 --status in_progress >/dev/null 2>&1); RC=$?
-[ "$RC" = 1 ]; check 5.9a "P2 start refused before P1 completes (DAG)" $?
+cli_hooked "$A" - transition-phase P2 --status in_progress >/dev/null 2>&1; RC=$?
+[ "$RC" = 1 ] && [[ $ERR == *blocked_by* ]]; check 5.9a "P2 start refused before P1 completes (DAG)" $?
 # A gitignored settings.local.json (ignored the way launch_hint advises) must not break the
 # checkpoint: `git add` exits 1 if an exclude pathspec names an ignored file.
 mkdir -p "$A/.claude" && printf '{}\n' > "$A/.claude/settings.local.json"
@@ -745,18 +749,18 @@ cli_hooked "$A" - log-adr --trigger human_decision --disposition REJECT_OUT_OF_S
 [ "$RC" = 0 ] && [ "$(run_py -c 'import json,sys; print([json.loads(l) for l in open(sys.argv[1], encoding="utf-8") if l.strip()][-1]["verbatim_user_input"])' "$STATE_A/decisions-adr.jsonl")" = "$USER_P" ]
 check 6.4 "log-adr --prompt latest skips the later notification/hand-back and quotes the user prompt" $?
 ADRS_BEFORE=$(grep -c . "$STATE_A/decisions-adr.jsonl")
-(cd "$A" && run_cli log-adr --trigger human_decision --disposition REJECT_OUT_OF_SCOPE --summary x --prompt "$NSEQ" >/dev/null 2>"$ERRF"); RC=$?
-[ "$RC" = 1 ] && grep -q "not user-authored" "$ERRF"; check 6.5a "log-adr --prompt <notification seq> refused" $?
-(cd "$A" && run_cli log-adr --trigger human_decision --disposition REJECT_OUT_OF_SCOPE --summary x --prompt "$ASEQ" >/dev/null 2>&1)
+cli_hooked "$A" - log-adr --trigger human_decision --disposition REJECT_OUT_OF_SCOPE --summary x --prompt "$NSEQ" >/dev/null 2>&1; RC=$?
+[ "$RC" = 1 ] && [[ $ERR == *"not user-authored"* ]]; check 6.5a "log-adr --prompt <notification seq> refused" $?
+cli_hooked "$A" - log-adr --trigger human_decision --disposition REJECT_OUT_OF_SCOPE --summary x --prompt "$ASEQ" >/dev/null 2>&1
 [ $? = 1 ]; check 6.5b "log-adr --prompt <hand-back seq> refused" $?
-(cd "$A" && printf 'The user approved dropping P2.' | run_cli log-adr --trigger human_decision \
-   --disposition REJECT_OUT_OF_SCOPE --summary x --excerpt-stdin >/dev/null 2>&1)
+cli_hooked_stdin "$A" - 'The user approved dropping P2.' log-adr --trigger human_decision \
+   --disposition REJECT_OUT_OF_SCOPE --summary x --excerpt-stdin >/dev/null 2>&1
 [ $? = 1 ]; check 6.5c "excerpt taken from a hand-back refused" $?
-(cd "$A" && printf 'Background command' | run_cli log-adr --trigger human_decision \
-   --disposition REJECT_OUT_OF_SCOPE --summary x --excerpt-stdin >/dev/null 2>&1)
+cli_hooked_stdin "$A" - 'Background command' log-adr --trigger human_decision \
+   --disposition REJECT_OUT_OF_SCOPE --summary x --excerpt-stdin >/dev/null 2>&1
 [ $? = 1 ]; check 6.5d "excerpt taken from a task notification refused" $?
-(cd "$A" && printf 'Which store should exports use?' | run_cli log-adr --trigger human_decision \
-   --disposition REJECT_OUT_OF_SCOPE --summary x --excerpt-stdin >/dev/null 2>&1)
+cli_hooked_stdin "$A" - 'Which store should exports use?' log-adr --trigger human_decision \
+   --disposition REJECT_OUT_OF_SCOPE --summary x --excerpt-stdin >/dev/null 2>&1
 [ $? = 1 ] && [ "$(grep -c . "$STATE_A/decisions-adr.jsonl")" = "$ADRS_BEFORE" ]
 check 6.5e "excerpt of the model-written AskUserQuestion question refused; no ADR written by refusals" $?
 cli_hooked_stdin "$A" - "Postgres please" log-adr --trigger human_decision \
@@ -987,7 +991,7 @@ run_hook capture-user-answers.sh "$(mk cwd="$G3" session_id=s1 tool_name=AskUser
 
 echo "== T11 group4 Bash scope, cwd resolution, authority, F-013 & F-012"
 run_hook capture-user-answers.sh "$(mk cwd="$A" session_id=s1 tool_name=AskUserQuestion 'tool_response:={"answers":{"Empty question?":""}}')"
-(cd "$A" && printf 'Empty question?' | run_cli log-adr --trigger human_decision --disposition REJECT_OUT_OF_SCOPE --summary x --excerpt-stdin >/dev/null 2>&1)
+cli_hooked_stdin "$A" - 'Empty question?' log-adr --trigger human_decision --disposition REJECT_OUT_OF_SCOPE --summary x --excerpt-stdin >/dev/null 2>&1
 [ $? = 1 ]; check 11.1 "gap (a): empty AskUserQuestion answer never leaks question text" $?
 
 # PreToolUse Bash scope lock (P2 is active on A with allowed_paths=["docs/"]).
@@ -1012,12 +1016,12 @@ expect 11.4b 0 post-bash-scope-audit.sh "$(bash_json "$A" 'python3 script.py')" 
 
 # F-008: weakening ADR ops refuse user_prompt and --unverified-verbatim; accept non-empty AskUserQuestion.
 printf '[{"op":"expand_allowed_paths","phase":"P2","paths":["*"]}]' >"$T/plan-selftest-weak.$$.json"
-(cd "$A" && run_cli log-adr --trigger human_decision --disposition ABSORB_INTO_CURRENT_PHASE \
-  --summary weak --prompt "$NSEQ" >/dev/null 2>&1 || true)
+cli_hooked "$A" - log-adr --trigger human_decision --disposition ABSORB_INTO_CURRENT_PHASE \
+  --summary weak --prompt "$NSEQ" >/dev/null 2>&1 || true
 USER_SEQ=$(run_py -c 'import json,sys; print([json.loads(l)["seq"] for l in open(sys.argv[1], encoding="utf-8") if l.strip() and json.loads(l).get("source")=="user_prompt"][-1])' "$PL")
-(cd "$A" && run_cli log-adr --trigger human_decision --disposition ABSORB_INTO_CURRENT_PHASE \
-  --summary weak --prompt "$USER_SEQ" --patch "$T/plan-selftest-weak.$$.json" >/dev/null 2>&1)
-[ $? = 1 ]; check 11.5a "F-008 CLI refuses weakening op citing plain user_prompt" $?
+cli_hooked "$A" - log-adr --trigger human_decision --disposition ABSORB_INTO_CURRENT_PHASE \
+  --summary weak --prompt "$USER_SEQ" --patch "$T/plan-selftest-weak.$$.json" >/dev/null 2>&1
+[ $? = 1 ] && [[ $ERR == *AskUserQuestion* ]]; check 11.5a "F-008 CLI refuses weakening op citing plain user_prompt" $?
 expect 11.5b 2 pre-tool-scope-and-integrity.sh "$(bash_json "$A" "python3 \"$H/ledger-cli.py\" log-adr --trigger human_decision --disposition ABSORB_INTO_CURRENT_PHASE --summary w --excerpt-stdin --unverified-verbatim --source u --patch \"$T/plan-selftest-weak.$$.json\"")" "F-008 PreToolUse refuses --unverified-verbatim weakening op"
 run_hook capture-user-answers.sh "$(mk cwd="$A" session_id=s1 tool_name=AskUserQuestion 'tool_response:={"answers":{"Allow abandon and test widening?":"Yes, approve"}}')"
 cli_hooked "$A" - log-adr --trigger human_decision --disposition ABSORB_INTO_CURRENT_PHASE \
@@ -1143,7 +1147,35 @@ EOF
     expect 12.6a 2 post-bash-scope-audit.sh "$(bash_json "$G6" 'python3 forge.py')" "Phase 2 PostToolUse catches digest forgery without ticket"
     expect 12.6b 2 pre-tool-scope-and-integrity.sh "$(edit_json "$G6" "$G6/src/feature/ok.py")" "Phase 2 PreToolUse blocks Edit after HMAC tamper"
     cli_hooked "$G6" - restore-ledger >/dev/null 2>&1
-    [ $? = 2 ]; check 12.6c "Phase 2 restore-ledger refuses forged .ledger.last-good.json" $?
+    [ $? = 0 ] && [ "$(jget "$G6_STATE/plan-ledger.json" phases 0 acceptance_criteria 0 passes)" = False ]
+    check 12.6c "Phase 2 restore-ledger discards forged .ledger.last-good.json and restores sealed snapshot" $?
+    run_py - "$H/_shared" "$HOME" "$G6_STATE" <<'EOF'
+import json, os, sys
+sys.path.insert(0, sys.argv[1])
+import _harness_state as hs
+home, sd = sys.argv[2], sys.argv[3]
+snap = hs._plan_sealed_snapshot_path(home, sd)
+for path in (str(snap), os.path.join(sd, ".ledger.last-sealed.json"), os.path.join(sd, ".ledger.last-good.json")):
+    if os.path.exists(path):
+        os.remove(path)
+with open(os.path.join(sd, "plan-ledger.json"), encoding="utf-8") as fh:
+    d = json.load(fh)
+d["phases"][0]["acceptance_criteria"][0]["passes"] = True
+with open(os.path.join(sd, "plan-ledger.json"), "w", encoding="utf-8") as fh:
+    fh.write(json.dumps(d, indent=2) + "\n")
+EOF
+    run_hook pre-tool-scope-and-integrity.sh "$(bash_json "$G6" "python3 \"$H/ledger-cli.py\" restore-ledger")"
+    [ "$RC" = 2 ] && [[ $ERR == *"claude-harness reseal-plan"* ]] && [[ $ERR != *"restore-ledger"* ]]
+    check 12.6d "B4 missing/untrusted host snapshot exits 2 in PreToolUse before cmd_restore runs" $?
+    LED_HASH_A=$(fhash "$STATE_A/plan-ledger.json")
+    (cd "$A" && run_cli link-task P2 99 >/dev/null 2>"$ERRF"); RC_UNT=$?; ERR_UNT=$(cat "$ERRF")
+    [ "$RC_UNT" = 1 ] && [[ $ERR_UNT == *"refused mutating 'link-task'"* ]] && [[ $ERR_UNT == *"claude-harness reseal-plan"* ]] \
+      && [ "$(fhash "$STATE_A/plan-ledger.json")" = "$LED_HASH_A" ]
+    check 12.6e "B2 unticketed mutating CLI call on sealed plan refused without modifying ledger" $?
+    (cd "$A" && CLAUDE_PLAN_HOOKS=off run_cli mark-criterion P2-AC1 >/dev/null 2>"$ERRF"); RC_HOFF=$?; ERR_HOFF=$(cat "$ERRF")
+    [ "$RC_HOFF" = 1 ] && [[ $ERR_HOFF == *"refused mutating 'mark-criterion'"* ]] && [[ $ERR_HOFF == *"claude-harness reseal-plan"* ]] \
+      && [ "$(fhash "$STATE_A/plan-ledger.json")" = "$LED_HASH_A" ]
+    check 12.6f "B2 unticketed mutating CLI call still refused under CLAUDE_PLAN_HOOKS=off" $?
     ;;
 esac
 
@@ -1154,8 +1186,9 @@ expect 12.5 2 pre-tool-scope-and-integrity.sh "$(edit_json "$G6" "$G6/README.md"
 rm -rf "$G6_STATE" "$PLAN_HOME/active/$(key_of "$G6" 2>/dev/null | cut -f1).root"
 
 echo "== T7 stand-down"
-(cd "$A" && run_cli deactivate --abandon --reason selftest >/dev/null 2>&1)
-[ $? = 1 ]; check 5.13.auth "F-007 deactivate --abandon without --prompt/--adr refused" $?
+expect 5.13.auth 2 pre-tool-scope-and-integrity.sh "$(bash_json "$A" "python3 \"$H/ledger-cli.py\" deactivate --abandon --reason selftest")" "F-007 PreToolUse blocks deactivate --abandon without --prompt/--adr"
+cli_hooked "$A" - deactivate --abandon --reason selftest --prompt "$USER_SEQ" >/dev/null 2>&1
+[ $? = 1 ] && [[ $ERR == *ask_user_question* ]]; check 5.13.auth2 "F-007 CLI refuses deactivate --abandon citing plain user_prompt" $?
 cli_hooked "$A" - deactivate --abandon --reason selftest --prompt latest >/dev/null; check 5.13a "deactivate --abandon with AskUserQuestion prompt" $?
 ALLQUIET=0
 for entry in "${B_PAYLOADS[@]}"; do
@@ -1206,6 +1239,70 @@ r3 = subprocess.run([sh_bin, "-c", pv_cmd], input=json.dumps({"cwd": repo, "tool
 assert r3.returncode == 2, r3.stderr
 PY
 check 13.2 "RM-3: hooks.json verifier-readonly-bash shell fastpath + plan-engine:phase-verifier block" $?
+
+echo "== T14 B1a --allow-in-scope-dirty & staged rename rejection"
+G7=$(cd "$(mktemp -d "$T/plan-selftest-g7.XXXXXX")" && pwd -P)
+PC_REPOS+=("$G7")
+make_repo "$G7"
+mkdir -p "$G7/outside" && printf 'out = 1\n' > "$G7/outside/a.py"
+git -C "$G7" add outside/a.py && git -C "$G7" commit -qm "add outside"
+G7_SPEC="$T/plan-selftest-g7spec.$$.json"
+cat >"$G7_SPEC" <<'EOF'
+{"plan_id": "selftest-g7", "title": "Group7 dirty start",
+ "global_invariants": [{"id": "INV-01", "rule": "ok", "check_cmd": null}],
+ "baseline_regression_commands": [],
+ "phases": [{"id": "P1", "title": "Impl", "allowed_paths": ["src/"],
+   "acceptance_criteria": [{"id": "P1-AC1", "description": "d", "verify_cmd": "true"}]}]}
+EOF
+(cd "$G7" && run_cli init --spec "$G7_SPEC" >/dev/null)
+rm -f "$G7_SPEC"
+G7_KEY=$(key_of "$G7" 2>/dev/null | cut -f1)
+G7_STATE=$(cd "$G7" && run_cli resolve-dir | jget - state_dir)
+PC_KEYS+=("$G7_KEY")
+cli_hooked "$G7" - status >/dev/null
+
+# 14.1a: in-scope dirty without flag refuses & hints --allow-in-scope-dirty
+printf 'x = 2\n' > "$G7/src/app.py"
+cli_hooked "$G7" - transition-phase P1 --status in_progress >/dev/null 2>&1; RC_G7=$?
+[ "$RC_G7" = 1 ] && [[ $ERR == *"--allow-in-scope-dirty"* ]] && [[ $ERR == *"src/app.py"* ]]
+check 14.1a "B1a in-scope dirty start without flag refuses and hints --allow-in-scope-dirty" $?
+
+# 14.1b: out-of-scope dirty rejected even with --allow-in-scope-dirty
+printf 'out = 2\n' > "$G7/outside/a.py"
+CMD_G7=$(run_py -c 'import shlex, sys; print("python3 " + shlex.quote(sys.argv[1]) + " transition-phase P1 --status in_progress --allow-in-scope-dirty")' "$H/ledger-cli.py")
+run_hook pre-tool-scope-and-integrity.sh "$(bash_json "$G7" "$CMD_G7")"; RC_PRE_G7=$RC
+(cd "$G7" && run_cli transition-phase P1 --status in_progress --allow-in-scope-dirty >/dev/null 2>"$ERRF"); RC_CLI_G7=$?; ERR_CLI_G7=$(cat "$ERRF")
+POST_G7=$(run_py -c 'import json, sys; print(json.dumps({"cwd": sys.argv[1], "tool_name": "Bash", "tool_input": {"command": sys.argv[2]}, "tool_response": {"exitCode": int(sys.argv[3])}}))' "$G7" "$CMD_G7" "$RC_CLI_G7")
+run_hook post-bash-scope-audit.sh "$POST_G7"; RC_POST_G7=$RC; ERR_POST_G7=$ERR
+[ "$RC_PRE_G7" = 0 ] && [ "$RC_CLI_G7" = 1 ] && [[ $ERR_CLI_G7 == *"outside/a.py"* ]] && [ "$RC_POST_G7" = 2 ] && [[ $ERR_POST_G7 == *"outside/a.py"* ]]
+check 14.1b "B1a out-of-scope dirty rejected even with --allow-in-scope-dirty" $?
+
+# 14.1c: staged rename git mv outside/a.py src/b.py rejected even with --allow-in-scope-dirty
+git -C "$G7" checkout -q -- outside/a.py
+git -C "$G7" mv outside/a.py src/b.py
+run_hook pre-tool-scope-and-integrity.sh "$(bash_json "$G7" "$CMD_G7")"; RC_PRE_MV=$RC
+(cd "$G7" && run_cli transition-phase P1 --status in_progress --allow-in-scope-dirty >/dev/null 2>"$ERRF"); RC_CLI_MV=$?; ERR_CLI_MV=$(cat "$ERRF")
+POST_MV=$(run_py -c 'import json, sys; print(json.dumps({"cwd": sys.argv[1], "tool_name": "Bash", "tool_input": {"command": sys.argv[2]}, "tool_response": {"exitCode": int(sys.argv[3])}}))' "$G7" "$CMD_G7" "$RC_CLI_MV")
+run_hook post-bash-scope-audit.sh "$POST_MV"; RC_POST_MV=$RC; ERR_POST_MV=$ERR
+[ "$RC_PRE_MV" = 0 ] && [ "$RC_CLI_MV" = 1 ] && [[ $ERR_CLI_MV == *"outside/a.py"* ]] && [ "$RC_POST_MV" = 2 ] && [[ $ERR_POST_MV == *"outside/a.py"* ]]
+check 14.1c "B1a staged rename git mv outside/a.py src/b.py rejected even with --allow-in-scope-dirty" $?
+
+# 14.1d: clean outside/, keep in-scope dirty src/app.py, start with --allow-in-scope-dirty -> succeeds & records adopted_dirty
+git -C "$G7" reset -q --hard HEAD
+printf 'x = 3\n' > "$G7/src/app.py"
+cli_hooked "$G7" - transition-phase P1 --status in_progress --allow-in-scope-dirty >/dev/null 2>&1; RC_OK_G7=$?
+[ "$RC_OK_G7" = 0 ] && [ "$(jget "$G7_STATE/plan-ledger.json" phases 0 status)" = in_progress ] \
+  && [ "$(jget "$G7_STATE/plan-ledger.json" phases 0 adopted_dirty)" = '["src/app.py"]' ] \
+  && run_py - "$G7_STATE/progress-log.jsonl" <<'PY'
+import json, sys
+recs = [json.loads(l) for l in open(sys.argv[1], encoding="utf-8") if l.strip()]
+started = [r for r in recs if r.get("type") == "phase_started"]
+sys.exit(0 if len(started) == 1 and started[0].get("adopted_dirty") == ["src/app.py"] else 1)
+PY
+check 14.1d "B1a --allow-in-scope-dirty adopts in-scope dirty file and records adopted_dirty" $?
+
+run_hook capture-user-answers.sh "$(mk cwd="$G7" session_id=s1 tool_name=AskUserQuestion 'tool_response:={"answers":{"Cleanup?":"Yes"}}')"
+cli_hooked "$G7" - deactivate --abandon --reason selftest --prompt latest >/dev/null
 
 cleanup
 trap - EXIT

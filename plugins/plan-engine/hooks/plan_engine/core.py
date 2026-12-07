@@ -7,12 +7,15 @@ import datetime
 import hashlib
 import importlib
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import ENGINE_VERSION
@@ -40,7 +43,13 @@ ALLOW_DIRTY = ".allow-dirty-compact"
 LAST_REMINDER_STATE = ".last-reminder-state.json"
 DIGEST = ".ledger-digest"
 LAST_GOOD = ".ledger.last-good.json"
+LAST_SEALED = ".ledger.last-sealed.json"
+SEALED_MARKER = ".sealed"
+PENDING_CLI_TICKETS = ".pending-cli-tickets.json"
+PENDING_TICKET_TTL = 60.0
 LOCK = ".lock"
+
+_CHAINABLE_MUTATING_SUBS = frozenset({"mark-criterion", "link-task", "log-adr", "transition-phase"})
 
 
 class EngineError(Exception):
@@ -202,17 +211,19 @@ def unregister(proj: Project) -> None:
 
 # ---------------------------------------------------------------- io
 
-def atomic_write_text(path: str, text: str) -> None:
+def atomic_write_bytes(path: str, data: bytes, mode: int = 0o644) -> None:
     hp = harness_platform()
     if hp is not None:
-        hp.atomic_write_text(path, text, mode=0o644)
+        hp.atomic_write_bytes(path, data, mode=mode, ensure_dir_mode=None)
         return
     directory = os.path.dirname(path)
     os.makedirs(directory, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=directory)
     try:
         with os.fdopen(fd, "wb") as fh:
-            fh.write(text.encode("utf-8", "surrogateescape"))
+            fh.write(data)
+        if sys.platform != "win32":
+            os.chmod(tmp, mode)
         os.replace(tmp, path)
     except BaseException:
         with contextlib.suppress(OSError):
@@ -220,8 +231,13 @@ def atomic_write_text(path: str, text: str) -> None:
         raise
 
 
-def atomic_write_json(path: str, obj: Any) -> None:
-    atomic_write_text(path, json.dumps(obj, indent=2, ensure_ascii=False) + "\n")
+def atomic_write_text(path: str, text: str) -> None:
+    atomic_write_bytes(path, text.encode("utf-8", "surrogateescape"), mode=0o644)
+
+
+def atomic_write_json(path: str, obj: Any, *, mode: int = 0o644) -> None:
+    text = json.dumps(obj, indent=2, ensure_ascii=False) + "\n"
+    atomic_write_bytes(path, text.encode("utf-8", "surrogateescape"), mode=mode)
 
 
 def read_json(path: str, default: Any = None) -> Any:
@@ -448,27 +464,57 @@ def append_prompt(path: str, record: Dict[str, Any]) -> Dict[str, Any]:
     return rec
 
 
+_LOCK_STATE = threading.local()
+
+
+def _lock_depths() -> Dict[str, int]:
+    depths = getattr(_LOCK_STATE, "depths", None)
+    if depths is None:
+        depths = {}
+        _LOCK_STATE.depths = depths
+    return depths
+
+
 class Lock:
-    """Exclusive lock on <state_dir>/.lock (bounded wait)."""
+    """Exclusive lock on <state_dir>/.lock (bounded wait, re-entrant per thread)."""
 
     def __init__(self, state_dir: str, timeout: float = 15.0):
         self.path = os.path.join(state_dir, LOCK)
         self.timeout = timeout
         self._cm: Any = None
+        self._key: Optional[str] = None
 
     def __enter__(self) -> "Lock":
         hp = harness_platform()
         if hp is None:
             raise EngineError("_harness_platform unavailable for Lock")
+        key = hp.path_key_str(self.path)
+        depths = _lock_depths()
+        if depths.get(key, 0) > 0:
+            depths[key] += 1
+            self._key = key
+            return self
         self._cm = hp.exclusive_lock(self.path, timeout=self.timeout)
         try:
             self._cm.__enter__()
         except TimeoutError:
             self._cm = None
             raise EngineError(f"could not lock {self.path} within {self.timeout}s")
+        depths[key] = 1
+        self._key = key
         return self
 
     def __exit__(self, *exc: Any) -> None:
+        key = self._key
+        if key is not None:
+            depths = _lock_depths()
+            depth = depths.get(key, 0)
+            if depth > 1:
+                depths[key] = depth - 1
+                self._key = None
+                return
+            depths.pop(key, None)
+            self._key = None
         if self._cm is not None:
             self._cm.__exit__(*exc)
             self._cm = None
@@ -598,8 +644,8 @@ def load_ledger(proj: Project) -> Tuple[Optional[Dict[str, Any]], bool]:
     return ledger, tampered
 
 
-def _write_ledger_and_digest(ledger_path: str, digest_path: str,
-                             ledger_text: str, digest_text: str) -> None:
+def _write_ledger_bytes_and_digest(ledger_path: str, digest_path: str,
+                                   ledger_bytes: bytes, digest_text: str) -> None:
     """Stage both files, then swap back-to-back to minimize SIGKILL mismatch window (X-005)."""
     hp = harness_platform()
     directory = os.path.dirname(ledger_path)
@@ -608,10 +654,9 @@ def _write_ledger_and_digest(ledger_path: str, digest_path: str,
     fd2: Optional[int] = None
     tmp2: Optional[str] = None
     try:
-        b1 = ledger_text.encode("utf-8", "surrogateescape")
         with os.fdopen(fd1, "wb") as fh1:
             fd1 = -1
-            fh1.write(b1)
+            fh1.write(ledger_bytes)
         fd2, tmp2 = tempfile.mkstemp(prefix=".tmp-dig-", dir=directory)
         b2 = digest_text.encode("utf-8", "surrogateescape")
         with os.fdopen(fd2, "wb") as fh2:
@@ -637,6 +682,14 @@ def _write_ledger_and_digest(ledger_path: str, digest_path: str,
         raise
 
 
+def _write_ledger_and_digest(ledger_path: str, digest_path: str,
+                             ledger_text: str, digest_text: str) -> None:
+    """Stage both files, then swap back-to-back to minimize SIGKILL mismatch window (X-005)."""
+    _write_ledger_bytes_and_digest(
+        ledger_path, digest_path, ledger_text.encode("utf-8", "surrogateescape"), digest_text
+    )
+
+
 def save_ledger(proj: Project, ledger: Dict[str, Any]) -> None:
     """Caller must hold Lock(proj.state_dir). Writes last-good first, then ledger+digest together."""
     ledger["engine_version"] = ENGINE_VERSION
@@ -646,14 +699,144 @@ def save_ledger(proj: Project, ledger: Dict[str, Any]) -> None:
     _write_ledger_and_digest(proj.path(LEDGER), proj.path(DIGEST), text, dig)
 
 
-def restore_last_good(proj: Project) -> Dict[str, Any]:
-    good = read_json(proj.path(LAST_GOOD))
+def restore_from_bytes(proj: Project, raw_bytes: bytes) -> Dict[str, Any]:
+    """Validate raw UTF-8 JSON dict bytes and restore LEDGER, DIGEST, and LAST_GOOD byte-for-byte."""
+    if not isinstance(raw_bytes, (bytes, bytearray)):
+        raise EngineError("invalid ledger snapshot bytes; cannot restore")
+    raw = bytes(raw_bytes)
+    try:
+        good = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, TypeError, RecursionError):
+        raise EngineError("corrupt ledger snapshot; cannot restore")
     if not isinstance(good, dict):
-        raise EngineError("no last-good ledger copy to restore from")
-    text = json.dumps(good, indent=2, ensure_ascii=False) + "\n"
+        raise EngineError("corrupt ledger snapshot: expected JSON object")
     dig = ledger_digest(good) + "\n"
-    _write_ledger_and_digest(proj.path(LEDGER), proj.path(DIGEST), text, dig)
+    atomic_write_bytes(proj.path(LAST_GOOD), raw)
+    _write_ledger_bytes_and_digest(proj.path(LEDGER), proj.path(DIGEST), raw, dig)
     return good
+
+
+def restore_last_good(proj: Project) -> Dict[str, Any]:
+    try:
+        with open(proj.path(LAST_GOOD), "rb") as fh:
+            raw = fh.read()
+    except OSError:
+        raise EngineError("no last-good ledger copy to restore from")
+    return restore_from_bytes(proj, raw)
+
+
+def restore_last_sealed(proj: Project) -> Dict[str, Any]:
+    sealed_path = proj.path(LAST_SEALED)
+    if not os.path.lexists(sealed_path):
+        return restore_last_good(proj)
+    try:
+        with open(sealed_path, "rb") as fh:
+            raw = fh.read()
+    except OSError:
+        raise EngineError("last-sealed ledger copy is unreadable")
+    return restore_from_bytes(proj, raw)
+
+
+def _prune_pending_tickets(raw: Any, now: Optional[float] = None) -> Dict[str, Dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return {}
+    cur = time.time() if now is None else now
+    kept: Dict[str, Dict[str, Any]] = {}
+    for tid, info in raw.items():
+        if not isinstance(tid, str) or not tid or not isinstance(info, dict):
+            continue
+        sub = info.get("subcmd")
+        exp = info.get("expires_at")
+        if (
+            isinstance(sub, str)
+            and sub
+            and isinstance(exp, (int, float))
+            and not isinstance(exp, bool)
+            and math.isfinite(float(exp))
+            and float(exp) > cur
+        ):
+            kept[tid] = {"subcmd": sub, "expires_at": float(exp)}
+    return kept
+
+
+def record_pending_cli_ticket(
+    proj: Project,
+    ticket_id: str,
+    subcmd: str,
+    ttl: float = PENDING_TICKET_TTL,
+) -> None:
+    """Record a short-lived Layer B pending ticket mirror under Lock(proj.state_dir)."""
+    path = proj.path(PENDING_CLI_TICKETS)
+    with Lock(proj.state_dir):
+        now = time.time()
+        tickets = _prune_pending_tickets(read_json(path, {}), now)
+        tickets[ticket_id] = {"subcmd": subcmd, "expires_at": now + float(ttl)}
+        atomic_write_json(path, tickets, mode=0o600)
+
+
+def clear_pending_cli_ticket(proj: Project, ticket_id: str) -> None:
+    """Remove ticket_id and prune expired entries from the Layer B mirror under Lock(proj.state_dir)."""
+    if not os.path.isdir(proj.state_dir):
+        return
+    path = proj.path(PENDING_CLI_TICKETS)
+    with Lock(proj.state_dir):
+        if not os.path.lexists(path):
+            return
+        tickets = _prune_pending_tickets(read_json(path, {}))
+        tickets.pop(ticket_id, None)
+        if not tickets:
+            remove(path)
+        else:
+            atomic_write_json(path, tickets, mode=0o600)
+
+
+def has_live_pending_cli_ticket(proj: Project, subcmd: str) -> bool:
+    """Return True if an unexpired Layer B ticket authorizes subcmd (or 'chained' for chainable subs)."""
+    if not os.path.isdir(proj.state_dir):
+        return False
+    path = proj.path(PENDING_CLI_TICKETS)
+    hs = harness_state()
+    chainable = (
+        getattr(hs, "CHAINABLE_MUTATING_SUBS", _CHAINABLE_MUTATING_SUBS)
+        if hs is not None
+        else _CHAINABLE_MUTATING_SUBS
+    )
+    with Lock(proj.state_dir):
+        if not os.path.lexists(path):
+            return False
+        tickets = _prune_pending_tickets(read_json(path, {}))
+        for info in tickets.values():
+            tsub = info.get("subcmd")
+            if tsub == subcmd or (tsub == "chained" and subcmd in chainable):
+                return True
+        return False
+
+
+def can_restore_trusted(proj: Project) -> bool:
+    """True when a trusted recovery snapshot exists for restoring the ledger."""
+    hs = harness_state()
+    if hs is None:
+        return os.path.isfile(proj.path(LAST_GOOD))
+    h = home()
+    cdir = hs.resolve_claude_dir(h)
+    status, _ = hs.host_hardening_status(cdir)
+    sealed = hs.is_sealed(h, proj.state_dir, claude_dir=cdir)
+    needs_reseal = hs.is_needs_reseal(h, proj.state_dir, claude_dir=cdir)
+    has_marker = os.path.lexists(proj.path(SEALED_MARKER))
+    if sealed or needs_reseal or has_marker or status == "degraded_drift":
+        return bool(hs.can_restore_trusted(h, proj.state_dir, claude_dir=cdir))
+    return os.path.isfile(proj.path(LAST_GOOD))
+
+
+def tamper_recovery_hint(proj: Project) -> Tuple[bool, str]:
+    """Return (can_restore, action_sentence) describing the recovery command for a tampered ledger."""
+    if can_restore_trusted(proj):
+        return (True, f"Run `{cli_cmd()} restore-ledger` to restore the last signed ledger.")
+    return (
+        False,
+        f'No trusted restore snapshot exists. Inspect `plan-ledger.json` and run `claude-harness reseal-plan "{proj.root}"` '
+        f'in your terminal (or abandon with `{cli_cmd()} deactivate --abandon --reason "..." --prompt latest`).',
+    )
 
 
 # ---------------------------------------------------------------- logs + sentinels

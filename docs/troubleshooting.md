@@ -165,26 +165,38 @@ claude-harness harden --reseal-plans
 
 ---
 
-## 10. `plan-engine` Emergency Bypass (`CLAUDE_PLAN_HOOKS=off`)
+## 10. `plan-engine` Recovery & Emergency Bypass (`CLAUDE_PLAN_HOOKS=off`)
 
-**Symptom:** A stuck or broken `plan-engine` state prevents normal work and you need to inspect or recover without hooks firing.
+**Symptom:** A stuck, unsigned, or broken `plan-engine` state prevents normal work and you need to inspect, re-sign, or recover.
 
 **Fix:**
-- Inside an active Claude Code session, `$PLAN_ENGINE_CLI` points to the installed plugin's `ledger-cli.py` (and `$PLAN_ENGINE_PY` names the resolved Python interpreter on Windows Git Bash):
+- Inside an active Claude Code session, `$PLAN_ENGINE_CLI` points to the installed plugin's `ledger-cli.py` (and `$PLAN_ENGINE_PY` names the resolved Python interpreter on Windows Git Bash). Let **Claude** run `status` or `restore-ledger` (when a trusted host snapshot exists) inside the session — **never** run mutating `ledger-cli.py` commands from Terminal or via `!`:
   ```bash
   python3 "$PLAN_ENGINE_CLI" status          # or "$PLAN_ENGINE_PY" "$PLAN_ENGINE_CLI" status on Windows
-  python3 "$PLAN_ENGINE_CLI" restore-ledger  # or "$PLAN_ENGINE_PY" "$PLAN_ENGINE_CLI" restore-ledger
+  python3 "$PLAN_ENGINE_CLI" restore-ledger  # only by Claude in-session (requires hook ticket)
   ```
-- From your terminal, locate `ledger-cli.py` under `~/.claude/plugins/cache/` (or run with `CLAUDE_PLAN_HOOKS=off`):
+  Sealed plans refuse unticketed mutating `ledger-cli.py` calls (even when `CLAUDE_PLAN_HOOKS=off` is set) because `PreToolUse`/`PostToolUse` hooks are what sign the ledger.
+- From your terminal, use `claude-harness status` to diagnose tampered/unresealed plans and `claude-harness reseal-plan` to inspect and re-sign an unsigned or manually edited ledger:
   ```bash
-  # Temporary bypass for a single shell/session
+  claude-harness status                  # list HMAC-mismatched, corrupt, or unresealed plans
+  claude-harness reseal-plan --dry-run   # preview unified diff vs host snapshot (or summary)
+  claude-harness reseal-plan             # inspect and confirm [y/N] to re-sign this repo's plan
+  ```
+- Temporary hook bypass for non-plan work in a single shell/session (note: does **not** bypass sealed-plan mutation ticket checks):
+  ```bash
   CLAUDE_PLAN_HOOKS=off claude
   ```
-- To completely clear runtime plan state on unharden/uninstall:
+- To clear disposable `verify-state/` caches and keys on unharden/uninstall (**preserves** `~/.claude/plan-state/`):
   ```bash
   claude-harness unharden --purge-state
   # or:
   claude-harness uninstall --purge-state
+  ```
+- To permanently delete all user plans under `~/.claude/plan-state/` (`--purge-plan-state` operates independently of `--purge-state`; combine both flags `--purge-state --purge-plan-state` to remove both `verify-state/` and `plan-state/` — lists existing plans and requires `[y/N]` confirmation, or `--yes`/`--force`; supports `--dry-run`):
+  ```bash
+  claude-harness unharden --purge-state --purge-plan-state
+  # or:
+  claude-harness uninstall --purge-state --purge-plan-state
   ```
 
 ---

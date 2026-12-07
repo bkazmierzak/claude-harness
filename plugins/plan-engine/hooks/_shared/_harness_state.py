@@ -108,6 +108,26 @@ def _hmac_key_path(home: str = "", *, claude_dir: Path | str | None = None) -> P
     return verify_state_dir(home, claude_dir=claude_dir) / "hmac.key"
 
 
+PLAN_SEALED_MIRROR = ".ledger.last-sealed.json"
+PLAN_SEALED_MARKER = ".sealed"
+PLAN_PENDING_TICKETS = ".pending-cli-tickets.json"
+CHAINABLE_MUTATING_SUBS = frozenset(
+    {
+        "mark-criterion",
+        "link-task",
+        "log-adr",
+        "transition-phase",
+    }
+)
+READONLY_TICKET_SUBS = frozenset(
+    {
+        "status",
+        "resolve-dir",
+        "detect-baseline",
+    }
+)
+
+
 def _plan_state_path(
     home: str,
     state_dir: str,
@@ -115,6 +135,58 @@ def _plan_state_path(
     claude_dir: Path | str | None = None,
 ) -> Path:
     return verify_state_dir(home, claude_dir=claude_dir) / f"plan-{_path_key(state_dir)}.json"
+
+
+def _plan_sealed_snapshot_path(
+    home: str,
+    state_dir: str,
+    *,
+    claude_dir: Path | str | None = None,
+) -> Path:
+    return verify_state_dir(home, claude_dir=claude_dir) / f"sealed-{_path_key(state_dir)}.json"
+
+
+def _write_sealed_snapshots(
+    home: str,
+    state_dir: str,
+    ledger_bytes: bytes,
+    *,
+    claude_dir: Path | str | None = None,
+) -> None:
+    snap = _plan_sealed_snapshot_path(home, state_dir, claude_dir=claude_dir)
+    _atomic_write_bytes(snap, ledger_bytes, mode=0o600, ensure_0700=True)
+    sdir = Path(state_dir)
+    if sdir.is_dir():
+        with contextlib.suppress(OSError):
+            _atomic_write_bytes(sdir / PLAN_SEALED_MIRROR, ledger_bytes, mode=0o600, ensure_0700=False)
+        with contextlib.suppress(OSError):
+            _atomic_write_bytes(sdir / PLAN_SEALED_MARKER, b"1\n", mode=0o600, ensure_0700=False)
+
+
+def _read_regular_file_bytes(path: Path) -> bytes | None:
+    try:
+        st = os.lstat(str(path))
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+def _read_verified_snapshot_bytes(path: Path, key: bytes, valid_hmacs: set[str]) -> bytes | None:
+    raw = _read_regular_file_bytes(path)
+    if raw is None:
+        return None
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except _LEDGER_READ_ERRORS:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    sig = compute_hmac(key, raw)
+    if any(hmac.compare_digest(sig, candidate) for candidate in valid_hmacs):
+        return raw
+    return None
 
 
 def _checks_state_path(
@@ -531,6 +603,7 @@ def sign_ledger_host(
         state["ledger_hmac"] = sig
         _record_valid_hmac(state, sig)
         _atomic_write_json(path, state)
+        _write_sealed_snapshots(home, state_dir, ledger_bytes, claude_dir=cdir)
     return sig
 
 
@@ -687,6 +760,13 @@ def consume_cli_ticket_and_sign(
             if subcmd != "deactivate" or ledger_bytes is not None:
                 _atomic_write_json(path, state)
                 return False
+            snap = _plan_sealed_snapshot_path(home, state_dir, claude_dir=cdir)
+            with contextlib.suppress(OSError):
+                snap.unlink()
+            sdir_p = Path(state_dir)
+            for fname in (PLAN_SEALED_MARKER, PLAN_PENDING_TICKETS):
+                with contextlib.suppress(OSError):
+                    (sdir_p / fname).unlink()
             if not tickets:
                 with contextlib.suppress(OSError):
                     path.unlink()
@@ -704,6 +784,14 @@ def consume_cli_ticket_and_sign(
             _atomic_write_json(path, state)
             return False
 
+        if subcmd in READONLY_TICKET_SUBS:
+            pre_sha = str(ticket.get("pre_sha256") or "")
+            if not pre_sha or _sha256_bytes(ledger_bytes) != pre_sha:
+                _atomic_write_json(path, state)
+                return False
+            _atomic_write_json(path, state)
+            return True
+
         post_hmac = compute_hmac(key, ledger_bytes)
         if subcmd == "restore-ledger":
             hist = state.get("valid_ledger_hmacs")
@@ -712,9 +800,6 @@ def consume_cli_ticket_and_sign(
                 return False
 
         if subcmd in (
-            "status",
-            "resolve-dir",
-            "detect-baseline",
             "run-checks",
             "log-event",
             "ack-reanchor",
@@ -751,6 +836,8 @@ def consume_cli_ticket_and_sign(
                     verdict_map.pop(old_k, None)
             state["verdicts"] = verdict_map
 
+        prev_hmac = state.get("ledger_hmac")
+        was_sealed = bool(state.get("sealed"))
         state["version"] = 1
         state["state_dir"] = _canonical_path(state_dir)
         proj_root = state.get("project_root") or _infer_project_root(state_dir)
@@ -761,7 +848,175 @@ def consume_cli_ticket_and_sign(
         state["ledger_hmac"] = post_hmac
         _record_valid_hmac(state, post_hmac)
         _atomic_write_json(path, state)
+        snap_missing = not _plan_sealed_snapshot_path(home, state_dir, claude_dir=cdir).is_file()
+        if (
+            (not was_sealed)
+            or not isinstance(prev_hmac, str)
+            or not hmac.compare_digest(prev_hmac, post_hmac)
+            or subcmd == "restore-ledger"
+            or snap_missing
+        ):
+            _write_sealed_snapshots(home, state_dir, ledger_bytes, claude_dir=cdir)
+        if subcmd == "restore-ledger":
+            with contextlib.suppress(OSError):
+                (Path(state_dir) / ".last-reminder-state.json").unlink()
         return True
+
+
+def revoke_cli_ticket(
+    home: str,
+    state_dir: str,
+    ticket_id: str,
+    *,
+    claude_dir: Path | str | None = None,
+) -> bool:
+    cdir = resolve_claude_dir(home, claude_dir)
+    path = _plan_state_path(home, state_dir, claude_dir=cdir)
+    if not path.is_file():
+        return False
+    with _locked(path):
+        try:
+            if not path.is_file():
+                return False
+            state = _read_json_dict(path)
+        except STATE_ERRORS:
+            return False
+        if not isinstance(state, dict):
+            return False
+        raw_tickets = state.get("tickets")
+        tickets = _prune_tickets(raw_tickets if isinstance(raw_tickets, dict) else {})
+        existed = tickets.pop(ticket_id, None) is not None
+        if existed or (isinstance(raw_tickets, dict) and len(tickets) != len(raw_tickets)):
+            state["tickets"] = tickets
+            _atomic_write_json(path, state)
+        return existed
+
+
+def _unticketed_refusal_reason(subcmd: str) -> str:
+    return (
+        f"ledger-cli: refused mutating '{subcmd}' on sealed plan without a Claude session hook ticket. "
+        "Mutating ledger-cli.py commands must be run by Claude inside the session (never via '!' or Terminal) "
+        "so PreToolUse/PostToolUse hooks can sign the ledger. "
+        "If you need to re-sign an already-modified ledger from Terminal, run 'claude-harness reseal-plan'."
+    )
+
+
+def check_cli_mutation_ticket(
+    home: str,
+    state_dir: str,
+    subcmd: str,
+    *,
+    claude_dir: Path | str | None = None,
+) -> tuple[str, str]:
+    cdir = resolve_claude_dir(home, claude_dir)
+    path = _plan_state_path(home, state_dir, claude_dir=cdir)
+    try:
+        data = _read_json_dict(path)
+    except PermissionError:
+        return "unreadable", ""
+    except FileNotFoundError:
+        if (
+            not _harness_platform.is_windows()
+            and not has_hmac_key(home, claude_dir=cdir)
+            and host_hardening_status(cdir)[0] == "hardened"
+        ):
+            return "unreadable", ""
+        return "allow", ""
+    except STATE_ERRORS:
+        return "refuse", _unticketed_refusal_reason(subcmd)
+
+    if not isinstance(data, dict):
+        return "refuse", _unticketed_refusal_reason(subcmd)
+    if not data.get("sealed") and not data.get("needs_reseal"):
+        return "allow", ""
+
+    raw_tickets = data.get("tickets")
+    tickets = _prune_tickets(raw_tickets if isinstance(raw_tickets, dict) else {})
+    for info in tickets.values():
+        tsub = str(info.get("subcmd") or "")
+        if tsub == subcmd or (tsub == "chained" and subcmd in CHAINABLE_MUTATING_SUBS):
+            return "allow", ""
+    return "refuse", _unticketed_refusal_reason(subcmd)
+
+
+def _load_trusted_restore_context(
+    home: str,
+    state_dir: str,
+    *,
+    claude_dir: Path | str | None = None,
+) -> tuple[Path, bytes, set[str]] | None:
+    cdir = resolve_claude_dir(home, claude_dir)
+    key = _read_trusted_hmac_key(home, claude_dir=cdir)
+    if key is None:
+        return None
+    pstate_path = _plan_state_path(home, state_dir, claude_dir=cdir)
+    try:
+        if not pstate_path.is_file():
+            return None
+        state = _read_json_dict(pstate_path)
+    except STATE_ERRORS:
+        return None
+    if not isinstance(state, dict) or state.get("needs_reseal"):
+        return None
+    raw_hist = state.get("valid_ledger_hmacs")
+    valid_hmacs = {x for x in raw_hist if isinstance(x, str) and x} if isinstance(raw_hist, list) else set()
+    if not valid_hmacs:
+        return None
+    return cdir, key, valid_hmacs
+
+
+def can_restore_trusted(
+    home: str,
+    state_dir: str,
+    *,
+    claude_dir: Path | str | None = None,
+) -> bool:
+    ctx = _load_trusted_restore_context(home, state_dir, claude_dir=claude_dir)
+    if ctx is None:
+        return False
+    cdir, key, valid_hmacs = ctx
+    sdir = Path(state_dir)
+    candidates = (
+        _plan_sealed_snapshot_path(home, state_dir, claude_dir=cdir),
+        sdir / PLAN_SEALED_MIRROR,
+        sdir / ".ledger.last-good.json",
+    )
+    return any(_read_verified_snapshot_bytes(cand, key, valid_hmacs) is not None for cand in candidates)
+
+
+def repair_sealed_mirror_from_host(
+    home: str,
+    state_dir: str,
+    *,
+    claude_dir: Path | str | None = None,
+) -> tuple[bool, bool]:
+    ctx = _load_trusted_restore_context(home, state_dir, claude_dir=claude_dir)
+    if ctx is None:
+        return False, False
+    cdir, key, valid_hmacs = ctx
+    snap = _plan_sealed_snapshot_path(home, state_dir, claude_dir=cdir)
+    raw = _read_verified_snapshot_bytes(snap, key, valid_hmacs)
+    if raw is None:
+        return False, False
+    mirror = Path(state_dir) / PLAN_SEALED_MIRROR
+    existing = _read_regular_file_bytes(mirror)
+    if existing == raw:
+        return True, False
+    try:
+        _atomic_write_bytes(mirror, raw, mode=0o600, ensure_0700=False)
+    except OSError:
+        return True, False
+    return True, True
+
+
+def read_sealed_snapshot_bytes(
+    home: str,
+    state_dir: str,
+    *,
+    claude_dir: Path | str | None = None,
+) -> bytes | None:
+    snap = _plan_sealed_snapshot_path(home, state_dir, claude_dir=claude_dir)
+    return _read_regular_file_bytes(snap)
 
 
 def purge_untrusted_state_and_revoke_key(
@@ -865,30 +1120,334 @@ def purge_untrusted_state_and_rotate_key(
     return res
 
 
-def reseal_plans(
-    home: str = "",
-    *,
-    claude_dir: Path | str | None = None,
-) -> list[dict[str, str]]:
-    cdir = resolve_claude_dir(home, claude_dir)
+def _validate_reseal_host(
+    home: str,
+    cdir: Path,
+    action: str,
+) -> tuple[bool, bytes | None]:
     win32 = _harness_platform.is_windows()
     hardened, missing = is_host_hardened_win32(cdir) if win32 else is_host_hardened(cdir)
     if not hardened:
         raise PermissionError(
-            f"Host is not hardened ({', '.join(missing)}); refusing reseal-plans"
+            f"Host is not hardened ({', '.join(missing)}); refusing {action}"
         )
     if win32:
         if has_hmac_key(home, claude_dir=cdir):
             raise PermissionError(
                 "Unexpected hmac.key present on native Windows; run 'claude-harness harden --rotate-key' first"
             )
-        key: bytes | None = None
-    else:
-        key = _read_trusted_hmac_key(home, claude_dir=cdir)
-        if key is None:
-            raise PermissionError(
-                "Trusted hmac.key is missing or invalid; run 'claude-harness harden --rotate-key' first"
+        return True, None
+    key = _read_trusted_hmac_key(home, claude_dir=cdir)
+    if key is None:
+        raise PermissionError(
+            "Trusted hmac.key is missing or invalid; run 'claude-harness harden --rotate-key' first"
+        )
+    return False, key
+
+
+def _write_unkeyed_ledger_artifacts(
+    state_dir: str,
+    ledger_obj: dict[str, Any],
+    ledger_bytes: bytes,
+) -> None:
+    sdir = Path(state_dir)
+    digest_hex = _sha256_bytes(_canonical_json_bytes(ledger_obj)) + "\n"
+    _atomic_write_bytes(
+        sdir / ".ledger-digest",
+        digest_hex.encode("utf-8"),
+        mode=0o644,
+        ensure_0700=False,
+    )
+    _atomic_write_bytes(
+        sdir / ".ledger.last-good.json",
+        ledger_bytes,
+        mode=0o644,
+        ensure_0700=False,
+    )
+    with contextlib.suppress(OSError):
+        (sdir / ".last-reminder-state.json").unlink()
+
+
+def _count_adr_records(state_dir: str) -> int:
+    adr_path = Path(state_dir) / "decisions-adr.jsonl"
+    try:
+        if not adr_path.is_file():
+            return 0
+        count = 0
+        with adr_path.open(encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    rec = json.loads(s)
+                except _JSON_DECODE_ERRORS:
+                    continue
+                if isinstance(rec, dict):
+                    count += 1
+        return count
+    except OSError:
+        return 0
+
+
+def _summarize_ledger(state_dir: str, ledger_obj: dict[str, Any]) -> dict[str, Any]:
+    raw_active = ledger_obj.get("active_phase_id")
+    active_phase_id = raw_active if isinstance(raw_active, str) else None
+    phases_out: list[dict[str, Any]] = []
+    for ph in ledger_obj.get("phases") or []:
+        if not isinstance(ph, dict):
+            continue
+        raw_acs = ph.get("acceptance_criteria")
+        acs = raw_acs if isinstance(raw_acs, list) else []
+        live_acs = [ac for ac in acs if isinstance(ac, dict) and not ac.get("retired_by")]
+        passed = sum(1 for ac in live_acs if ac.get("passes"))
+        phases_out.append(
+            {
+                "id": str(ph.get("id") or ""),
+                "status": str(ph.get("status") or ""),
+                "passed": passed,
+                "total": len(live_acs),
+            }
+        )
+    return {
+        "plan_id": str(ledger_obj.get("plan_id") or ""),
+        "active_phase_id": active_phase_id,
+        "phases": phases_out,
+        "adr_count": _count_adr_records(state_dir),
+    }
+
+
+def _ledger_digest_matches(state_dir: str | Path, ledger_obj: dict[str, Any]) -> bool:
+    expected = _sha256_bytes(_canonical_json_bytes(ledger_obj))
+    digest_path = Path(state_dir) / ".ledger-digest"
+    try:
+        stored = digest_path.read_text(encoding="utf-8").strip() if digest_path.is_file() else ""
+    except _LEDGER_READ_ERRORS:
+        stored = ""
+    return bool(stored) and hmac.compare_digest(stored, expected)
+
+
+def _audit_entry(
+    issue: str,
+    plan_state: Path,
+    project_root: str = "",
+    state_dir: str = "",
+    ledger_path: str = "",
+) -> dict[str, str]:
+    return {
+        "issue": issue,
+        "plan_state": str(plan_state),
+        "project_root": project_root,
+        "state_dir": state_dir,
+        "ledger_path": ledger_path,
+    }
+
+
+def audit_sealed_plans(
+    home: str = "",
+    *,
+    claude_dir: Path | str | None = None,
+) -> list[dict[str, Any]]:
+    cdir = resolve_claude_dir(home, claude_dir)
+    vdir = verify_state_dir(home, claude_dir=cdir)
+    out: list[dict[str, Any]] = []
+    if not vdir.is_dir():
+        return out
+
+    win32 = _harness_platform.is_windows()
+    key = None if win32 else _read_hmac_key_if_present(home, claude_dir=cdir)
+
+    for ppath in sorted(vdir.glob("plan-*.json")):
+        if ppath.is_dir() and not ppath.is_symlink():
+            continue
+        try:
+            state = _read_json_dict(ppath)
+        except STATE_ERRORS:
+            state = None
+        if not isinstance(state, dict):
+            out.append(_audit_entry("corrupt_state", ppath))
+            continue
+
+        sdir = str(state.get("state_dir") or "")
+        proj_root = str(state.get("project_root") or "")
+        if not proj_root and sdir:
+            proj_root = _infer_project_root(sdir)
+        if not sdir:
+            out.append(_audit_entry("corrupt_state", ppath, project_root=proj_root))
+            continue
+
+        if not state.get("sealed") and not state.get("needs_reseal"):
+            continue
+
+        ledger_path = Path(sdir) / "plan-ledger.json"
+        if not ledger_path.is_file():
+            out.append(_audit_entry("missing_ledger", ppath, proj_root, sdir, str(ledger_path)))
+            continue
+
+        try:
+            ledger_bytes = ledger_path.read_bytes()
+            ledger_obj = json.loads(ledger_bytes.decode("utf-8"))
+        except _LEDGER_READ_ERRORS:
+            ledger_obj = None
+            ledger_bytes = b""
+        if not isinstance(ledger_obj, dict):
+            out.append(_audit_entry("corrupt_ledger", ppath, proj_root, sdir, str(ledger_path)))
+            continue
+
+        if state.get("needs_reseal"):
+            out.append(_audit_entry("needs_reseal", ppath, proj_root, sdir, str(ledger_path)))
+            continue
+
+        if win32:
+            out.append(_audit_entry("hmac_mismatch", ppath, proj_root, sdir, str(ledger_path)))
+            continue
+
+        expected = state.get("ledger_hmac")
+        if (
+            key is None
+            or not isinstance(expected, str)
+            or not expected
+            or not hmac.compare_digest(expected, compute_hmac(key, ledger_bytes))
+        ):
+            out.append(_audit_entry("hmac_mismatch", ppath, proj_root, sdir, str(ledger_path)))
+            continue
+        if not _ledger_digest_matches(sdir, ledger_obj):
+            out.append(_audit_entry("digest_mismatch", ppath, proj_root, sdir, str(ledger_path)))
+
+    return out
+
+
+def reseal_single_plan(
+    home: str,
+    state_dir: str,
+    *,
+    claude_dir: Path | str | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    cdir = resolve_claude_dir(home, claude_dir)
+    win32, key = _validate_reseal_host(home, cdir, "reseal-plan")
+
+    sdir_canon = _canonical_path(state_dir)
+    ledger_path = Path(sdir_canon) / "plan-ledger.json"
+    if not ledger_path.is_file():
+        raise ValueError(f"plan-ledger.json not found at {ledger_path}")
+    try:
+        ledger_bytes = ledger_path.read_bytes()
+        current_text = ledger_bytes.decode("utf-8")
+        ledger_obj = json.loads(current_text)
+    except _LEDGER_READ_ERRORS as exc:
+        raise ValueError(f"Invalid plan-ledger.json at {ledger_path}: {exc}") from exc
+    if (
+        not isinstance(ledger_obj, dict)
+        or not isinstance(ledger_obj.get("plan_id"), str)
+        or not isinstance(ledger_obj.get("phases"), list)
+    ):
+        raise ValueError(
+            f"Invalid plan-ledger.json at {ledger_path}: expected object with string 'plan_id' and list 'phases'"
+        )
+
+    prev_bytes = read_sealed_snapshot_bytes(home, sdir_canon, claude_dir=cdir)
+    previous_text: str | None = None
+    has_previous_snapshot = False
+    if prev_bytes is not None:
+        try:
+            previous_text = prev_bytes.decode("utf-8")
+            has_previous_snapshot = True
+        except UnicodeDecodeError:
+            previous_text = None
+            has_previous_snapshot = False
+
+    summary = _summarize_ledger(sdir_canon, ledger_obj)
+    digest_matches = _ledger_digest_matches(sdir_canon, ledger_obj)
+
+    ppath = _plan_state_path(home, sdir_canon, claude_dir=cdir)
+    with _locked(ppath):
+        pstate_exists = ppath.is_file()
+        try:
+            state = _read_json_dict(ppath) if pstate_exists else {}
+        except STATE_ERRORS:
+            state = {}
+        if not isinstance(state, dict):
+            state = {}
+
+        proj_root = str(state.get("project_root") or "")
+        if not proj_root:
+            proj_root = _infer_project_root(sdir_canon)
+
+        verdicts = state.get("verdicts")
+        preserved_verdicts = len(verdicts) if isinstance(verdicts, dict) else 0
+        gate_passes = state.get("gate_passes")
+        preserved_gate_passes = len(gate_passes) if isinstance(gate_passes, dict) else 0
+
+        sig = ""
+        if win32:
+            already_sealed = (
+                not state.get("needs_reseal")
+                and not state.get("sealed")
+                and digest_matches
+                and (Path(sdir_canon) / ".ledger.last-good.json").is_file()
             )
+        else:
+            assert key is not None
+            sig = compute_hmac(key, ledger_bytes)
+            existing_hmac = state.get("ledger_hmac")
+            already_sealed = (
+                not state.get("needs_reseal")
+                and bool(state.get("sealed"))
+                and isinstance(existing_hmac, str)
+                and bool(existing_hmac)
+                and hmac.compare_digest(existing_hmac, sig)
+                and digest_matches
+            )
+
+        if already_sealed:
+            status = "already_sealed"
+        elif dry_run:
+            status = "would_reseal"
+        else:
+            _write_unkeyed_ledger_artifacts(sdir_canon, ledger_obj, ledger_bytes)
+            state["version"] = 1
+            state["state_dir"] = sdir_canon
+            if proj_root:
+                state["project_root"] = proj_root
+            if win32:
+                state["sealed"] = False
+                state["needs_reseal"] = False
+                state.pop("ledger_hmac", None)
+                state["valid_ledger_hmacs"] = []
+                if pstate_exists:
+                    _atomic_write_json(ppath, state)
+            else:
+                state["sealed"] = True
+                state["needs_reseal"] = False
+                state["ledger_hmac"] = sig
+                _record_valid_hmac(state, sig)
+                _atomic_write_json(ppath, state)
+                _write_sealed_snapshots(home, sdir_canon, ledger_bytes, claude_dir=cdir)
+            status = "resealed"
+
+    return {
+        "status": status,
+        "plan_state": str(ppath),
+        "state_dir": sdir_canon,
+        "project_root": proj_root,
+        "ledger_path": str(ledger_path),
+        "has_previous_snapshot": has_previous_snapshot,
+        "previous_text": previous_text,
+        "current_text": current_text,
+        "summary": summary,
+        "preserved_verdicts": preserved_verdicts,
+        "preserved_gate_passes": preserved_gate_passes,
+    }
+
+
+def reseal_plans(
+    home: str = "",
+    *,
+    claude_dir: Path | str | None = None,
+) -> list[dict[str, str]]:
+    cdir = resolve_claude_dir(home, claude_dir)
+    win32, key = _validate_reseal_host(home, cdir, "reseal-plans")
     vdir = verify_state_dir(home, claude_dir=cdir)
     results: list[dict[str, str]] = []
     if not vdir.is_dir():
@@ -993,13 +1552,7 @@ def reseal_plans(
                     )
                     continue
 
-            digest_hex = _sha256_bytes(_canonical_json_bytes(ledger_obj)) + "\n"
-            _atomic_write_bytes(
-                Path(sdir) / ".ledger-digest",
-                digest_hex.encode("utf-8"),
-                mode=0o644,
-                ensure_0700=False,
-            )
+            _write_unkeyed_ledger_artifacts(sdir, ledger_obj, ledger_bytes)
             state["version"] = 1
             state["state_dir"] = _canonical_path(sdir)
             if proj_root:
@@ -1009,6 +1562,7 @@ def reseal_plans(
                 state["needs_reseal"] = False
                 state.pop("ledger_hmac", None)
                 state["valid_ledger_hmacs"] = []
+                _atomic_write_json(ppath, state)
             else:
                 assert key is not None
                 sig = compute_hmac(key, ledger_bytes)
@@ -1016,7 +1570,8 @@ def reseal_plans(
                 state["needs_reseal"] = False
                 state["ledger_hmac"] = sig
                 state["valid_ledger_hmacs"] = [sig]
-            _atomic_write_json(ppath, state)
+                _atomic_write_json(ppath, state)
+                _write_sealed_snapshots(home, sdir, ledger_bytes, claude_dir=cdir)
             results.append(
                 {
                     "plan_state": str(ppath),

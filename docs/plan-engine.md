@@ -86,7 +86,7 @@ In `v0.3.0`, `plan-engine` uses **zero `~/.claude/CLAUDE.md` marker injection** 
    - `detect-baseline` probes `python3 -m pytest --version` before recommending `python3 -m pytest -q`, falling back to `python3 -m unittest discover -s tests -q` when a `tests/` suite exists without `pytest` installed.
 2. Drafts a JSON spec with phases, `allowed_paths`, `criteria`, and verification commands.
 3. Validates with `python3 "$PLAN_ENGINE_CLI" init --spec ... --dry-run`, then initializes the ledger (`init`).
-4. Creates topological Tasks (`TaskCreate` with subject `[<plan_id>:<Pn>] <title>`, `link-task`, `addBlockedBy`) directly in the current session (enabled via `CLAUDE_CODE_ENABLE_TODO_TOOLS="1"` from `claude-harness harden`) and starts Phase 1 (`transition-phase P1 --status in_progress`). Setting `CLAUDE_CODE_TASK_LIST_ID=<plan_id>` is optional and only needed if persisting native Tasks across `/clear` or a new session.
+4. Creates topological Tasks (`TaskCreate` with subject `[<plan_id>:<Pn>] <title>`, `link-task`, `addBlockedBy`) directly in the current session (enabled via `CLAUDE_CODE_ENABLE_TODO_TOOLS="1"` from `claude-harness harden`) and starts the first active phase (`transition-phase <first_active_phase> --status in_progress`, using `first_active_phase` returned by `init`). If pre-existing uncommitted files are all inside `<first_active_phase>`'s `allowed_paths`, confirm with the user and pass `--allow-in-scope-dirty`; otherwise ask the user to commit or stash unrelated work in their own shell (never running mutating `ledger-cli.py` via `!` or Terminal). Setting `CLAUDE_CODE_TASK_LIST_ID=<plan_id>` is optional and only needed if persisting native Tasks across `/clear` or a new session.
 
 ### Thin-Orchestrator Execution Loop
 
@@ -114,7 +114,7 @@ When requirements or constraints change mid-execution:
 `python3 "$PLAN_ENGINE_CLI" status --json` includes `"hardened"` (`bool`), `"hardening_state"` (`"hardened" | "unhardened" | "degraded_drift"`), and `"needs_reseal"` (`bool`):
 
 - **`unhardened`** (no `hmac.key` on disk): `plan-engine` operates cleanly in unkeyed `.ledger-digest` mode while `SessionStart` warns to run `claude-harness harden`.
-- **`degraded_drift`** or **`needs_reseal`**: Sealed plans **fail closed** (blocking edits, mutating Bash, `TaskCompleted`, and `transition-phase --status completed`), allowing only read-only `status`/`resolve-dir` and `deactivate`. Recover by running `claude-harness harden --rotate-key`, inspecting each listed `plan-ledger.json`, and running `claude-harness harden --reseal-plans`.
+- **`degraded_drift`** or **`needs_reseal`** (or an unsigned/tampered sealed ledger): Sealed plans **fail closed** (blocking edits, mutating Bash, `TaskCompleted`, and `transition-phase --status completed`), allowing only read-only `status`/`resolve-dir`, `restore-ledger` (when a valid host `sealed-<key>.json` snapshot exists), and `deactivate --abandon --reason ... --prompt <latest|seq>` (requiring a verified `AskUserQuestion` answer). For a single unsigned or inspected plan without key drift, recover from Terminal with `claude-harness reseal-plan [target]` (inspecting the diff/summary before confirming). After host drift (`degraded_drift`), recover by running `claude-harness harden --rotate-key`, inspecting each listed `plan-ledger.json`, and running `claude-harness harden --reseal-plans` (or `claude-harness reseal-plan [target]` per plan).
 
 ---
 

@@ -81,7 +81,8 @@ GLOB_CHARS = set("*?[")
 STATE_FILE_MARKERS = (
     "plan-ledger.json", "decisions-adr.jsonl", "progress-log.jsonl", "prompts.jsonl",
     ".needs-reanchor", ".gate-retries.json", ".allow-dirty-compact", ".ledger-digest",
-    ".ledger.last-good.json", ".claude/plan-state", ".claude/hooks", ".claude/settings.json",
+    ".ledger.last-good.json", ".ledger.last-sealed.json", ".pending-cli-tickets.json", ".sealed",
+    ".claude/plan-state", ".claude/hooks", ".claude/settings.json",
 )
 WRITE_CMDS = {"rm", "rmdir", "unlink", "mv", "cp", "tee", "truncate", "touch", "chmod", "chown",
               "ln", "dd", "install", "rsync", "shred", "mkdir"}
@@ -1564,11 +1565,226 @@ def _parse_transition_args(argv: Sequence[str]) -> Tuple[Optional[str], Optional
         if name in ("-h", "--help"):
             idx += 1
             continue
+        if name == "--allow-in-scope-dirty" and not eq:
+            idx += 1
+            continue
         saw_unknown_flag = True
         idx += 1
     if saw_unknown_flag or (isinstance(target_status, str) and target_status.startswith("comp")):
         target_status = "completed"
     return phase_id, target_status
+
+
+def _parse_deactivate_args(argv: Sequence[str]) -> Optional[Dict[str, Any]]:
+    """Return parsed flags from a sanctioned deactivate argv, or None on invalid/ambiguous flags."""
+    if not argv:
+        return None
+    idx = _sanctioned_script_offset(argv) + 1
+    subcmd: Optional[str] = None
+    while idx < len(argv):
+        tok = argv[idx]
+        if not tok.startswith("-"):
+            subcmd = tok
+            idx += 1
+            break
+        name, eq, _ = tok.partition("=")
+        if name == "--cwd":
+            if eq:
+                idx += 1
+            elif idx + 1 < len(argv) and not argv[idx + 1].startswith("--"):
+                idx += 2
+            else:
+                return None
+            continue
+        return None
+    if _canonical_cli_subcmd(subcmd) != "deactivate":
+        return None
+    abandon = False
+    reason: Optional[str] = None
+    prompt: Optional[str] = None
+    adr: Optional[str] = None
+    while idx < len(argv):
+        tok = argv[idx]
+        if tok == "--" or not tok.startswith("-"):
+            return None
+        name, eq, val = tok.partition("=")
+        if name == "--abandon":
+            if eq:
+                return None
+            abandon = True
+            idx += 1
+            continue
+        if name in ("--reason", "--prompt", "--adr", "--cwd"):
+            if eq:
+                flag_val = val
+                idx += 1
+            elif idx + 1 < len(argv) and not argv[idx + 1].startswith("--"):
+                flag_val = argv[idx + 1]
+                idx += 2
+            else:
+                return None
+            if name == "--reason":
+                reason = flag_val
+            elif name == "--prompt":
+                prompt = flag_val
+            elif name == "--adr":
+                adr = flag_val
+            continue
+        return None
+    return {"abandon": abandon, "reason": reason, "prompt": prompt, "adr": adr}
+
+
+def _collect_ticket_cli_calls(
+    cmd: str,
+    cwd: str,
+    state_dir: Optional[str],
+    agent_type: str = "",
+) -> Optional[List[List[Tuple[str, List[str]]]]]:
+    """Lex `cmd` under both comment modes and collect sanctioned CLI calls per mode.
+
+    Rejects substitutions, subshells, assignments/wrappers, non-/dev/null output redirects,
+    non-plumbing commands, and unsafe variables. Returns `[calls_true, calls_false]` or None.
+    """
+    if not isinstance(cmd, str) or not cmd.strip() or "\0" in cmd:
+        return None
+    if any(m in cmd for m in ("$(", "`", "<(", ">(")):
+        try:
+            _t, inners = substitutions(cmd, 0, lenient=True)
+        except ValueError:
+            return None
+        if inners:
+            return None
+
+    per_mode_calls: List[List[Tuple[str, List[str]]]] = []
+    for comments in (True, False):
+        lexed = lex(cmd, comments=comments)
+        if lexed is None or lexed.ansi_ambiguous:
+            return None
+        if _has_split_var(lexed.exec_text):
+            return None
+        if any(not quoted and ("$" in body or "`" in body) for _d, quoted, body in lexed.heredocs):
+            return None
+        if any(t.punct and t.value in ("(", ")", "&") for t in lexed.toks):
+            return None
+        segs = segments(lexed.toks)
+        if not segs:
+            return None
+
+        cur_cwds: List[str] = [cwd]
+        cli_calls: List[Tuple[str, List[str]]] = []
+        for seg in segs:
+            if seg.assignments or seg.wrappers or not seg.argv:
+                return None
+            for (op, target), k in zip(seg.redirects, seg.redirect_kinds):
+                if not target or any(c in "$`" and q in "udl" for c, q in zip(target, k)):
+                    return None
+                if op in _INPUT_REDIRECTS:
+                    if _plumbing_arg_hits_protected(target, k, cur_cwds, state_dir):
+                        return None
+                    continue
+                if op in (">&", "<&") and (target.isdigit() or target == "-"):
+                    continue
+                if op in _OUTPUT_REDIRECTS and target == "/dev/null":
+                    continue
+                return None
+
+            kind = sanctioned(seg.argv)
+            if kind is not None:
+                script = _sanctioned_script_offset(seg.argv)
+                py_env_ok = _is_plan_engine_py_ref(seg.argv[0])
+                for i, (w, k) in enumerate(zip(seg.argv, seg.argv_kinds)):
+                    allow_py_ref = i == 0 and py_env_ok
+                    if i != script and not allow_py_ref and _has_unsafe_cli_var(w, k):
+                        return None
+                    if i != script and _cli_token_has_disallowed_tilde(w, k):
+                        return None
+                    if _token_mentions_verify_state(w, cur_cwds, state_dir):
+                        return None
+                    if i != script and not allow_py_ref and _cli_glob_hits_verify_state(w, k, cur_cwds, state_dir):
+                        return None
+                if kind[0] == "cli":
+                    sub = _canonical_cli_subcmd(kind[1])
+                    if sub is None or sub == "hook":
+                        return None
+                    if sub == "record-verdict" and not _matches_agent_type(agent_type, "phase-verifier"):
+                        return None
+                    cli_calls.append((sub, seg.argv))
+                else:
+                    cli_calls.append(("ack-reanchor", seg.argv))
+                continue
+
+            cmd_word = seg.argv[0]
+            cmd_kind = seg.argv_kinds[0] if seg.argv_kinds else ""
+            if any(c in "$`" and q in "udl" for c, q in zip(cmd_word, cmd_kind)):
+                return None
+            if "/" in cmd_word or cmd_word not in SAFE_TICKET_PLUMBING:
+                return None
+            if cmd_word == "cd":
+                if len(seg.argv) > 2:
+                    return None
+                if len(seg.argv) == 1:
+                    h_dir = _canon(home())
+                    if h_dir not in cur_cwds:
+                        cur_cwds.append(h_dir)
+                elif len(seg.argv) == 2:
+                    arg = seg.argv[1]
+                    arg_k = seg.argv_kinds[1] if len(seg.argv_kinds) > 1 else "u" * len(arg)
+                    if arg.startswith(("-", "+")) or "[" in arg or _has_unsafe_cli_var(arg, arg_k):
+                        return None
+                    if _plumbing_arg_hits_protected(arg, arg_k, cur_cwds, state_dir):
+                        return None
+                    if unquoted_chars(arg, arg_k, GLOB_META + EXTGLOB_META + "{}"):
+                        return None
+                    for c in list(cur_cwds):
+                        exp_cd = _expand_cli_arg(arg, c)
+                        if any(ch in exp_cd for ch in "$`*?[{}\n"):
+                            return None
+                        hp = harness_platform()
+                        if hp is not None and _is_win():
+                            exp_cd = hp.msys_to_win_path(exp_cd, force_win32=True)
+                        cand_c = _canon(exp_cd if _is_abs(exp_cd) else os.path.join(c, exp_cd))
+                        if cand_c not in cur_cwds:
+                            cur_cwds.append(cand_c)
+            else:
+                if cmd_word == "printf":
+                    p_argv = (
+                        [cmd_word, *seg.argv[2:]]
+                        if len(seg.argv) >= 2 and seg.argv[1] == "--"
+                        else seg.argv
+                    )
+                    if _printf_policy(p_argv) is not None:
+                        return None
+                elif cmd_word in ("test", "["):
+                    if _test_policy(seg.argv) is not None:
+                        return None
+                for w, k in zip(seg.argv[1:], seg.argv_kinds[1:]):
+                    if any(c in "$`" and q in "udl" for c, q in zip(w, k)):
+                        return None
+                    if _plumbing_arg_hits_protected(w, k, cur_cwds, state_dir):
+                        return None
+
+        if not cli_calls:
+            return None
+        per_mode_calls.append(cli_calls)
+    return per_mode_calls
+
+
+def extract_deactivate_args(cmd: str, cwd: str, state_dir: Optional[str]) -> Optional[Dict[str, Any]]:
+    """Return parsed flags from a sole sanctioned `deactivate` call in `cmd`, or None if invalid."""
+    per_mode = _collect_ticket_cli_calls(cmd, cwd, state_dir)
+    if per_mode is None:
+        return None
+    readings: List[Dict[str, Any]] = []
+    for cli_calls in per_mode:
+        if len(cli_calls) != 1 or cli_calls[0][0] != "deactivate":
+            return None
+        parsed = _parse_deactivate_args(cli_calls[0][1])
+        if parsed is None:
+            return None
+        readings.append(parsed)
+    if readings[0] != readings[1]:
+        return None
+    return readings[0]
 
 
 def ledger_cli_ticket_info(
@@ -1584,126 +1800,12 @@ def ledger_cli_ticket_info(
     Rejects substitutions, subshells, assignments/wrappers, non-/dev/null output redirects,
     mixed mutating+restore/init/deactivate commands, and arbitrary scripts or interpreters.
     """
-    if not isinstance(cmd, str) or not cmd.strip() or "\0" in cmd:
+    per_mode = _collect_ticket_cli_calls(cmd, cwd, state_dir, agent_type)
+    if per_mode is None:
         return None, None, None
-    if any(m in cmd for m in ("$(", "`", "<(", ">(")):
-        try:
-            _t, inners = substitutions(cmd, 0, lenient=True)
-        except ValueError:
-            return None, None, None
-        if inners:
-            return None, None, None
 
     readings: List[Tuple[str, Optional[str], Optional[str]]] = []
-    for comments in (True, False):
-        lexed = lex(cmd, comments=comments)
-        if lexed is None or lexed.ansi_ambiguous:
-            return None, None, None
-        if _has_split_var(lexed.exec_text):
-            return None, None, None
-        if any(not quoted and ("$" in body or "`" in body) for _d, quoted, body in lexed.heredocs):
-            return None, None, None
-        if any(t.punct and t.value in ("(", ")", "&") for t in lexed.toks):
-            return None, None, None
-        segs = segments(lexed.toks)
-        if not segs:
-            return None, None, None
-
-        cur_cwds: List[str] = [cwd]
-        cli_calls: List[Tuple[str, List[str]]] = []
-        for seg in segs:
-            if seg.assignments or seg.wrappers or not seg.argv:
-                return None, None, None
-            for (op, target), k in zip(seg.redirects, seg.redirect_kinds):
-                if not target or any(c in "$`" and q in "udl" for c, q in zip(target, k)):
-                    return None, None, None
-                if op in _INPUT_REDIRECTS:
-                    if _plumbing_arg_hits_protected(target, k, cur_cwds, state_dir):
-                        return None, None, None
-                    continue
-                if op in (">&", "<&") and (target.isdigit() or target == "-"):
-                    continue
-                if op in _OUTPUT_REDIRECTS and target == "/dev/null":
-                    continue
-                return None, None, None
-
-            kind = sanctioned(seg.argv)
-            if kind is not None:
-                script = _sanctioned_script_offset(seg.argv)
-                py_env_ok = _is_plan_engine_py_ref(seg.argv[0])
-                for i, (w, k) in enumerate(zip(seg.argv, seg.argv_kinds)):
-                    allow_py_ref = i == 0 and py_env_ok
-                    if i != script and not allow_py_ref and _has_unsafe_cli_var(w, k):
-                        return None, None, None
-                    if i != script and _cli_token_has_disallowed_tilde(w, k):
-                        return None, None, None
-                    if _token_mentions_verify_state(w, cur_cwds, state_dir):
-                        return None, None, None
-                    if i != script and not allow_py_ref and _cli_glob_hits_verify_state(w, k, cur_cwds, state_dir):
-                        return None, None, None
-                if kind[0] == "cli":
-                    sub = _canonical_cli_subcmd(kind[1])
-                    if sub is None or sub == "hook":
-                        return None, None, None
-                    if sub == "record-verdict" and not _matches_agent_type(agent_type, "phase-verifier"):
-                        return None, None, None
-                    cli_calls.append((sub, seg.argv))
-                else:
-                    cli_calls.append(("ack-reanchor", seg.argv))
-                continue
-
-            cmd_word = seg.argv[0]
-            cmd_kind = seg.argv_kinds[0] if seg.argv_kinds else ""
-            if any(c in "$`" and q in "udl" for c, q in zip(cmd_word, cmd_kind)):
-                return None, None, None
-            if "/" in cmd_word or cmd_word not in SAFE_TICKET_PLUMBING:
-                return None, None, None
-            if cmd_word == "cd":
-                if len(seg.argv) > 2:
-                    return None, None, None
-                if len(seg.argv) == 1:
-                    h_dir = _canon(home())
-                    if h_dir not in cur_cwds:
-                        cur_cwds.append(h_dir)
-                elif len(seg.argv) == 2:
-                    arg = seg.argv[1]
-                    arg_k = seg.argv_kinds[1] if len(seg.argv_kinds) > 1 else "u" * len(arg)
-                    if arg.startswith(("-", "+")) or "[" in arg or _has_unsafe_cli_var(arg, arg_k):
-                        return None, None, None
-                    if _plumbing_arg_hits_protected(arg, arg_k, cur_cwds, state_dir):
-                        return None, None, None
-                    if unquoted_chars(arg, arg_k, GLOB_META + EXTGLOB_META + "{}"):
-                        return None, None, None
-                    for c in list(cur_cwds):
-                        exp_cd = _expand_cli_arg(arg, c)
-                        if any(ch in exp_cd for ch in "$`*?[{}\n"):
-                            return None, None, None
-                        hp = harness_platform()
-                        if hp is not None and _is_win():
-                            exp_cd = hp.msys_to_win_path(exp_cd, force_win32=True)
-                        cand_c = _canon(exp_cd if _is_abs(exp_cd) else os.path.join(c, exp_cd))
-                        if cand_c not in cur_cwds:
-                            cur_cwds.append(cand_c)
-            else:
-                if cmd_word == "printf":
-                    p_argv = (
-                        [cmd_word, *seg.argv[2:]]
-                        if len(seg.argv) >= 2 and seg.argv[1] == "--"
-                        else seg.argv
-                    )
-                    if _printf_policy(p_argv) is not None:
-                        return None, None, None
-                elif cmd_word in ("test", "["):
-                    if _test_policy(seg.argv) is not None:
-                        return None, None, None
-                for w, k in zip(seg.argv[1:], seg.argv_kinds[1:]):
-                    if any(c in "$`" and q in "udl" for c, q in zip(w, k)):
-                        return None, None, None
-                    if _plumbing_arg_hits_protected(w, k, cur_cwds, state_dir):
-                        return None, None, None
-
-        if not cli_calls:
-            return None, None, None
+    for cli_calls in per_mode:
         if any(s in _EXCLUSIVE_TICKET_SUBS for s, _ in cli_calls) and len(cli_calls) > 1:
             # Do not combine lifecycle/verdict operations with other CLI calls.
             return None, None, None
@@ -4871,7 +4973,7 @@ def _check_git_scope(opts: List[Tuple[str, Optional[str]]], sub: Optional[str], 
                 continue
             if t == "--":
                 break
-            if t in ("-m", "--message", "-S", "--pathspec-from-file"):
+            if t in ("-m", "--message", "--pathspec-from-file"):
                 skip = True
                 continue
             if t.startswith("-"):
@@ -4879,8 +4981,14 @@ def _check_git_scope(opts: List[Tuple[str, Optional[str]]], sub: Optional[str], 
             action = t
             break
         if action not in ("list", "show"):
-            return ("scope lock: mutating 'git stash' modifies uncommitted work outside "
-                    "allowed_paths during an active plan.")
+            return (
+                "scope lock: mutating 'git stash' is disabled for Claude during an active plan "
+                "(stash pop/apply cannot be statically verified against allowed_paths). "
+                "If pre-existing uncommitted files belong to this phase, use "
+                "`transition-phase <Pn> --status in_progress --allow-in-scope-dirty` after confirming "
+                "with the user; otherwise ask the user to stash unrelated work in their own shell "
+                "(never running ledger-cli.py themselves)."
+            )
     elif sub == "checkout":
         if "--" in args:
             idx = args.index("--")
@@ -5662,13 +5770,18 @@ def _git_run(args: List[str], cwd: str) -> Optional[bytes]:
 _GIT_PATH_KEYS = ("core.attributesfile", "core.hookspath", "core.worktree")
 
 
-def verifier_writable(path: str, root: Optional[str]) -> bool:
+def verifier_writable(
+    path: str,
+    root: Optional[str],
+    *,
+    scratchpad_dir: Optional[str] = None,
+) -> bool:
     """True if the read-only verifier may write path (temp_write_problem allows it), which is never
     the case without a project root."""
     if not root or not path:
         return False
     real = _canon(path)
-    return temp_write_problem(real, "s" * len(real), root) is None
+    return temp_write_problem(real, "s" * len(real), root, scratchpad_dir=scratchpad_dir) is None
 
 
 def _config_path_values(key: str, value: str, origin: Optional[str], cwd: str) -> List[str]:
@@ -5689,12 +5802,13 @@ def _config_path_values(key: str, value: str, origin: Optional[str], cwd: str) -
 
 
 def _git_repo_problem(cwd: str, opts: List[str], pager_off: bool, depth: int,
-                      root: Optional[str] = None) -> Optional[str]:
+                      root: Optional[str] = None,
+                      *, scratchpad_dir: Optional[str] = None) -> Optional[str]:
     """A reason if git run in cwd with the global options opts may run a configured program, or
     would read anything the verifier may write (see above)."""
     writable_why = ("the read-only verifier may write there (a temp dir outside the project), so the "
                     "file could change between this check and git running; git is refused.")
-    if verifier_writable(cwd, root):
+    if verifier_writable(cwd, root, scratchpad_dir=scratchpad_dir):
         return f"git would run in {cwd}, which the verifier can write to: {writable_why}"
     out = _git_run([*opts, "config", "--list", "--show-scope", "--show-origin", "-z"], cwd)
     if out is None:
@@ -5721,10 +5835,10 @@ def _git_repo_problem(cwd: str, opts: List[str], pager_off: bool, depth: int,
                     "Inspect the files with cat/rg instead, or ask the orchestrator to declare the "
                     "check as a verify command.")
     for origin, key, value in entries:
-        if origin and verifier_writable(origin, root):
+        if origin and verifier_writable(origin, root, scratchpad_dir=scratchpad_dir):
             return f"git reads the configuration file {origin}: {writable_why}"
         for target in _config_path_values(key, value or "", origin, cwd):
-            if verifier_writable(target, root):
+            if verifier_writable(target, root, scratchpad_dir=scratchpad_dir):
                 return f"the git configuration entry '{key}' points at {target}: {writable_why}"
     safe = ["-c", "core.fsmonitor=false", *opts]
     dirs = _git_run([*safe, "rev-parse", "--path-format=absolute", "--absolute-git-dir",
@@ -5733,7 +5847,9 @@ def _git_repo_problem(cwd: str, opts: List[str], pager_off: bool, depth: int,
         return None  # not inside a repository (and cwd is not writable): no index, hooks or submodules
     git_dir, common_dir, hooks_dir = (dirs.decode("utf-8", "replace").splitlines() + ["", "", ""])[:3]
     for what, p in (("git dir", git_dir), ("common git dir", common_dir), ("hooks dir", hooks_dir)):
-        if verifier_writable(p, root) or verifier_writable(os.path.join(p, "config"), root):
+        if verifier_writable(p, root, scratchpad_dir=scratchpad_dir) or verifier_writable(
+            os.path.join(p, "config"), root, scratchpad_dir=scratchpad_dir
+        ):
             return f"the repository's {what} {p} is somewhere {writable_why}"
     for name in _GIT_INDEX_HOOKS:
         if os.path.exists(os.path.join(hooks_dir, name)):
@@ -5743,8 +5859,9 @@ def _git_repo_problem(cwd: str, opts: List[str], pager_off: bool, depth: int,
     if top is None:
         return None  # bare repository: no work tree, no submodule checkouts
     top_dir = top.decode("utf-8", "replace").strip()
-    if verifier_writable(top_dir, root) or verifier_writable(os.path.join(top_dir, ".gitattributes"),
-                                                             root):
+    if verifier_writable(top_dir, root, scratchpad_dir=scratchpad_dir) or verifier_writable(
+        os.path.join(top_dir, ".gitattributes"), root, scratchpad_dir=scratchpad_dir
+    ):
         return f"the work tree {top_dir} (its .gitattributes) is somewhere {writable_why}"
     staged = _git_run([*safe, "ls-files", "--stage", "-z"], cwd)
     if staged is None:
@@ -5758,7 +5875,7 @@ def _git_repo_problem(cwd: str, opts: List[str], pager_off: bool, depth: int,
             continue  # not checked out: git runs nothing there
         if depth >= GIT_PROBE_MAX_DEPTH:
             return f"submodules nested deeper than {GIT_PROBE_MAX_DEPTH} levels can't be checked."
-        reason = _git_repo_problem(sub_dir, [], pager_off, depth + 1, root)
+        reason = _git_repo_problem(sub_dir, [], pager_off, depth + 1, root, scratchpad_dir=scratchpad_dir)
         if reason:
             return f"in submodule '{path}': {reason}"
     return None
@@ -5837,7 +5954,8 @@ def _git_probe_plans(argv: List[str], kinds: Sequence[str], cwd: str
 
 def git_config_program_problem(argv: List[str], cwds: Sequence[Optional[str]],
                                kinds: Optional[Sequence[str]] = None,
-                               root: Optional[str] = None) -> Optional[str]:
+                               root: Optional[str] = None,
+                               *, scratchpad_dir: Optional[str] = None) -> Optional[str]:
     """A reason if the verifier's git command (argv, with each word's quoting in kinds) may run a
     program the configuration names, in any of the directories it may run in (None: unknown) and
     under every reading of its path-valued options. Fails closed: an unknown directory, a -C target
@@ -5852,7 +5970,7 @@ def git_config_program_problem(argv: List[str], cwds: Sequence[Optional[str]],
                 return ("a git -C, --git-dir or --work-tree path does not exist (yet) or can't be "
                         "resolved, so the guard can't check which repository's configuration git "
                         "would read; the read-only verifier refuses it.")
-            reason = _git_repo_problem(d, opts, pager_off, 0, root)
+            reason = _git_repo_problem(d, opts, pager_off, 0, root, scratchpad_dir=scratchpad_dir)
             if reason:
                 return reason
     return None
@@ -6597,7 +6715,13 @@ def _temp_bases() -> List[str]:
     return bases
 
 
-def temp_write_problem(target: str, kinds: str, root: Optional[str]) -> Optional[str]:
+def temp_write_problem(
+    target: str,
+    kinds: str,
+    root: Optional[str],
+    *,
+    scratchpad_dir: Optional[str] = None,
+) -> Optional[str]:
     """None if the verifier may write to target (see above), else the reason."""
     if not root:
         return "the project root is unknown, so the verifier may not write anywhere."
@@ -6640,7 +6764,16 @@ def temp_write_problem(target: str, kinds: str, root: Optional[str]) -> Optional
     what = protected_reason(real, None)
     if what:
         return f"{real} is {what}."
-    if not any(under(real, b) for b in _temp_bases()):
+    allowed_bases = list(_temp_bases())
+    if scratchpad_dir:
+        scratch_norm = hp.msys_to_win_path(scratchpad_dir, force_win32=True) if (hp is not None and win) else scratchpad_dir
+        if _is_abs(scratch_norm):
+            scratch_real = _canon(scratch_norm)
+            if scratch_real not in ("/", "") and not (win and re.fullmatch(r"[A-Za-z]:/?", scratch_real)):
+                allowed_bases.append(scratch_real)
+    if not any(under(real, b) for b in allowed_bases):
+        if scratchpad_dir:
+            return f"{real} is not under /tmp, $TMPDIR, or scratchpad_dir."
         return f"{real} is not under /tmp or $TMPDIR."
     return None
 
@@ -6855,13 +6988,21 @@ def _seg_signature(seg: Segment) -> Tuple[Any, ...]:
     return (tuple(seg.assignments), tuple(seg.wrappers), tuple(zip(seg.argv, seg.argv_kinds)))
 
 
-def verifier_check(cmd: str, declared: Sequence[str], cwd: Optional[str] = None,
-                   root: Optional[str] = None) -> Optional[str]:
+def verifier_check(
+    cmd: str,
+    declared: Sequence[str],
+    cwd: Optional[str] = None,
+    root: Optional[str] = None,
+    *,
+    scratchpad_dir: Optional[str] = None,
+) -> Optional[str]:
     """None if the command is allowed for plan-engine:phase-verifier, else the reason. cwd is the
     command's working directory and root the project root: writes are allowed only into temp dirs
     outside root (temp_write_problem), and not at all without root."""
     facts: Dict[str, bool] = {}
-    reason = _verifier_check(cmd, declared, [_canon(cwd or os.getcwd())], root, 0, facts)
+    reason = _verifier_check(
+        cmd, declared, [_canon(cwd or os.getcwd())], root, 0, facts, scratchpad_dir=scratchpad_dir
+    )
     if reason is None and facts.get("git") and facts.get("write"):
         # Defence in depth (P4 verification round 2): git reads files, so nothing else in the same
         # command may write one. git's own output redirection (git log > "$TMPDIR/x") stays allowed.
@@ -6885,7 +7026,8 @@ def _verifier_cwds(text: str, cwds: List[Optional[str]]) -> List[Optional[str]]:
 
 def _verifier_check(cmd: str, declared: Sequence[str], cwds: List[Optional[str]],
                     root: Optional[str], depth: int,
-                    facts: Optional[Dict[str, bool]] = None) -> Optional[str]:
+                    facts: Optional[Dict[str, bool]] = None,
+                    *, scratchpad_dir: Optional[str] = None) -> Optional[str]:
     facts = {} if facts is None else facts
     lexed = lex(cmd)
     # Declared verify/check commands run as written: compare token by token (value, quoting and
@@ -6930,7 +7072,9 @@ def _verifier_check(cmd: str, declared: Sequence[str], cwds: List[Optional[str]]
             return str(e)
         outer_cwds = _verifier_cwds(text, cwds)
         for body in inners:
-            reason = _verifier_check(body, declared, outer_cwds, root, depth + 1, facts)
+            reason = _verifier_check(
+                body, declared, outer_cwds, root, depth + 1, facts, scratchpad_dir=scratchpad_dir
+            )
             if reason:
                 return f"in the substitution '{body.strip()[:80]}': {reason}"
         if text != cmd:
@@ -6999,7 +7143,7 @@ def _verifier_check(cmd: str, declared: Sequence[str], cwds: List[Optional[str]]
                 continue
             if target == "/dev/null":
                 continue
-            problem = temp_write_problem(target, tk, root)
+            problem = temp_write_problem(target, tk, root, scratchpad_dir=scratchpad_dir)
             if problem:
                 return (f"output redirection '{op} {target}' writes a file; the verifier is read-only "
                         f"except for temp files: {problem}")
@@ -7115,12 +7259,16 @@ def _verifier_check(cmd: str, declared: Sequence[str], cwds: List[Optional[str]]
             if problem:
                 return problem
         if base == "git":
-            problem = git_config_program_problem(argv, cwds, seg.argv_kinds, root)
+            problem = git_config_program_problem(
+                argv, cwds, seg.argv_kinds, root, scratchpad_dir=scratchpad_dir
+            )
             if problem:
                 return problem
             facts["git"] = True
         for idx in sorted(mkdir_ops):
-            problem = temp_write_problem(argv[idx], seg.argv_kinds[idx], root)
+            problem = temp_write_problem(
+                argv[idx], seg.argv_kinds[idx], root, scratchpad_dir=scratchpad_dir
+            )
             if problem:
                 return f"mkdir '{argv[idx]}': {problem}"
             facts["write"] = True

@@ -172,8 +172,7 @@ def run_gate(proj: Project, ledger: Dict[str, Any], phase: Dict[str, Any],
     if lock_msg:
         failures.append(lock_msg)
     elif tampered:
-        failures.append("plan-ledger.json was modified outside ledger-cli.py; run "
-                        f"`{core.cli_cmd()} restore-ledger` (or log an ADR) first.")
+        failures.append(f"plan-ledger.json was modified outside ledger-cli.py. {core.tamper_recovery_hint(proj)[1]}")
     for ac in live_criteria(phase):
         if not ac.get("passes"):
             failures.append(f"{ac['id']} has passes=false: {ac['description'][:120]}")
