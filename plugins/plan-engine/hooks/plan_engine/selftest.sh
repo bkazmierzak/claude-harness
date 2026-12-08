@@ -402,8 +402,13 @@ expect 2.6 0 post-compact-audit.sh "$(mk cwd="$A" trigger=manual compact_summary
 check 2.6b "faithful summary -> missing_anchors == []" $?
 expect 2.7 0 session-reinject.sh "$(mk cwd="$A" source=compact)" "SessionStart compact"
 AC_OUT=$(run_py -c 'import json,sys; print(json.loads(sys.stdin.read())["hookSpecificOutput"]["additionalContext"])' <<<"$OUT" 2>/dev/null || true)
-[ "$(wc -c <"$CP" | tr -d ' ')" -le 5500 ] && [ ${#AC_OUT} -le 7500 ] && [[ $AC_OUT == *REANCHOR-TOKEN* ]] && [[ $AC_OUT == *PLAN_ENGINE_ACK* || $AC_OUT == *ack-reanchor* ]]
-check 2.7b "re-injection additionalContext ${#AC_OUT} chars with protocol + token + ack command" $?
+# The 7500 budget covers the protocol and checkpoint. Host-security lines (NOTICE/WARNING/CRITICAL,
+# such as the native-Windows notice) vary by platform and state, so they count only toward Claude
+# Code's 10,000-character hook-output limit, above which the model sees just a preview.
+AC_CORE=$(run_py -c 'import sys; print("\n".join(l for l in sys.stdin.read().splitlines() if not l.startswith(("NOTICE [", "WARNING [", "CRITICAL ["))))' <<<"$AC_OUT" 2>/dev/null || true)
+[ "$(wc -c <"$CP" | tr -d ' ')" -le 5500 ] && [ -n "$AC_CORE" ] && [ ${#AC_CORE} -le 7500 ] && [ ${#AC_OUT} -le 10000 ] \
+  && [[ $AC_CORE == *REANCHOR-TOKEN* ]] && [[ $AC_CORE == *PLAN_ENGINE_ACK* || $AC_CORE == *ack-reanchor* ]]
+check 2.7b "re-injection additionalContext ${#AC_CORE} chars (${#AC_OUT} with host notices, <= 10000) with protocol + token + ack command" $?
 
 echo "== T3 scope, re-anchor, integrity"
 expect 3.1 2 pre-tool-scope-and-integrity.sh "$(edit_json "$A" "$A/src/feature.txt")" "Edit while re-anchor pending"
