@@ -4,9 +4,9 @@
 
 | Version | Supported |
 |---|---|
-| `0.3.x` (`v0.3.0`) | Yes |
-| `0.2.x` (`v0.2.0`) | Upgrade to `v0.3.0` (`claude-harness migrate`) |
-| `0.1.x` (`v0.1.0`) | End of life (upgrade to `v0.3.0`) |
+| `0.3.x` (`v0.3.1`) | Yes |
+| `0.2.x` (`v0.2.0`) | Upgrade to `v0.3.1` (`claude-harness migrate`) |
+| `0.1.x` (`v0.1.0`) | End of life (upgrade to `v0.3.1`) |
 
 ## Reporting a Vulnerability
 
