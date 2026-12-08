@@ -215,21 +215,29 @@ plan_fastpath() {
         _plan_path_matches_reg "$CLAUDE_PROJECT_DIR" && hit=1
       fi
       if [ "$hit" = 0 ]; then
-        local root norm_root norm_in f
-        norm_in="${PLAN_HOOK_INPUT//\\\\//}"
-        norm_in="${norm_in//\\//}"
+        # Pre-filter only: hand the call to Python (exact) when the payload mentions a registered
+        # root in any spelling. Every spelling of a root (/, \ or \\ separators, any case, or a
+        # relative ../name) contains its last path component verbatim, so search for that,
+        # case-insensitively, and never rewrite the payload: bash rebuilds the string for each
+        # match of a global substitution, so rewriting every backslash in a JSON payload (one per
+        # escaped newline) took over a minute for a 100 KB Write.
+        local root norm_root base f
+        shopt -s nocasematch
         for f in "${reg[@]}"; do
           root=""
           IFS= read -r root <"$f" || true
           root="${root%$'\r'}"
           [ -n "$root" ] || continue
           _plan_norm_path "$root" norm_root
-          case "$PLAN_HOOK_INPUT" in *"$root"*) hit=1; break ;; esac
-          case "$norm_in" in *"$norm_root"*) hit=1; break ;; esac
-          if [ "${BASH_VERSINFO[0]:-0}" -ge 4 ]; then
-            case "${norm_in,,}" in *"${norm_root,,}"*) hit=1; break ;; esac
+          base="${norm_root##*/}"
+          base="${base#*:}"
+          if [ -z "$base" ]; then
+            hit=1
+            break
           fi
+          case "$PLAN_HOOK_INPUT" in *"$base"*) hit=1; break ;; esac
         done
+        shopt -u nocasematch
       fi
       if [ "$hit" = 0 ] && [ ${#vplans[@]} -gt 0 ]; then
         hit=1

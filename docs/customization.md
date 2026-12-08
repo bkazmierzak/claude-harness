@@ -39,7 +39,7 @@ set -euo pipefail
 REPO="$(cd "$(dirname "$0")" && pwd)"
 
 if ! command -v claude-harness >/dev/null 2>&1; then
-  curl -fsSL https://raw.githubusercontent.com/bkazmierzak/claude-harness/v0.3.1/install.sh | bash
+  curl -fsSL https://raw.githubusercontent.com/bkazmierzak/claude-harness/v0.3.2/install.sh | bash
 fi
 
 claude-harness harden --base "$REPO/settings.base.json" "$@"

@@ -362,6 +362,31 @@ EOF
 MAXLAT=$(echo "$LAT" | tr ' ' '\n' | cut -d= -f2 | sort -n | tail -1)
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) LAT_BUDGET=200 ;; *) LAT_BUDGET=20 ;; esac
 run_py -c "import sys; sys.exit(0 if float('$MAXLAT') < float('$LAT_BUDGET') else 1)"; check 1.2 "fast-path median latency ($LAT ms) < $LAT_BUDGET ms" $?
+BIGLAT=$(run_py - "$H" "$B" "${CLAUDE_PLAN_STATE_HOME:-}" <<'EOF'
+import json, os, shutil, subprocess, sys, time
+h, b, home = sys.argv[1:4]
+sys.path.insert(0, os.path.join(h, "_shared"))
+import _harness_platform
+bash_bin = _harness_platform.resolve_git_bash() or shutil.which("bash") or "bash"
+line = "def f(x):\n    return x * 2  # ordinary source text\n"
+content = (line * (200_000 // len(line) + 1))[:200_000]
+payload = json.dumps({"cwd": b, "tool_name": "Write", "tool_input": {"file_path": b + "/big.py", "content": content}}).encode()
+env = dict(os.environ)
+if home:
+    env["CLAUDE_PLAN_STATE_HOME"] = home
+t = time.perf_counter()
+try:
+    proc = subprocess.run([bash_bin, h + "/pre-tool-scope-and-integrity.sh"], input=payload,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, timeout=30)
+except subprocess.TimeoutExpired:
+    raise SystemExit("timeout")
+if proc.returncode != 0:
+    raise SystemExit(f"rc={proc.returncode}")
+print(f"{(time.perf_counter() - t) * 1000:.0f}")
+EOF
+)
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) BIG_BUDGET=10000 ;; *) BIG_BUDGET=2000 ;; esac
+[[ $BIGLAT =~ ^[0-9]+$ ]] && [ "$BIGLAT" -lt "$BIG_BUDGET" ]; check 1.2b "200 KB Write on repo B with repo A registered: fast path ${BIGLAT} ms < $BIG_BUDGET ms" $?
 expect 1.3 2 pre-tool-scope-and-integrity.sh "$(edit_json "$A" "$A/README.md")" "same Edit payload on repo A (out of scope)"
 
 echo "== T2 compaction pipeline"
