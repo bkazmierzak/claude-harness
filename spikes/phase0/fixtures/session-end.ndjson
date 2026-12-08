@@ -1,0 +1,35 @@
+{"run": "r4", "mode": "session-end", "event": "input", "ms": 0.0, "wall": 1796000040.0, "pid": 4242, "ppid": 4000, "pgid": 4242, "sid": 4242, "reason": "prompt_input_exit", "hook_event": "SessionEnd", "source": null, "session_id": "00000000-0000-4000-8000-000000000002", "input_keys": ["cwd", "hook_event_name", "session_id"], "claude_env_names": ["CLAUDECODE", "CLAUDE_CODE_EXECPATH", "CLAUDE_CODE_SESSION_ID"], "phase0_env_seen": null, "env_present": {"CLAUDECODE": true, "CLAUDE_CODE_SESSION_ID": true, "CLAUDE_CODE_REMOTE": false, "CLAUDE_CODE_EXECPATH": true, "CLAUDE_CONFIG_DIR": false}, "sentinels": {"PHASE0_SENTINEL_LAUNCH": "launch", "PHASE0_SENTINEL_SETTINGS": "settings"}, "execpath_version": "2.1.339", "execpath_shape": "~/.local/share/claude/versions/2.1.339", "execpath_ms": 0.061, "transcript_exists": false, "transcript_version": null, "transcript_ms": 0.007}
+{"run": "r4", "mode": "session-end", "event": "start", "ms": 0.0, "wall": 1796000040.01, "pid": 4242, "ppid": 4000, "pgid": 4242, "sid": 4242}
+{"run": "r4", "mode": "session-end", "event": "beat", "ms": 0.0, "wall": 1796000040.01, "pid": 4242, "ppid": 4000, "pgid": 4242, "sid": 4242}
+{"run": "r4", "mode": "session-end", "event": "beat", "ms": 0.0, "wall": 1796000040.06, "pid": 4242, "ppid": 4000, "pgid": 4242, "sid": 4242}
+{"run": "r4", "mode": "session-end", "event": "signal", "ms": 0.0, "wall": 1796000040.1, "pid": 4242, "ppid": 4000, "pgid": 4242, "sid": 4242, "signal": "SIGTERM"}
+{"run": "r4", "mode": "session-end", "event": "beat", "ms": 0.0, "wall": 1796000040.11, "pid": 4242, "ppid": 4000, "pgid": 4242, "sid": 4242}
+{"run": "r4", "mode": "session-end", "event": "beat", "ms": 0.0, "wall": 1796000040.16, "pid": 4242, "ppid": 4000, "pgid": 4242, "sid": 4242}
+{"run": "r4", "mode": "session-end", "event": "beat", "ms": 0.0, "wall": 1796000040.21, "pid": 4242, "ppid": 4000, "pgid": 4242, "sid": 4242}
+{"run": "r4", "mode": "session-end", "event": "beat", "ms": 0.0, "wall": 1796000040.26, "pid": 4242, "ppid": 4000, "pgid": 4242, "sid": 4242}
+{"run": "r4", "mode": "session-end", "event": "beat", "ms": 0.0, "wall": 1796000040.31, "pid": 4242, "ppid": 4000, "pgid": 4242, "sid": 4242}
+{"run": "r4", "mode": "session-end", "event": "beat", "ms": 0.0, "wall": 1796000040.36, "pid": 4242, "ppid": 4000, "pgid": 4242, "sid": 4242}
+{"run": "r4", "mode": "session-end", "event": "beat", "ms": 0.0, "wall": 1796000040.41, "pid": 4242, "ppid": 4000, "pgid": 4242, "sid": 4242}
+{"run": "r4", "mode": "session-end", "event": "beat", "ms": 0.0, "wall": 1796000040.46, "pid": 4242, "ppid": 4000, "pgid": 4242, "sid": 4242}
+{"run": "r4", "mode": "session-end", "event": "beat", "ms": 0.0, "wall": 1796000040.51, "pid": 4242, "ppid": 4000, "pgid": 4242, "sid": 4242}
+{"run": "r4", "mode": "session-end", "event": "beat", "ms": 0.0, "wall": 1796000040.56, "pid": 4242, "ppid": 4000, "pgid": 4242, "sid": 4242}
+{"run": "r4", "mode": "session-end", "event": "beat", "ms": 0.0, "wall": 1796000040.61, "pid": 4242, "ppid": 4000, "pgid": 4242, "sid": 4242}
+{"run": "r4", "mode": "session-end", "event": "beat", "ms": 0.0, "wall": 1796000040.66, "pid": 4242, "ppid": 4000, "pgid": 4242, "sid": 4242}
+{"run": "r4", "mode": "session-end", "event": "beat", "ms": 0.0, "wall": 1796000040.71, "pid": 4242, "ppid": 4000, "pgid": 4242, "sid": 4242}
+{"run": "r4", "mode": "session-end", "event": "beat", "ms": 0.0, "wall": 1796000040.76, "pid": 4242, "ppid": 4000, "pgid": 4242, "sid": 4242}
+{"run": "r4", "mode": "session-end", "event": "beat", "ms": 0.0, "wall": 1796000040.81, "pid": 4242, "ppid": 4000, "pgid": 4242, "sid": 4242}
+{"run": "r4", "mode": "session-end", "event": "beat", "ms": 0.0, "wall": 1796000040.86, "pid": 4242, "ppid": 4000, "pgid": 4242, "sid": 4242}
+{"run": "r4", "mode": "session-end", "event": "beat", "ms": 0.0, "wall": 1796000040.91, "pid": 4242, "ppid": 4000, "pgid": 4242, "sid": 4242}
+{"run": "r4", "mode": "session-end", "event": "beat", "ms": 0.0, "wall": 1796000040.96, "pid": 4242, "ppid": 4000, "pgid": 4242, "sid": 4242}
+{"run": "r4", "mode": "session-end", "event": "beat", "ms": 0.0, "wall": 1796000041.01, "pid": 4242, "ppid": 4000, "pgid": 4242, "sid": 4242}
+{"run": "r4", "mode": "session-end", "event": "beat", "ms": 0.0, "wall": 1796000041.06, "pid": 4242, "ppid": 4000, "pgid": 4242, "sid": 4242}
+{"run": "r4", "mode": "session-end", "event": "beat", "ms": 0.0, "wall": 1796000041.11, "pid": 4242, "ppid": 4000, "pgid": 4242, "sid": 4242}
+{"run": "r4", "mode": "session-end", "event": "beat", "ms": 0.0, "wall": 1796000041.16, "pid": 4242, "ppid": 4000, "pgid": 4242, "sid": 4242}
+{"run": "r4", "mode": "session-end", "event": "beat", "ms": 0.0, "wall": 1796000041.21, "pid": 4242, "ppid": 4000, "pgid": 4242, "sid": 4242}
+{"run": "r4", "mode": "session-end", "event": "beat", "ms": 0.0, "wall": 1796000041.26, "pid": 4242, "ppid": 4000, "pgid": 4242, "sid": 4242}
+{"run": "r4", "mode": "session-end", "event": "beat", "ms": 0.0, "wall": 1796000041.31, "pid": 4242, "ppid": 4000, "pgid": 4242, "sid": 4242}
+{"run": "r4", "mode": "session-end", "event": "beat", "ms": 0.0, "wall": 1796000041.36, "pid": 4242, "ppid": 4000, "pgid": 4242, "sid": 4242}
+{"run": "r4", "mode": "session-end", "event": "beat", "ms": 0.0, "wall": 1796000041.41, "pid": 4242, "ppid": 4000, "pgid": 4242, "sid": 4242}
+{"run": "r4", "mode": "session-end", "event": "beat", "ms": 0.0, "wall": 1796000041.46, "pid": 4242, "ppid": 4000, "pgid": 4242, "sid": 4242}
+{"run": "r4", "mode": "session-end", "event": "beat", "ms": 0.0, "wall": 1796000041.51, "pid": 4242, "ppid": 4000, "pgid": 4242, "sid": 4242}
+{"run": "r4", "mode": "session-end", "event": "beat", "ms": 0.0, "wall": 1796000041.56, "pid": 4242, "ppid": 4000, "pgid": 4242, "sid": 4242}

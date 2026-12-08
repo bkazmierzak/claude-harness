@@ -1,0 +1,8 @@
+{
+  "name": "phase0-probe",
+  "version": "0.0.2",
+  "description": "Throwaway Phase 0 probe for claude-harness v0.4.0 spikes (P0-1 to P0-4, P0-9, P0-11, P0-13, P0-15, P0-16, P0-18, P0-24). Load with --plugin-dir; never install.",
+  "author": {
+    "name": "claude-harness Phase 0"
+  }
+}

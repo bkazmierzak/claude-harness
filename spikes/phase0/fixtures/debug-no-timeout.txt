@@ -1,0 +1,2 @@
+2026-12-08T10:00:00.100Z [DEBUG] Hooks: SessionStart:startup [python3 -I "/opt/phase0-kit/probe-plugin/hooks/probe.py" session-start] finished with status 0 (42ms)
+2026-12-08T10:00:05.200Z [DEBUG] Hooks: PreToolUse:Bash [python3 -I "/opt/phase0-kit/probe-plugin/hooks/probe.py" slow] cancelled

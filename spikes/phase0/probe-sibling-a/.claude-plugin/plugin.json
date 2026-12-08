@@ -1,0 +1,8 @@
+{
+  "name": "phase0-sibling-a",
+  "version": "0.0.1",
+  "description": "Throwaway Phase 0 sibling plugin A for P0-9 (bare skill-name resolution). Load with --plugin-dir; never install.",
+  "author": {
+    "name": "claude-harness Phase 0"
+  }
+}

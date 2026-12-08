@@ -1,0 +1,3 @@
+2026-12-08T10:00:00.100Z [DEBUG] Hooks: SessionStart:startup [python3 -I "/opt/phase0-kit/probe-plugin/hooks/probe.py" session-start] finished with status 0 (42ms)
+2026-12-08T10:00:05.200Z [DEBUG] Hooks: PreToolUse:Bash [python3 -I "/opt/phase0-kit/probe-plugin/hooks/probe.py" slow] timed out after 1000ms
+2026-12-08T10:00:06.000Z [DEBUG] Hooks: PostToolUse:Bash [python3 -I "/opt/other/hook.py"] finished with status 0 (12ms)
