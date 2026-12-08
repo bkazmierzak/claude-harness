@@ -871,6 +871,22 @@ class TestMissingHookFileAndPythonIsolatedMode(unittest.TestCase):
         self.assertNotIn("PostToolUseFailure", _load_plugin_hooks(PYTHON_HOOKS_PLUGIN))
         self.assertNotIn("hooks", json.loads(HARDENING_PROFILE.read_text(encoding="utf-8")))
 
+    def test_session_start_matchers_cover_every_documented_source(self) -> None:
+        # The hooks reference documents five SessionStart sources. `fork` covers
+        # --fork-session, /fork, /branch and a conversation moved to the background;
+        # without it a forked session gets no CLAUDE_ENV_FILE exports, protocol or
+        # checkpoint. Update this set when the documented sources change.
+        documented = {"startup", "resume", "clear", "compact", "fork"}
+        for plugin in (PLAN_ENGINE_PLUGIN, VERIFICATION_PLUGIN, PYTHON_HOOKS_PLUGIN):
+            with self.subTest(plugin=plugin.name):
+                groups = _load_plugin_hooks(plugin).get("SessionStart")
+                if not isinstance(groups, list) or not groups:
+                    self.fail(f"{plugin.name} registers no SessionStart hooks")
+                covered: set[str] = set()
+                for group in groups:
+                    covered.update(str(group.get("matcher", "")).split("|"))
+                self.assertEqual(covered, documented)
+
     @unittest.skipIf(sys.platform == "win32", "POSIX closed fd 0 (os.close(0)) test")
     def test_closed_stdin_fd0_fails_closed_immediately_for_blind_reviewer_and_verifier_bash(self) -> None:
         ver_cmds = self._collect_plugin_commands(VERIFICATION_PLUGIN)

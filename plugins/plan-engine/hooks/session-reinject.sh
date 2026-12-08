@@ -1,5 +1,5 @@
 #!/bin/bash
-# plan-engine: SessionStart (startup|resume|clear|compact) — exports PLAN_ENGINE_PY,
+# plan-engine: SessionStart (startup|resume|clear|compact|fork) — exports PLAN_ENGINE_PY,
 # PLAN_ENGINE_CLI, PLAN_ENGINE_ACK (& TMPDIR fallback) to CLAUDE_ENV_FILE and unconditionally
 # invokes session-start to emit protocol.md, hardening/legacy warnings, and any active checkpoint.
 [ "${CLAUDE_PLAN_HOOKS:-on}" = "off" ] && exit 0

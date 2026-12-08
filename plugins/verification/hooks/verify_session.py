@@ -1,6 +1,6 @@
 """SessionStart and UserPromptSubmit hook for verify_on_stop baseline, retry state, and host security checks.
 
-On SessionStart (startup|resume|clear|compact):
+On SessionStart (startup|resume|clear|compact|fork):
   - Checks host hardening status and legacy v0.2.0 artifacts BEFORE git-root resolution (RM-5/RM-7),
     emitting WARNING/CRITICAL to stderr and hookSpecificOutput.additionalContext when unhardened,
     drifted, or legacy artifacts exist. Never mints hmac.key.
