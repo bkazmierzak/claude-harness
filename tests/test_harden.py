@@ -448,7 +448,9 @@ class TestHardenEngine(unittest.TestCase):
         unh_purge = self._run_cli("unharden", "--purge-state", "--json")
         self.assertEqual(unh_purge.returncode, 0, unh_purge.stdout + unh_purge.stderr)
         purge_data = json.loads(unh_purge.stdout)
-        self.assertEqual(purge_data["purged_paths"], ["verify-state"])
+        # harden --allow-uncontained-windows creates no verify-state on Windows
+        # (see the hmac.key check above), so there is nothing to purge there.
+        self.assertEqual(purge_data["purged_paths"], [] if sys.platform == "win32" else ["verify-state"])
         self.assertFalse(purge_data["purged_plan_state"])
         self.assertFalse((self.claude_dir / "verify-state").exists())
         self.assertTrue((self.claude_dir / "plan-state" / "projects" / "p1" / "plan-ledger.json").is_file())
