@@ -4,13 +4,35 @@ All notable changes to `claude-harness` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.3.1] - Unreleased
+## [0.3.1] - 2026-12-08
+
+### Added
+
+Plan-engine recovery and ergonomics, per `docs/specs/v0.3.1-plan-engine-recovery-and-ergonomics.md` (#4):
+
+- **`claude-harness reseal-plan [target]`**: Reseals one plan after showing its diff against the host's sealed copy (`--yes`, `--dry-run`, `--json`). It keeps verdicts and gate passes and never touches other plans, `settings.json` or `hmac.key`. `claude-harness status` now reports plans whose seal is mismatched, corrupt or missing.
+- **Raw-byte sealed snapshots**: Each signed ledger is kept byte-for-byte in host-only `verify-state/sealed-<key>.json`, mirrored to `.ledger.last-sealed.json`. `restore-ledger` restores those exact bytes, and a ticketed restore repairs a missing or forged mirror from the host copy.
+- **`transition-phase <Pn> --status in_progress --allow-in-scope-dirty`**: Starts a phase over uncommitted work when every dirty path is inside the phase's scope, and records it as `adopted_dirty`.
+- **`unharden --purge-plan-state`**: Deletes plan state only after listing the plans and confirming (`--yes` or `--force` when not interactive).
+
+### Changed
+
+- **`--purge-state` (and `--purge`)** now deletes only the disposable `verify-state/`; plan state is kept.
+- **Unticketed `ledger-cli.py` writes are refused on sealed plans**, by a host check and an in-sandbox guard, even with `CLAUDE_PLAN_HOOKS=off`.
+- **No more `restore-ledger` loop**: when no trusted copy can be restored, every message points to `claude-harness reseal-plan`, and `restore-ledger` is blocked before it runs.
+- **Scoped tamper lockout**: while a ledger is tampered with or corrupt, scratchpad writes, `status` and read-only or temp-directory Bash commands still work. `deactivate --abandon` then needs `--reason` and an answered question to the user.
 
 ### Fixed
 
 - **`SessionStart` on forked sessions**: All three plugins now match the `fork` source (`--fork-session`, `/fork`, `/branch`, or a conversation moved to the background). Before, a forked session got no `CLAUDE_ENV_FILE` exports, plan-engine protocol or checkpoint, verification baseline, or `PIP_REQUIRE_VIRTUALENV`. Plugin and marketplace versions move to `0.3.1` so installed copies pick up the new `hooks/hooks.json`.
 - **Re-anchor token stability (`plan-engine`)**: The `REANCHOR-TOKEN` no longer depends on the checkpoint's `generated` timestamp. Another session re-rendering unchanged plan state, such as a fork starting beside its parent, no longer invalidates the token the parent was given.
 - **Reminder state on fork (`plan-engine`)**: A forked session's `SessionStart` keeps the project's `.last-reminder-state.json`, so the parent's next prompt reminder stays a delta.
+- **Rename-aware scope checks (`plan-engine`)**: A rename's source path now counts toward phase scope, so `git mv` from outside the scope can no longer slip past `allowed_paths` at phase start or checkpoint.
+- **Tampered ledgers (`plan-engine`)**: Hooks never trust `project_root`, `strict` or phase data from a tampered ledger, and `status` checks the host HMAC when unsandboxed without overwriting a tamper checkpoint.
+- **`git stash` guard (`plan-engine`)**: The `-S` flag is parsed correctly, and the refusal message says what to do.
+- **`plan-init` skill**: Starts the phase that `init` returns as `first_active_phase`, instead of always `P1`.
+- **Hardening follow-ups (`plan-engine`)**: bwrap Layer B checks, handling of malformed hooks in a tampered state, an audit after restore, ticket revocation after a failed command, and a digest audit.
+- **Windows CI**: Three unit tests and one selftest check assumed POSIX behaviour (#6, #7). Windows CI now runs every step, including both selftests.
 
 ## [0.3.0] - 2026-12-05
 
