@@ -7146,6 +7146,10 @@ class TestV031Task4Guards(unittest.TestCase):
             scratch_repo = os.path.join(scratch, "repo")
             os.makedirs(scratch_repo, exist_ok=True)
             subprocess.run(["git", "-C", scratch_repo, "init", "-q"], check=True, capture_output=True)
+            # Write targets and commands use forward slashes, as a shell command on Windows does: a
+            # backslash is a shell escape, so the guard rejects it before checking where the path is.
+            fs = lambda path: path.replace("\\", "/")  # noqa: E731
+            root_t, scratch_t, outside_t, scratch_repo_t = fs(root), fs(scratch), fs(outside), fs(scratch_repo)
 
             with mock.patch.dict(
                 os.environ,
@@ -7153,49 +7157,49 @@ class TestV031Task4Guards(unittest.TestCase):
                 clear=False,
             ), mock.patch.object(guards, "_temp_bases", return_value=[sys_tmp]):
                 # Default scratchpad_dir=None preserves existing rejection outside /tmp & $TMPDIR
-                self.assertIsNotNone(guards.temp_write_problem(scratch + "/out.txt", "", root))
-                self.assertIsNotNone(guards.verifier_check(f"echo hi > {scratch}/out.txt", [], root, root))
-                self.assertIsNotNone(guards.verifier_check(f"mkdir -p {scratch}/sub", [], root, root))
-                self.assertFalse(guards.verifier_writable(scratch + "/out.txt", root))
+                self.assertIsNotNone(guards.temp_write_problem(scratch_t + "/out.txt", "", root))
+                self.assertIsNotNone(guards.verifier_check(f"echo hi > {scratch_t}/out.txt", [], root, root))
+                self.assertIsNotNone(guards.verifier_check(f"mkdir -p {scratch_t}/sub", [], root, root))
+                self.assertFalse(guards.verifier_writable(scratch_t + "/out.txt", root))
 
                 # With scratchpad_dir set, writes & mkdir into scratchpad_dir are allowed
-                self.assertIsNone(guards.temp_write_problem(scratch + "/out.txt", "", root, scratchpad_dir=scratch))
+                self.assertIsNone(guards.temp_write_problem(scratch_t + "/out.txt", "", root, scratchpad_dir=scratch))
                 self.assertIsNone(
-                    guards.verifier_check(f"echo hi > {scratch}/out.txt", [], root, root, scratchpad_dir=scratch)
+                    guards.verifier_check(f"echo hi > {scratch_t}/out.txt", [], root, root, scratchpad_dir=scratch)
                 )
                 self.assertIsNone(
-                    guards.verifier_check(f"mkdir -p {scratch}/sub", [], root, root, scratchpad_dir=scratch)
+                    guards.verifier_check(f"mkdir -p {scratch_t}/sub", [], root, root, scratchpad_dir=scratch)
                 )
                 self.assertIsNone(
                     guards.verifier_check(
-                        f'echo "$(cat /dev/null > {scratch}/nested.txt)"', [], root, root, scratchpad_dir=scratch
+                        f'echo "$(cat /dev/null > {scratch_t}/nested.txt)"', [], root, root, scratchpad_dir=scratch
                     )
                 )
-                self.assertTrue(guards.verifier_writable(scratch + "/out.txt", root, scratchpad_dir=scratch))
+                self.assertTrue(guards.verifier_writable(scratch_t + "/out.txt", root, scratchpad_dir=scratch))
 
                 # git running inside writable scratchpad_dir is rejected (verifier_writable propagates)
-                self.assertIsNone(guards.verifier_check(f"git -C {scratch_repo} status", [], root, root))
+                self.assertIsNone(guards.verifier_check(f"git -C {scratch_repo_t} status", [], root, root))
                 self.assertIn(
                     "verifier can write",
-                    guards.verifier_check(f"git -C {scratch_repo} status", [], root, root, scratchpad_dir=scratch) or "",
+                    guards.verifier_check(f"git -C {scratch_repo_t} status", [], root, root, scratchpad_dir=scratch) or "",
                 )
 
                 # Other paths outside _temp_bases and scratchpad_dir remain rejected
-                self.assertIsNotNone(guards.temp_write_problem(outside + "/out.txt", "", root, scratchpad_dir=scratch))
-                self.assertIsNotNone(guards.temp_write_problem(scratch + "/../escape.txt", "", root, scratchpad_dir=scratch))
+                self.assertIsNotNone(guards.temp_write_problem(outside_t + "/out.txt", "", root, scratchpad_dir=scratch))
+                self.assertIsNotNone(guards.temp_write_problem(scratch_t + "/../escape.txt", "", root, scratchpad_dir=scratch))
                 self.assertIsNotNone(guards.temp_write_problem("rel.txt", "", root, scratchpad_dir=scratch))
-                self.assertIsNotNone(guards.temp_write_problem(outside + "/out.txt", "", root, scratchpad_dir="outside"))
+                self.assertIsNotNone(guards.temp_write_problem(outside_t + "/out.txt", "", root, scratchpad_dir="outside"))
 
                 # Bogus scratchpad_dir inside root, plan_home, or protected paths MUST NEVER bypass protection
-                self.assertIn("project root", guards.temp_write_problem(root + "/f.txt", "", root, scratchpad_dir=root))
+                self.assertIn("project root", guards.temp_write_problem(root_t + "/f.txt", "", root, scratchpad_dir=root))
                 self.assertIn(
                     "plan state home",
-                    guards.temp_write_problem(core.plan_home() + "/.sealed", "", root, scratchpad_dir=core.plan_home()),
+                    guards.temp_write_problem(fs(core.plan_home()) + "/.sealed", "", root, scratchpad_dir=core.plan_home()),
                 )
                 hooks_dir = os.path.join(core.claude_dir(), "hooks")
                 os.makedirs(hooks_dir, exist_ok=True)
                 self.assertIsNotNone(
-                    guards.temp_write_problem(hooks_dir + "/evil.py", "", root, scratchpad_dir=hooks_dir)
+                    guards.temp_write_problem(fs(hooks_dir) + "/evil.py", "", root, scratchpad_dir=hooks_dir)
                 )
 
 
@@ -7498,12 +7502,20 @@ class TestV031Task5CliRenderGate(unittest.TestCase):
                 tampered_raw = core.read_ledger_bytes(p)
                 self.assertNotEqual(tampered_raw, orig_raw)
 
-                # With ticket on host, cmd_restore restores exact 4-space raw bytes from LAST_SEALED
+                # With ticket on host, cmd_restore restores exact 4-space raw bytes from LAST_SEALED.
+                # Native Windows runs unkeyed (SECURITY.md, hardened_no_sandbox): no hmac.key, so no
+                # sealed copy, and restore-ledger falls back to the last ledger-cli write (LAST_GOOD),
+                # which here is the forged save.
                 if sys.platform != "win32":
                     self._issue_ticket(h, p, "t-rest", "restore-ledger")
+                    expected_raw = orig_raw
+                else:
+                    self.assertFalse(os.path.lexists(p.path(core.LAST_SEALED)))
+                    with open(p.path(core.LAST_GOOD), "rb") as fh:
+                        expected_raw = fh.read()
                 rc_r, _, err_r = self._run_cli(d, "restore-ledger")
                 self.assertEqual(rc_r, 0, err_r)
-                self.assertEqual(core.read_ledger_bytes(p), orig_raw)
+                self.assertEqual(core.read_ledger_bytes(p), expected_raw)
                 if sys.platform != "win32":
                     self.assertTrue(hs.verify_ledger_hmac(h, p.state_dir, core.read_ledger_bytes(p)))
 
