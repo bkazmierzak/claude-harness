@@ -39,6 +39,16 @@ VOLATILE_HARDENING_KEYS = frozenset({"applied_at"})
 PURGE_VERIFY_DIRS: tuple[str, ...] = ("verify-state",)
 PURGE_PLAN_DIRS: tuple[str, ...] = ("plan-state",)
 LEGACY_CLEANUP_PARENTS = frozenset({"hooks", "agents", "skills", "verification-kit"})
+SANDBOX_ESCAPE_FIELD = _harness_state.SANDBOX_ESCAPE_FIELD
+SANDBOX_ESCAPE_OFF = _harness_state.SANDBOX_ESCAPE_OFF
+SANDBOX_ESCAPE_PROMPT = _harness_state.SANDBOX_ESCAPE_PROMPT
+SANDBOX_ESCAPE_CHOICES: tuple[str, ...] = (SANDBOX_ESCAPE_OFF, SANDBOX_ESCAPE_PROMPT)
+ESCAPE_ASK_RULE = _harness_state.ESCAPE_ASK_RULE
+_ESCAPE_SCALAR_PATH: tuple[str, ...] = ("sandbox", "allowUnsandboxedCommands")
+# Blanket exclusion written by claude-harness <= 0.3.2; 0.3.3 narrows it to read-only and
+# PR-creation gh subcommands (core/hardening-profile.json), so merges/deletes stay sandboxed.
+LEGACY_OWNED_EXCLUDED_COMMANDS: tuple[str, ...] = ("gh *",)
+_EXCLUDED_COMMANDS_KEY = "sandbox.excludedCommands"
 _JSON_LOAD_ERRORS = (OSError, ValueError)
 _RUNTIME_ERRORS = (OSError, PermissionError)
 _CLAUDE_MD_READ_ERRORS = (UnicodeDecodeError, OSError)
@@ -99,7 +109,7 @@ def _harness_version(harness_dir: str) -> str:
             return text
     except OSError:
         pass
-    return "0.3.2"
+    return "0.3.3"
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -249,10 +259,64 @@ def load_protected_paths(
     return out
 
 
+def apply_sandbox_escape(profile: dict[str, Any], sandbox_escape: str) -> dict[str, Any]:
+    """Return the profile with the opt-in, prompt-gated sandbox escape layered on top.
+
+    "off" returns the profile unchanged (strict: allowUnsandboxedCommands=false). "prompt" sets
+    allowUnsandboxedCommands=true and adds the user-settings ask rule that makes every
+    dangerouslyDisableSandbox call a user prompt (it overrides auto mode's classifier).
+    """
+    if sandbox_escape not in SANDBOX_ESCAPE_CHOICES:
+        raise UsageError(
+            f"--escape must be one of {', '.join(SANDBOX_ESCAPE_CHOICES)} (got {sandbox_escape!r})"
+        )
+    if sandbox_escape == SANDBOX_ESCAPE_OFF:
+        return profile
+    out = copy.deepcopy(profile)
+    sandbox = out.setdefault("sandbox", {})
+    sandbox["allowUnsandboxedCommands"] = True
+    ask = out.setdefault("permissions", {}).setdefault("ask", [])
+    if not isinstance(ask, list):
+        raise UsageError("core/hardening-profile.json permissions.ask must be a list")
+    if ESCAPE_ASK_RULE not in ask:
+        ask.append(ESCAPE_ASK_RULE)
+    return out
+
+
+def _outdated_owned_exclusions(
+    record: dict[str, Any] | None,
+    live_settings: dict[str, Any],
+    profile_settings: dict[str, Any],
+) -> list[str]:
+    """Harness-owned excludedCommands entries from an earlier release still present in settings.json."""
+    owned = record.get("owned_settings") if isinstance(record, dict) else None
+    lists = owned.get("lists") if isinstance(owned, dict) else None
+    owned_items = lists.get(_EXCLUDED_COMMANDS_KEY) if isinstance(lists, dict) else None
+    if not isinstance(owned_items, list):
+        return []
+    _, live_list = _get_at_path(live_settings, ("sandbox", "excludedCommands"))
+    _, prof_list = _get_at_path(profile_settings, ("sandbox", "excludedCommands"))
+    live_items = live_list if isinstance(live_list, list) else []
+    prof_items = prof_list if isinstance(prof_list, list) else []
+    return [
+        item
+        for item in LEGACY_OWNED_EXCLUDED_COMMANDS
+        if item in owned_items and item in live_items and item not in prof_items
+    ]
+
+
+def _record_sandbox_escape(record: dict[str, Any] | None) -> str:
+    """Escape mode stored in a hardening record; records without the field (pre-0.3.3) read as off."""
+    if isinstance(record, dict) and record.get(SANDBOX_ESCAPE_FIELD) == SANDBOX_ESCAPE_PROMPT:
+        return SANDBOX_ESCAPE_PROMPT
+    return SANDBOX_ESCAPE_OFF
+
+
 def build_hardening_profile(
     harness_dir: str,
     *,
     platform_name: str | None = None,
+    sandbox_escape: str = SANDBOX_ESCAPE_OFF,
 ) -> dict[str, Any]:
     prot = load_protected_paths(harness_dir, platform_name=platform_name)
     profile_path = os.path.join(harness_dir, "core", "hardening-profile.json")
@@ -299,7 +363,7 @@ def build_hardening_profile(
                 if "plan-state" in item or "plugins/data" in item:
                     raise UsageError(f"sandbox.filesystem.{target_key} must not contain {item!r}")
 
-    return profile
+    return apply_sandbox_escape(profile, sandbox_escape)
 
 
 def _decompose_settings(
@@ -553,6 +617,7 @@ def _check_drop_refusals(
     profile_settings: dict[str, Any],
     *,
     repair_owned: bool = False,
+    consented_paths: frozenset[tuple[str, ...]] = frozenset(),
 ) -> list[str]:
     refusals: list[str] = []
     old_owned = old_state.get("owned_settings", {}) if isinstance(old_state, dict) else {}
@@ -611,6 +676,8 @@ def _check_drop_refusals(
         in_prof = path in p_scalars
         eff_val = p_scalars[path] if in_prof else b_scalars[path]
 
+        if path in consented_paths:
+            continue
         if path in old_mod_scalars:
             is_owned = repair_owned or live_val == old_mod_scalars[path]
         elif path in old_base_scalars:
@@ -661,6 +728,7 @@ def _build_hardening_record(
     owned_base: dict[str, Any],
     applied_at: str | None = None,
     allow_uncontained_windows: bool = False,
+    sandbox_escape: str = SANDBOX_ESCAPE_OFF,
 ) -> dict[str, Any]:
     ts = applied_at or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     record: dict[str, Any] = {
@@ -672,6 +740,7 @@ def _build_hardening_record(
         "base_hash": base_hash,
         "owned_settings": owned_settings,
         "owned_base": owned_base,
+        SANDBOX_ESCAPE_FIELD: sandbox_escape,
     }
     if allow_uncontained_windows:
         record["allow_uncontained_windows"] = True
@@ -851,6 +920,16 @@ def cmd_harden(
     claude_dir = _resolve_claude_dir_arg(args.claude_dir)
     harness_dir = os.path.abspath(os.path.expanduser(args.harness_dir))
     home = str(Path(claude_dir).parent)
+    escape_arg = getattr(args, "escape", None)
+    if escape_arg is not None and escape_arg not in SANDBOX_ESCAPE_CHOICES:
+        raise UsageError(
+            f"--escape must be one of {', '.join(SANDBOX_ESCAPE_CHOICES)} (got {escape_arg!r})"
+        )
+    if win32 and escape_arg == SANDBOX_ESCAPE_PROMPT:
+        raise UsageError(
+            "--escape=prompt is not available on native Windows: hardened_no_sandbox has no OS "
+            "sandbox to escape from. Use --escape=off (the default), or run inside WSL2 + bwrap."
+        )
 
     # RM-7: Refuse if legacy v0.1.0/v0.2.0 artifacts remain
     legacy_findings = _harness_state.detect_legacy_v2(claude_dir)
@@ -890,7 +969,16 @@ def cmd_harden(
             "or run inside WSL2 + bwrap."
         )
 
-    profile_settings = build_hardening_profile(harness_dir)
+    # --escape omitted keeps the recorded mode (like --allow-uncontained-windows); a host
+    # without a record, or with a pre-0.3.3 record, stays strict.
+    if escape_arg is not None:
+        sandbox_escape = escape_arg
+    elif win32:
+        sandbox_escape = SANDBOX_ESCAPE_OFF
+    else:
+        sandbox_escape = _record_sandbox_escape(old_hardening)
+
+    profile_settings = build_hardening_profile(harness_dir, sandbox_escape=sandbox_escape)
     base_path, base_hash, base_dict = _resolve_base(args.base)
 
     settings_path = os.path.join(claude_dir, "settings.json")
@@ -907,12 +995,24 @@ def cmd_harden(
             live_settings = {}
             warnings.append(f"--force: replacing invalid live settings.json ({exc})")
 
+    for item in _outdated_owned_exclusions(old_hardening, live_settings, profile_settings):
+        warnings.append(
+            f"replaced harness-owned sandbox.excludedCommands entry {item!r} from an earlier release "
+            "with read-only and PR-creation gh subcommands"
+        )
+
     refusals = _check_drop_refusals(
         live_settings,
         old_hardening,
         base_dict,
         profile_settings,
         repair_owned=bool(args.rotate_key) or (win32 and prior_win32_opt_in),
+        # Asking for prompt mode is consent to flip allowUnsandboxedCommands to true.
+        consented_paths=(
+            frozenset({_ESCAPE_SCALAR_PATH})
+            if sandbox_escape == SANDBOX_ESCAPE_PROMPT
+            else frozenset()
+        ),
     )
     if refusals and not args.force:
         raise RefusalError("\n".join(refusals))
@@ -963,6 +1063,7 @@ def cmd_harden(
         owned_settings=new_owned_settings,
         owned_base=new_owned_base,
         allow_uncontained_windows=(win32 and allow_win32),
+        sandbox_escape=sandbox_escape,
     )
 
     kpath = _harness_state.verify_state_dir(home, claude_dir=claude_dir) / "hmac.key"
@@ -973,6 +1074,7 @@ def cmd_harden(
             "dry_run": True,
             "claude_dir": claude_dir,
             "hardening_state": cur_status,
+            "sandbox_escape": sandbox_escape,
             "hmac_key_path": str(kpath),
             "rotated_key": bool(args.rotate_key),
             "deleted_checks": [],
@@ -1089,6 +1191,7 @@ def cmd_harden(
             "dry_run": False,
             "claude_dir": claude_dir,
             "hardening_state": final_status,
+            "sandbox_escape": sandbox_escape,
             "hmac_key_path": str(kpath),
             "rotated_key": bool(args.rotate_key),
             "deleted_checks": deleted_checks,
@@ -1109,6 +1212,7 @@ def cmd_harden(
         "dry_run": False,
         "claude_dir": claude_dir,
         "hardening_state": final_status,
+        "sandbox_escape": sandbox_escape,
         "hmac_key_path": str(kpath),
         "rotated_key": bool(args.rotate_key),
         "deleted_checks": deleted_checks,
@@ -1810,16 +1914,25 @@ def cmd_check(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             + "\n  - ".join(legacy_findings)
         )
 
-    profile_settings = build_hardening_profile(harness_dir)
     base_path, base_hash, base_dict = _resolve_base(args.base)
     reconciled_record = _reconcile_pending_hardening(claude_dir, mutate=False)
     old_hardening = (
         reconciled_record if reconciled_record is not None else _read_json_if_dict(hardening_path)
     )
+    sandbox_escape = _record_sandbox_escape(old_hardening)
 
     h_state, missing_controls = _harness_state.host_hardening_status(claude_dir)
     drift_items: list[str] = []
     diffs: list[str] = []
+
+    if win32 and sandbox_escape == SANDBOX_ESCAPE_PROMPT:
+        drift_items.append(
+            f"unsupported: {HARDENING_FILENAME} records sandbox_escape=prompt on native Windows"
+        )
+        sandbox_escape = SANDBOX_ESCAPE_OFF
+    # The expected profile follows the recorded mode, so check flags a strict settings.json under
+    # a prompt record and a prompt-mode settings.json under an off record.
+    profile_settings = build_hardening_profile(harness_dir, sandbox_escape=sandbox_escape)
 
     expected_state = "hardened_no_sandbox" if win32 else "hardened"
     if h_state != expected_state:
@@ -1855,6 +1968,11 @@ def cmd_check(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         except RefusalError as exc:
             drift_items.append(str(exc))
         else:
+            for item in _outdated_owned_exclusions(old_hardening, live_settings, profile_settings):
+                drift_items.append(
+                    f"outdated: sandbox.excludedCommands has {item!r} from an earlier claude-harness "
+                    "release (runs every gh command unsandboxed); re-run 'claude-harness harden'"
+                )
             stripped = copy.deepcopy(live_settings)
             if isinstance(old_hardening, dict) and isinstance(old_hardening.get("owned_settings"), dict):
                 stripped = _strip_owned_layer(stripped, old_hardening["owned_settings"])
@@ -1892,6 +2010,7 @@ def cmd_check(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "action": "check",
         "claude_dir": claude_dir,
         "hardening_state": h_state,
+        "sandbox_escape": sandbox_escape,
         "missing_controls": missing_controls,
         "drift": has_drift,
         "drift_items": drift_items,
@@ -2242,6 +2361,7 @@ def cmd_status(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "hardened": h_state == "hardened",
         "os_sandbox": not win32,
         "hardening_state": h_state,
+        "sandbox_escape": _record_sandbox_escape(record),
         "missing_controls": missing_controls,
         "hmac_key": key_info,
         "hardening_file_present": record is not None,
@@ -2262,6 +2382,11 @@ def _format_human(payload: dict[str, Any]) -> str:
         lines = [
             f"{prefix}hardening_state: {payload.get('hardening_state')} ({payload.get('claude_dir')})"
         ]
+        if payload.get("sandbox_escape") == SANDBOX_ESCAPE_PROMPT:
+            lines.append(
+                f"{prefix}sandbox_escape: prompt (each sandbox escape asks you first; "
+                "an approved command runs outside the sandbox)"
+            )
         if payload.get("rotated_key"):
             lines.append(
                 f"rotated hmac.key (deleted {len(payload.get('deleted_checks', []))} check cache(s), "
@@ -2342,6 +2467,10 @@ def _format_human(payload: dict[str, Any]) -> str:
         if not payload.get("drift"):
             if payload.get("hardening_state") == "hardened_no_sandbox":
                 return f"clean: {payload['claude_dir']} is hardened (hardened_no_sandbox) and matches profile"
+            if payload.get("sandbox_escape") == SANDBOX_ESCAPE_PROMPT:
+                return (
+                    f"clean: {payload['claude_dir']} is hardened (sandbox_escape=prompt) and matches profile"
+                )
             return f"clean: {payload['claude_dir']} is hardened and matches profile"
         lines = [f"drift detected in {payload['claude_dir']} (state={payload.get('hardening_state')}):"]
         lines.extend(f"  - {item}" for item in payload.get("drift_items", []))
@@ -2353,6 +2482,7 @@ def _format_human(payload: dict[str, Any]) -> str:
             f"claude_dir: {payload.get('claude_dir')}",
             f"hardening_state: {payload.get('hardening_state')}",
             f"os_sandbox: {payload.get('os_sandbox')}",
+            f"sandbox_escape: {payload.get('sandbox_escape')}",
             (
                 f"hmac_key: expected={hmac_info.get('expected')} "
                 f"present={hmac_info.get('present')} mode={hmac_info.get('mode')}"
@@ -2421,6 +2551,16 @@ def build_parser() -> argparse.ArgumentParser:
                 "--allow-uncontained-windows",
                 action="store_true",
                 help="Explicitly allow hardening on native Windows without OS sandbox containment",
+            )
+            sp.add_argument(
+                "--escape",
+                choices=SANDBOX_ESCAPE_CHOICES,
+                default=None,
+                help=(
+                    "Sandbox escape mode: off (strict, allowUnsandboxedCommands=false) or prompt "
+                    "(allowUnsandboxedCommands=true behind a permissions.ask rule, so each escape "
+                    "prompts the user). Omitted: keep the recorded mode, off on first harden"
+                ),
             )
         if name == "unharden":
             sp.add_argument(

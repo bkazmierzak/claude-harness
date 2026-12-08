@@ -48,7 +48,18 @@
     "failIfUnavailable": false,
     "allowUnsandboxedCommands": false,
     "excludedCommands": [
-      "gh *",
+      "gh pr view *",
+      "gh pr list *",
+      "gh pr diff *",
+      "gh pr checks *",
+      "gh pr create *",
+      "gh pr comment *",
+      "gh run view *",
+      "gh run list *",
+      "gh run watch *",
+      "gh issue view *",
+      "gh issue list *",
+      "gh auth status",
       "git push *"
     ],
     "filesystem": {

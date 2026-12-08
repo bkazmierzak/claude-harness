@@ -39,7 +39,7 @@ set -euo pipefail
 REPO="$(cd "$(dirname "$0")" && pwd)"
 
 if ! command -v claude-harness >/dev/null 2>&1; then
-  curl -fsSL https://raw.githubusercontent.com/bkazmierzak/claude-harness/v0.3.2/install.sh | bash
+  curl -fsSL https://raw.githubusercontent.com/bkazmierzak/claude-harness/v0.3.3/install.sh | bash
 fi
 
 claude-harness harden --base "$REPO/settings.base.json" "$@"
@@ -64,7 +64,34 @@ $$\text{Hardening Profile} \;>\; \text{\texttt{--base}} \;>\; \text{Existing Liv
 
 ---
 
-## 4. Project-Level Customization (`init-repo`)
+## 4. Sandbox Escape Mode (`harden --escape=off|prompt`)
+
+By default the hardening profile is strict: `sandbox.allowUnsandboxedCommands: false`, so Claude Code ignores `dangerouslyDisableSandbox` and every Bash command runs in the OS sandbox. Some commands cannot work there. If you would rather approve those one at a time than run them yourself, opt in to prompt mode:
+
+```bash
+claude-harness harden --escape=prompt
+```
+
+Prompt mode changes two things in `~/.claude/settings.json` and records `"sandbox_escape": "prompt"` in `~/.claude/.claude-harness-hardening.json`:
+
+| Setting | Strict (`off`, default) | `prompt` |
+|---|---|---|
+| `sandbox.allowUnsandboxedCommands` | `false` | `true` |
+| `permissions.ask` | profile rules | profile rules + `Bash(dangerouslyDisableSandbox:true)` |
+
+`sandbox.excludedCommands` is the same in both modes. The profile runs `git push *` and a fixed set of read-only and PR-creation `gh` subcommands outside the sandbox: `gh pr view|list|diff|checks|create|comment *`, `gh run view|list|watch *`, `gh issue view|list *` and `gh auth status`. A trailing ` *` also matches the bare command, such as `gh pr view`. Other `gh` subcommands stay sandboxed, including `gh api`, merges, closes, deletes and edits, and `release`, `repo`, `secret`, `workflow` and `extension`. Releases up to 0.3.2 excluded all of `gh *`. After upgrading, re-run `claude-harness harden`: it replaces the old entry, and `claude-harness check` reports it as drift until then. A `gh *` entry you added yourself is left alone.
+
+The ask rule is what keeps escapes in front of you: a user-settings ask rule overrides auto mode, so Claude Code shows a "Bash command · unsandboxed" prompt for every escape instead of letting the auto-mode classifier approve it. `claude-harness status` and `check` treat `allowUnsandboxedCommands: true` as hardened **only** when the record says `prompt` and the ask rule is present; `true` without the record, or the record without the ask rule, is drift (`degraded_drift` once `hmac.key` exists, recovered with `claude-harness harden --rotate-key`). `check` also reports a strict `settings.json` under a `prompt` record as drift.
+
+**What you are trusting**: a command you approve runs outside the sandbox with your full user permissions. It can read `~/.claude/verify-state/hmac.key`, the key that signs plan ledgers and verifier verdicts, and anything else the sandbox normally hides. Read each prompt before approving it. See [SECURITY.md](../SECURITY.md).
+
+- **Keeping the mode**: `claude-harness harden` without `--escape` keeps the recorded mode (also with `--rotate-key` and `--reseal-plans`). A host with no record, or a record written before `v0.3.3`, is strict.
+- **Switching back**: `claude-harness harden --escape=off` restores `allowUnsandboxedCommands: false` and removes the ask rule that prompt mode added. Entries you had before, or added yourself, stay. `unharden` removes them too.
+- **Native Windows**: `hardened_no_sandbox` has no OS sandbox to escape from, so `--escape=prompt` is refused with a usage error (exit `2`).
+
+---
+
+## 5. Project-Level Customization (`init-repo`)
 
 `claude-harness init-repo [dir]` locates `kit/` from (1) the installed `verification@claude-harness` plugin cache (`installed_plugins.json`), (2) local repo checkout `plugins/verification/kit/`, or (3) `$CLAUDE_HARNESS_SHARE_DIR/kit/` and installs it non-destructively into a Python/`uv` git repository:
 
@@ -80,7 +107,7 @@ $$\text{Hardening Profile} \;>\; \text{\texttt{--base}} \;>\; \text{Existing Liv
 
 ---
 
-## 5. `python-hooks` Plugin (`plugins/python-hooks/`)
+## 6. `python-hooks` Plugin (`plugins/python-hooks/`)
 
 Installing `python-hooks@claude-harness` adds three lightweight hooks:
 

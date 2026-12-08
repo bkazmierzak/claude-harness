@@ -36,7 +36,7 @@ See [`benchmarks/METHODOLOGY.md`](benchmarks/METHODOLOGY.md) and [`benchmarks/RE
 
 ---
 
-## Quickstart (`v0.3.2`)
+## Quickstart (`v0.3.3`)
 
 ### Prerequisites
 
@@ -58,7 +58,7 @@ claude plugin install python-hooks@claude-harness   # optional
 
 # 3. Install the slim host-hardening CLI (~/.local/bin/claude-harness)
 #    Pipe-safe and non-mutating: never touches ~/.claude/ unless --migrate is passed.
-curl -fsSL https://raw.githubusercontent.com/bkazmierzak/claude-harness/v0.3.2/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/bkazmierzak/claude-harness/v0.3.3/install.sh | bash
 
 # 4. Seal host sandbox, permissions.deny, TODO tools env, and verify-state/hmac.key
 #    (On native Windows Git Bash, pass --allow-uncontained-windows to opt into hardened_no_sandbox)
@@ -94,17 +94,17 @@ export PATH="$HOME/.local/bin:$PATH"
 
 ---
 
-## Upgrading from `v0.1.0` / `v0.2.0` to `v0.3.2`
+## Upgrading from `v0.1.0` / `v0.2.0` to `v0.3.3`
 
 Running legacy `v0.2.0` `$HOME/.claude/hooks/*` alongside `v0.3.0` plugins causes hooks to double-fire. `claude-harness` detects legacy installations via **both** `.claude-harness-manifest.json` and residual `settings.json` hooks (`19` legacy script names or `env.PLAN_ENGINE_CLI`) / legacy agent frontmatter hooks:
 
-1. **Install the `v0.3.2` CLI and run migration** (safe, idempotent, preserves user `CLAUDE.md`, user `settings.json`, custom agents/skills, and active `~/.claude/plan-state/`):
+1. **Install the `v0.3.3` CLI and run migration** (safe, idempotent, preserves user `CLAUDE.md`, user `settings.json`, custom agents/skills, and active `~/.claude/plan-state/`):
    ```bash
-   curl -fsSL https://raw.githubusercontent.com/bkazmierzak/claude-harness/v0.3.2/install.sh | bash -s -- --migrate
+   curl -fsSL https://raw.githubusercontent.com/bkazmierzak/claude-harness/v0.3.3/install.sh | bash -s -- --migrate
    # Or, if CLI is already installed:
    claude-harness migrate
    ```
-2. **Add the marketplace and install the `v0.3.2` plugins**:
+2. **Add the marketplace and install the `v0.3.3` plugins**:
    ```bash
    claude plugin marketplace add bkazmierzak/claude-harness
    claude plugin install verification@claude-harness
@@ -134,7 +134,7 @@ Running legacy `v0.2.0` `$HOME/.claude/hooks/*` alongside `v0.3.0` plugins cause
 | `claude-harness unharden [options]` | Remove only harness-owned hardening entries tracked in `.claude-harness-hardening.json` from `$CLAUDE_DIR/settings.json`, leaving user settings intact. |
 | `claude-harness migrate [options]` | Idempotently remove legacy `v0.1.0`/`v0.2.0` files (manifest-present or manifest-deleted), legacy `settings.json` hooks/`env.PLAN_ENGINE_CLI`, signature-matched legacy agents/skills, and `CLAUDE.md` marker blocks while preserving user config and `plan-state/`. |
 | `claude-harness init-repo [dir] [options]` | Install the Tier-1 `verification-kit` into a Python/`uv` git repository (never overwrites existing files; locates `kit/` from installed plugin cache, local checkout, or share dir). |
-| `claude-harness status [--json]` | Report `"hardening_state"` (`hardened` / `hardened_no_sandbox` / `unhardened` / `degraded_drift`), `os_sandbox`, `hmac_key` status & mode (`0600` on POSIX, `ntfs-default` if present on Windows), installed `claude-harness` plugins, `legacy_findings`, and `unresealed_plans`. |
+| `claude-harness status [--json]` | Report `"hardening_state"` (`hardened` / `hardened_no_sandbox` / `unhardened` / `degraded_drift`), `os_sandbox`, `sandbox_escape` (`off` / `prompt`), `hmac_key` status & mode (`0600` on POSIX, `ntfs-default` if present on Windows), installed `claude-harness` plugins, `legacy_findings`, and `unresealed_plans`. |
 | `claude-harness reseal-plan [target] [options]` | Inspect one `plan-ledger.json` (by project root or subdirectory, `plan-state` directory, or ledger path; default `.`), show its summary, and after confirmation (`-y` to skip) re-sign it with the active `hmac.key` on POSIX or refresh `.ledger-digest` on Windows. Use it from your terminal for a single unsigned or hand-edited ledger. |
 | `claude-harness check [options]` | Read-only semantic drift check against `$CLAUDE_DIR` (refuses legacy `v0.2.0` hosts; exits `0` if clean, `1` if drifted/unhardened). |
 | `claude-harness uninstall [options]` | Run `unharden`, remove `~/.local/bin/claude-harness` and `~/.local/share/claude-harness`, and print `claude plugin uninstall` commands for active plugins. |
@@ -149,9 +149,10 @@ Also supports `claude-harness --version` (`-V`) and `claude-harness --help` (`-h
 | `--rotate-key` | `harden` | Required to recover from `degraded_drift`: re-applies hardening, deletes `checks-*.json`, clears `stop-*.json` `"verified"` caches, locks active `plan-*.json` with `needs_reseal: true`, rotates `hmac.key` (`0600`) on POSIX (or unlinks any stray `hmac.key` on Windows), and lists `unresealed_plans`. |
 | `--reseal-plans` | `harden` | Re-signs inspected active `plan-ledger.json` files with the active `hmac.key` (or refreshes `.ledger-digest` and clears `needs_reseal` on Windows) (`RM-6`). |
 | `--allow-uncontained-windows` | `harden` | Required on native Windows to record `"allow_uncontained_windows": true` in `.claude-harness-hardening.json` and opt into `hardened_no_sandbox` (unkeyed `.ledger-digest` mode + Win32 Job Object containment fallback). |
+| `--escape=off\|prompt` | `harden` | Sandbox escape mode, recorded as `"sandbox_escape"` in `.claude-harness-hardening.json`. `off` (the default) is strict: `sandbox.allowUnsandboxedCommands: false`. `prompt` sets it to `true`, adds `Bash(dangerouslyDisableSandbox:true)` to `permissions.ask` so every escape asks you first (the rule overrides auto mode). **A command you approve runs outside the sandbox and can read `~/.claude/verify-state/hmac.key`**, so read each prompt before approving. When omitted, `harden` keeps the recorded mode; `--escape=off` removes exactly what `prompt` added. Refused on native Windows (no OS sandbox). See [SECURITY.md](SECURITY.md). |
 | `--purge-state` (`--purge`) | `unharden`, `uninstall` | Also delete `$CLAUDE_DIR/verify-state/` and `$CLAUDE_DIR/plan-state/`. |
 | `--migrate` | `install.sh` | Immediately run `claude-harness migrate` after installing the slim CLI. |
-| `--ref <tag>` | `install.sh` | Git tag, branch, or SHA to fetch in remote tarball mode (default `v0.3.2`). |
+| `--ref <tag>` | `install.sh` | Git tag, branch, or SHA to fetch in remote tarball mode (default `v0.3.3`). |
 | `--no-fetch` | `install.sh` | Disallow network downloads (uses local checkout or installed share dir). |
 | `--dry-run` | `harden`, `unharden`, `migrate`, `init-repo`, `uninstall`, `install.sh` | Preview planned actions without mutating disk. |
 | `--force` | `harden`, `unharden`, `migrate`, `uninstall`, `install.sh` | Override Claude Code version gate, drop-refusal checks, invalid JSON, or unrecognized legacy agent/skill files (`init-repo` treats `--force` as a no-op). |
@@ -161,7 +162,7 @@ Also supports `claude-harness --version` (`-V`) and `claude-harness --help` (`-h
 
 - **`0`**: Success, clean check, or `--help`/`--version`.
 - **`1`**: Policy refusal or runtime/precondition failure (drift detected, legacy `v0.2.0` artifacts present, `degraded_drift` without `--rotate-key`, native Windows `harden` without `--allow-uncontained-windows`, Claude Code version below `2.1.295` without `--force`, `CLAUDE_CONFIG_DIR` relocated outside `$HOME/.claude`, `$CLAUDE_DIR/.git` present on `harden`, drop-refusal on conflicting settings, `settings.json` TOCTOU mismatch, download/extraction failure, or `init-repo` precondition failures).
-- **`2`**: CLI usage or option error (unknown subcommands/flags, missing/invalid `--base` JSON, missing Python `>= 3.9`, or missing `curl`/`tar` in remote mode).
+- **`2`**: CLI usage or option error (unknown subcommands/flags, missing/invalid `--base` JSON, `--escape=prompt` on native Windows, missing Python `>= 3.9`, or missing `curl`/`tar` in remote mode).
 
 ### Environment Variables & Default Paths
 
@@ -173,7 +174,7 @@ Also supports `claude-harness --version` (`-V`) and `claude-harness --help` (`-h
 | `CLAUDE_HARNESS_TMP` | `${TMPDIR:-/tmp}` | Parent directory for temporary staging/extraction directories. |
 | `CLAUDE_HARNESS_MAX_BACKUPS` | `3` | Maximum rotated backups (`*.bak.<timestamp>-<NN>-harness`) kept per modified file. |
 | `CLAUDE_HARNESS_REPO` | `bkazmierzak/claude-harness` | GitHub `owner/repo` used for remote tarball installs. |
-| `CLAUDE_HARNESS_REF` | `v0.3.2` | Default release tag or branch when `--ref` is omitted in `install.sh`. |
+| `CLAUDE_HARNESS_REF` | `v0.3.3` | Default release tag or branch when `--ref` is omitted in `install.sh`. |
 | `CLAUDE_HARNESS_TARBALL_URL` | GitHub API tarball URL | Override tarball URL (`file://` or `http(s)://`) for offline mirrors/tests. |
 | `GH_TOKEN` / `GITHUB_TOKEN` | unset | Optional Bearer token for private GitHub tarball downloads (never printed). |
 | `CLAUDE_CODE_VERSION` | output of `claude --version` | Override Claude Code version detection (e.g., for testing). |

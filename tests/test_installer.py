@@ -483,7 +483,7 @@ class TestInstallScriptV03(BaseInstallerTest):
         # Stage a local file:// tarball so piped stdin test runs cleanly without network
         srv_dir = self.tmp_root / "tarballs"
         srv_dir.mkdir()
-        tgz = srv_dir / "v0.3.2.tar.gz"
+        tgz = srv_dir / "v0.3.3.tar.gz"
         _create_tarball(tgz, REPO_ROOT)
 
         script_text = INSTALL_SH.read_text(encoding="utf-8")
@@ -508,7 +508,7 @@ class TestInstallScriptV03(BaseInstallerTest):
     def test_piped_stdin_remote_tarball_and_gh_token_no_leak(self) -> None:
         srv_dir = self.tmp_root / "srv"
         srv_dir.mkdir()
-        tgz = srv_dir / "v0.3.2.tar.gz"
+        tgz = srv_dir / "v0.3.3.tar.gz"
         _create_tarball(tgz, REPO_ROOT)
         try:
             server, port, thread = _start_http_server(srv_dir)
@@ -519,7 +519,7 @@ class TestInstallScriptV03(BaseInstallerTest):
             secret = "ghp_super_secret_test_token_12345"
             env = self.base_env(
                 extra={
-                    "CLAUDE_HARNESS_TARBALL_URL": f"http://127.0.0.1:{port}/v0.3.2.tar.gz",
+                    "CLAUDE_HARNESS_TARBALL_URL": f"http://127.0.0.1:{port}/v0.3.3.tar.gz",
                     "GH_TOKEN": secret,
                 }
             )
@@ -532,7 +532,7 @@ class TestInstallScriptV03(BaseInstallerTest):
             self.assertNotIn(secret, res.stdout)
             self.assertNotIn(secret, res.stderr)
             self.assertTrue((self.share_dir / "core" / "harden.py").is_file())
-            self.assertEqual((self.share_dir / ".harness-ref").read_text(encoding="utf-8").strip(), "v0.3.2")
+            self.assertEqual((self.share_dir / ".harness-ref").read_text(encoding="utf-8").strip(), "v0.3.3")
         finally:
             server.shutdown()
             server.server_close()

@@ -36,6 +36,12 @@ MAX_VERDICT_HMACS = 64
 MAX_CHECK_RECORDS = 128
 MAX_GATE_PASSES = 32
 
+HARDENING_FILENAME = ".claude-harness-hardening.json"
+SANDBOX_ESCAPE_FIELD = "sandbox_escape"
+SANDBOX_ESCAPE_OFF = "off"
+SANDBOX_ESCAPE_PROMPT = "prompt"
+ESCAPE_ASK_RULE = "Bash(dangerouslyDisableSandbox:true)"
+
 LEGACY_V2_HOOK_SCRIPTS: tuple[str, ...] = (
     # verification (5)
     "guard_bash.py",
@@ -286,6 +292,32 @@ def _extract_deny_rule_targets(deny_list: list[Any], prefix: str) -> set[str]:
     return out
 
 
+def recorded_sandbox_escape(claude_dir: Path | str) -> str:
+    """Return the sandbox escape mode recorded by `claude-harness harden` ("prompt" or "off").
+
+    Only the committed record counts: it is protected by denyWrite and Edit deny rules, while the
+    pending file of an interrupted harden is not, so a pending record never vouches for
+    allowUnsandboxedCommands=true (re-running harden promotes it). Missing, unreadable, or older
+    records without the field read as "off".
+    """
+    hardening_path = Path(claude_dir) / HARDENING_FILENAME
+    try:
+        record = _read_json_dict(hardening_path) if hardening_path.is_file() else None
+    except STATE_ERRORS:
+        record = None
+    if isinstance(record, dict) and record.get(SANDBOX_ESCAPE_FIELD) == SANDBOX_ESCAPE_PROMPT:
+        return SANDBOX_ESCAPE_PROMPT
+    return SANDBOX_ESCAPE_OFF
+
+
+def has_escape_ask_rule(settings: dict[str, Any]) -> bool:
+    perms = settings.get("permissions")
+    raw_ask = perms.get("ask") if isinstance(perms, dict) else None
+    if not isinstance(raw_ask, list):
+        return False
+    return any(isinstance(rule, str) and rule.strip() == ESCAPE_ASK_RULE for rule in raw_ask)
+
+
 def is_host_hardened(claude_dir: Path | str) -> tuple[bool, list[str]]:
     cdir = Path(claude_dir)
     settings_path = cdir / "settings.json"
@@ -306,7 +338,14 @@ def is_host_hardened(claude_dir: Path | str) -> tuple[bool, list[str]]:
     else:
         if sandbox.get("enabled") is not True:
             missing.append("sandbox.enabled")
-        if sandbox.get("allowUnsandboxedCommands") is not False:
+        allow_unsandboxed = sandbox.get("allowUnsandboxedCommands")
+        if allow_unsandboxed is True and recorded_sandbox_escape(cdir) == SANDBOX_ESCAPE_PROMPT:
+            # Opt-in prompt mode (`harden --escape=prompt`): escapes are allowed only behind the
+            # user-settings ask rule, which overrides auto mode's classifier so every escape
+            # reaches the user as a prompt.
+            if not has_escape_ask_rule(data):
+                missing.append(f"permissions.ask({ESCAPE_ASK_RULE})")
+        elif allow_unsandboxed is not False:
             missing.append("sandbox.allowUnsandboxedCommands=false")
         fs = sandbox.get("filesystem")
         raw_dr = fs.get("denyRead") if isinstance(fs, dict) else None
