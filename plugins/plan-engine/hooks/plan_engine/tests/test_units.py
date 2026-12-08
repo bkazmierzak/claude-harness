@@ -3279,6 +3279,54 @@ class TestGroup6ConcurrencyCorruptionAndFastpath(unittest.TestCase):
                 led, _ = core.load_ledger(p)
                 self.assertNotEqual(led["phases"][0]["status"], "completed")
 
+    def test_fork_session_start_keeps_reanchor_token_and_reminder_state(self):
+        import contextlib
+        import io
+        import re
+        from unittest import mock
+        from plan_engine import cli
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
+            d, h = os.path.realpath(d), os.path.realpath(h)
+            with mock.patch.dict(os.environ, _home_env(h, CLAUDE_PLAN_STATE_HOME=h)):
+                p = self._make_git_plan(d, h)
+                core.set_reanchor(p, "P1", "compaction")
+                # The parent session's SessionStart(compact) hands it a token.
+                so = io.StringIO()
+                with mock.patch.object(core, "now_iso", return_value="2026-01-01T00:00:00Z"), \
+                        contextlib.redirect_stdout(so), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(hooks.on_session_start(
+                        {"cwd": d, "source": "compact", "session_id": "parent"}), 0)
+                ctx_text = json.loads(so.getvalue())["hookSpecificOutput"]["additionalContext"]
+                m = re.search(r"^Re-anchor: REQUIRED\..* ([0-9a-f]{8})$", ctx_text, re.M)
+                self.assertIsNotNone(m)
+                parent_token = m.group(1)
+                w(p.path(core.LAST_REMINDER_STATE), '{"x": 1}')
+                # A fork starts later and re-renders the shared checkpoint.
+                with mock.patch.object(core, "now_iso", return_value="2026-01-01T00:05:00Z"), \
+                        contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(hooks.on_session_start(
+                        {"cwd": d, "source": "fork", "session_id": "child"}), 0)
+                with open(p.path(core.CHECKPOINT), encoding="utf-8") as fh:
+                    self.assertIn("2026-01-01T00:05:00Z", fh.read())
+                self.assertTrue(os.path.exists(p.path(core.LAST_REMINDER_STATE)),
+                                "fork must not reset the parent's reminder state")
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(cli.main(["ack-reanchor", "--token", parent_token, "--cwd", d]), 0)
+                self.assertIsNone(core.reanchor_state(p))
+                # Any other source still starts the reminders afresh.
+                w(p.path(core.LAST_REMINDER_STATE), '{"x": 1}')
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(hooks.on_session_start({"cwd": d, "source": "startup"}), 0)
+                self.assertFalse(os.path.exists(p.path(core.LAST_REMINDER_STATE)))
+
+    def test_reanchor_token_ignores_checkpoint_generation_time(self):
+        a = "# PLAN CHECKPOINT — p1  (generated 2026-01-01T00:00:00Z)\nTitle: t\nREANCHOR-TOKEN: 1234abcd\n"
+        b = "# PLAN CHECKPOINT — p1  (generated 2026-02-02T09:09:09Z)\nTitle: t\nREANCHOR-TOKEN: 00000000\n"
+        c = "# PLAN CHECKPOINT — p1  (generated 2026-01-01T00:00:00Z)\nTitle: changed\n"
+        self.assertEqual(core.derive_reanchor_token("n", a), core.derive_reanchor_token("n", b))
+        self.assertNotEqual(core.derive_reanchor_token("n", a), core.derive_reanchor_token("n", c))
+        self.assertNotEqual(core.derive_reanchor_token("n", a), core.derive_reanchor_token("m", a))
+
     def test_f027_corrupt_jsonl_warnings_adr_id_and_reanchor_recovery(self):
         import contextlib
         import io

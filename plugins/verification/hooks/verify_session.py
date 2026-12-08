@@ -137,6 +137,9 @@ def main() -> int:
 
     if event == "SessionStart":
         source = data.get("source")
+        # startup and clear begin a new conversation, so take a fresh baseline. resume,
+        # compact and fork continue an existing one (a fork copies its parent's transcript),
+        # so keep the baseline and reset only this session's retries.
         force = source in (None, "", "startup", "clear")
         _verify_state.record_baseline(root, home, session_id, force=force)
         if not force:

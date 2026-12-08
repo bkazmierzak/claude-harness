@@ -1,6 +1,6 @@
 {
   "name": "plan-engine",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Hook-enforced multi-phase plan ledger, scope containment, re-anchoring across compaction, and independent phase verification for Claude Code.",
   "author": {
     "name": "bkazmierzak"

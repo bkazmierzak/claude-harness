@@ -884,8 +884,14 @@ class TestMissingHookFileAndPythonIsolatedMode(unittest.TestCase):
                     self.fail(f"{plugin.name} registers no SessionStart hooks")
                 covered: set[str] = set()
                 for group in groups:
-                    covered.update(str(group.get("matcher", "")).split("|"))
-                self.assertEqual(covered, documented)
+                    matcher = str(group.get("matcher", "")).strip()
+                    if matcher in ("", "*"):  # a catch-all matcher fires on every source
+                        covered |= documented
+                        continue
+                    self.assertRegex(matcher, r"^[a-z]+(\|[a-z]+)*$",
+                                     "use a plain |-list so the source set can be checked")
+                    covered.update(matcher.split("|"))
+                self.assertLessEqual(documented, covered, f"missing: {sorted(documented - covered)}")
 
     @unittest.skipIf(sys.platform == "win32", "POSIX closed fd 0 (os.close(0)) test")
     def test_closed_stdin_fd0_fails_closed_immediately_for_blind_reviewer_and_verifier_bash(self) -> None:

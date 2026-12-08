@@ -4,6 +4,14 @@ All notable changes to `claude-harness` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - Unreleased
+
+### Fixed
+
+- **`SessionStart` on forked sessions**: All three plugins now match the `fork` source (`--fork-session`, `/fork`, `/branch`, or a conversation moved to the background). Before, a forked session got no `CLAUDE_ENV_FILE` exports, plan-engine protocol or checkpoint, verification baseline, or `PIP_REQUIRE_VIRTUALENV`. Plugin and marketplace versions move to `0.3.1` so installed copies pick up the new `hooks/hooks.json`.
+- **Re-anchor token stability (`plan-engine`)**: The `REANCHOR-TOKEN` no longer depends on the checkpoint's `generated` timestamp. Another session re-rendering unchanged plan state, such as a fork starting beside its parent, no longer invalidates the token the parent was given.
+- **Reminder state on fork (`plan-engine`)**: A forked session's `SessionStart` keeps the project's `.last-reminder-state.json`, so the parent's next prompt reminder stays a delta.
+
 ## [0.3.0] - 2026-12-05
 
 ### Added
