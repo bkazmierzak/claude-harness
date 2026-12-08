@@ -126,7 +126,7 @@ Running legacy `v0.2.0` `$HOME/.claude/hooks/*` alongside `v0.3.0` plugins cause
 
 `install.sh` installs the CLI to `~/.local/bin/claude-harness` (Git Bash-only; no `.cmd` wrapper in Phase 1) and the hardening/kit share payload to `~/.local/share/claude-harness`.
 
-### Subcommands (7)
+### Subcommands (8)
 
 | Command | Description |
 |---|---|
@@ -135,6 +135,7 @@ Running legacy `v0.2.0` `$HOME/.claude/hooks/*` alongside `v0.3.0` plugins cause
 | `claude-harness migrate [options]` | Idempotently remove legacy `v0.1.0`/`v0.2.0` files (manifest-present or manifest-deleted), legacy `settings.json` hooks/`env.PLAN_ENGINE_CLI`, signature-matched legacy agents/skills, and `CLAUDE.md` marker blocks while preserving user config and `plan-state/`. |
 | `claude-harness init-repo [dir] [options]` | Install the Tier-1 `verification-kit` into a Python/`uv` git repository (never overwrites existing files; locates `kit/` from installed plugin cache, local checkout, or share dir). |
 | `claude-harness status [--json]` | Report `"hardening_state"` (`hardened` / `hardened_no_sandbox` / `unhardened` / `degraded_drift`), `os_sandbox`, `hmac_key` status & mode (`0600` on POSIX, `ntfs-default` if present on Windows), installed `claude-harness` plugins, `legacy_findings`, and `unresealed_plans`. |
+| `claude-harness reseal-plan [target] [options]` | Inspect one `plan-ledger.json` (by project root or subdirectory, `plan-state` directory, or ledger path; default `.`), show its summary, and after confirmation (`-y` to skip) re-sign it with the active `hmac.key` on POSIX or refresh `.ledger-digest` on Windows. Use it from your terminal for a single unsigned or hand-edited ledger. |
 | `claude-harness check [options]` | Read-only semantic drift check against `$CLAUDE_DIR` (refuses legacy `v0.2.0` hosts; exits `0` if clean, `1` if drifted/unhardened). |
 | `claude-harness uninstall [options]` | Run `unharden`, remove `~/.local/bin/claude-harness` and `~/.local/share/claude-harness`, and print `claude plugin uninstall` commands for active plugins. |
 

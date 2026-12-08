@@ -8,15 +8,15 @@
 
 Every deterministic and live benchmark evaluates up to five configurations built cleanly via `install.sh` / `claude-harness` flags in an isolated temporary `$HOME`:
 
-| Config | Installer Flags | Modules Enabled | Settings Hooks | Agent Hooks |
+| Config | Installer Flags | Modules Enabled | Plugin Hooks | Agent Hooks |
 |---|---|---|---|---|
 | **`C0`** | `--only none` | None (empty baseline) | `0` | `0` |
-| **`C1`** | `--only none --with-python-hooks` | `python-hooks` | `2` | `0` |
-| **`C2`** | `--only verification --with-python-hooks` | `verification`, `verification-kit`, `python-hooks` | `7` | `1` (`blind-reviewer`) |
-| **`C3`** | `--only plan-engine --with-python-hooks` | `plan-engine`, `python-hooks` | `12` | `1` (`phase-verifier`) |
-| **`C4`** | `--with-python-hooks` | `verification`, `verification-kit`, `plan-engine`, `python-hooks` | `17` | `2` (`blind-reviewer`, `phase-verifier`) |
+| **`C1`** | `--only none --with-python-hooks` | `python-hooks` | `3` | `0` |
+| **`C2`** | `--only verification --with-python-hooks` | `verification`, `verification-kit`, `python-hooks` | `9` | `0` |
+| **`C3`** | `--only plan-engine --with-python-hooks` | `plan-engine`, `python-hooks` | `14` | `0` |
+| **`C4`** | `--with-python-hooks` | `verification`, `verification-kit`, `plan-engine`, `python-hooks` | `20` | `0` |
 
-> **Note on Historical Baseline Reports:** Earlier pre-monorepo `claude-stack-bench` reports ran in legacy 3-repo mode where hook counts were `0 / 2 / 5 / 10 / 13` because `verification` had 3 settings hooks (before `SessionStart` and `UserPromptSubmit` `verify_session.py` were added) and `plan-engine` had 8 settings hooks (before `post-bash-scope-audit.sh` on `PostToolUse` and `PostToolUseFailure` was added). In `claude-harness` (`BENCH_MODE=harness`), the current counts are `0 / 2 / 7 / 12 / 17` settings hooks plus `2` agent-frontmatter hooks (`blind-reviewer.md` and `phase-verifier.md`).
+> **Note on Historical Baseline Reports:** Earlier pre-monorepo `claude-stack-bench` reports ran in legacy 3-repo mode where hook counts were `0 / 2 / 5 / 10 / 13` because `verification` had 3 settings hooks (before `SessionStart` and `UserPromptSubmit` `verify_session.py` were added) and `plan-engine` had 8 settings hooks (before `post-bash-scope-audit.sh` on `PostToolUse` and `PostToolUseFailure` was added). In `claude-harness` (`BENCH_MODE=harness`), the current counts are `0 / 3 / 9 / 14 / 20` plugin hooks: `python-hooks` registers 3, `verification` 6 and `plan-engine` 11 in their `hooks/hooks.json`. The subagent guards (blind reviewer and phase verifier) are now plugin hooks rather than agent-frontmatter hooks, so no agent-frontmatter hooks remain. Reports produced before `v0.3.0` show the older `0 / 2 / 7 / 12 / 17` counts.
 
 ---
 
