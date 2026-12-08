@@ -1,6 +1,6 @@
 {
   "name": "verification",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "PreToolUse bash/file guards, Stop verification gate, blind-reviewer agent, and Tier-1 verification-kit templates for Claude Code.",
   "author": {
     "name": "bkazmierzak"

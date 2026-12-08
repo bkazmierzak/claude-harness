@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -6599,6 +6600,106 @@ class TestWindowsPortability(unittest.TestCase):
             "cmd //k dir",
         ):
             self.assertIsNotNone(guards.check_bash(bad, "/tmp/repo", state, "", scope=scope), bad)
+
+
+class TestV032FastpathLargePayload(unittest.TestCase):
+    """v0.3.2: the pre-tool fast path stays linear on large payloads and still hands every
+    payload that mentions a registered root to Python."""
+
+    def _harness(self, d, roots):
+        state_home = os.path.join(d, "plan-state")
+        active_dir = os.path.join(state_home, "active")
+        hooks_dir = os.path.join(d, "hooks")
+        os.makedirs(active_dir, exist_ok=True)
+        os.makedirs(os.path.join(hooks_dir, "lib"), exist_ok=True)
+        for i, root in enumerate(roots):
+            w(os.path.join(active_dir, f"r{i}.root"), root + "\n")
+        with open(os.path.join(core.HOOKS_DIR, "lib", "fastpath.sh"), encoding="utf-8") as src_fh:
+            w(os.path.join(hooks_dir, "lib", "fastpath.sh"), src_fh.read())
+        marker = os.path.join(d, "invoked.txt")
+        w(
+            os.path.join(hooks_dir, "ledger-cli.py"),
+            f"import pathlib, sys\npathlib.Path({marker!r}).write_text('x', encoding='utf-8')\n",
+        )
+        path_parts = [os.path.dirname(sys.executable)]
+        if _WIN_GIT_USR_BIN:
+            path_parts.append(_WIN_GIT_USR_BIN)
+        path_parts.extend(["/usr/bin", "/bin"])
+        env = {
+            "PATH": os.pathsep.join(path_parts),
+            "HOME": os.path.join(d, "home"),
+            "USERPROFILE": os.path.join(d, "home"),
+            "CLAUDE_PLAN_STATE_HOME": state_home,
+            "CLAUDE_DIR": os.path.join(d, "claude"),
+            "LANG": "en_US.UTF-8",
+        }
+        return hooks_dir.replace("\\", "/"), marker, env
+
+    def _run(self, hooks_dir, marker, env, payload, timeout=60):
+        if os.path.exists(marker):
+            os.remove(marker)
+        res = subprocess.run(
+            [SHELL_BIN, "-c", f'. "{hooks_dir}/lib/fastpath.sh" && plan_fastpath pre-tool'],
+            input=payload,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            capture_output=True,
+            env=env,
+            check=False,
+            timeout=timeout,
+        )
+        return res, os.path.isfile(marker)
+
+    def test_prefilter_hands_every_spelling_of_a_root_to_python(self):
+        bs = "\\"
+        with tempfile.TemporaryDirectory() as d:
+            for root in ("/srv/work/alpha-proj", "C:/Users/Dev/Alpha-Proj", "/srv/a b/proj[1]"):
+                hooks_dir, marker, env = self._harness(os.path.join(d, str(abs(hash(root)))), [root])
+                name = root.rsplit("/", 1)[1]
+                cases = {
+                    f"cat {root}/x": True,
+                    f"cat {root.upper()}/x": True,
+                    f"cat {root.lower()}/x": True,
+                    "cat " + root.replace("/", bs) + bs + "x": True,
+                    "cat " + root.replace("/", bs * 2) + bs * 2 + "x": True,
+                    f"cat ../{name}/x": True,
+                    "echo hello": False,
+                    "printf 'a" + bs + "nb' > out.txt": False,
+                }
+                for cmd, want in cases.items():
+                    payload = json.dumps({"cwd": "/srv/elsewhere", "tool_name": "Bash", "tool_input": {"command": cmd}})
+                    res, handed = self._run(hooks_dir, marker, env, payload)
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    self.assertEqual(handed, want, f"root={root!r} cmd={cmd!r}")
+
+    def test_drive_root_registration_always_hands_off(self):
+        with tempfile.TemporaryDirectory() as d:
+            hooks_dir, marker, env = self._harness(d, ["C:/"])
+            payload = json.dumps({"cwd": "/srv/elsewhere", "tool_name": "Bash", "tool_input": {"command": "ls"}})
+            res, handed = self._run(hooks_dir, marker, env, payload)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertTrue(handed)
+
+    def test_large_write_elsewhere_exits_fast_without_python(self):
+        line = "def f(x):\n    return x * 2  # ordinary source text\n"
+        content = (line * (200_000 // len(line) + 1))[:200_000]
+        with tempfile.TemporaryDirectory() as d:
+            hooks_dir, marker, env = self._harness(d, ["/srv/work/alpha-proj"])
+            payload = json.dumps({
+                "session_id": "s",
+                "cwd": "/srv/elsewhere",
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Write",
+                "tool_input": {"file_path": "/srv/elsewhere/big.py", "content": content},
+            })
+            budget = 10.0 if sys.platform == "win32" else 2.0
+            t0 = time.monotonic()
+            res, handed = self._run(hooks_dir, marker, env, payload, timeout=30)
+            elapsed = time.monotonic() - t0
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse(handed)
+            self.assertLess(elapsed, budget, f"200 KB Write took {elapsed:.2f} s in the fast path")
 
 
 class TestV031Task3GitopsCoreSchema(unittest.TestCase):

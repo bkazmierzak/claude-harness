@@ -4,6 +4,12 @@ All notable changes to `claude-harness` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-08
+
+### Fixed
+
+- **Stalled Write, Edit and Bash calls on macOS while a plan is active elsewhere (`plan-engine`)**: On macOS, when any project had an active plan, every Write, Edit or Bash call in another project went through a pre-filter that rewrote each backslash in the hook payload. JSON-encoded file content has one per line, and the cost grew much faster than the payload: a 20 KB Write took about 10 s and a 100 KB Write ran past the hook's 20 s timeout (macOS hooks run under `/bin/bash` 3.2; bash 5, used on Linux, WSL and Git Bash, does not have the slowdown). The pre-filter now looks for the plan root's folder name, case-insensitively, without rewriting the payload: a 100 KB Write takes about 0.06 s. It also catches uppercased, double-escaped and relative mentions of a plan root that the old check missed, and hands those to the exact Python check.
+
 ## [0.3.1] - 2026-12-08
 
 ### Added
