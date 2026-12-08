@@ -52,7 +52,7 @@ Every wrapper script (except `session-reinject.sh` and the `/bin/sh`-gated `veri
 
 ### `SessionStart` Delivery & `CLAUDE_ENV_FILE` (`RM-2` Tier 0)
 
-In `v0.3.0`, `plan-engine` uses **zero `~/.claude/CLAUDE.md` marker injection** and **zero `UserPromptSubmit` protocol micro-reminders**. Instead, `session-reinject.sh` (`SessionStart`: `startup|resume|clear|compact`) runs unconditionally:
+In `v0.3.0`, `plan-engine` uses **zero `~/.claude/CLAUDE.md` marker injection** and **zero `UserPromptSubmit` protocol micro-reminders**. Instead, `session-reinject.sh` (`SessionStart`: `startup|resume|clear|compact|fork`) runs unconditionally:
 
 1. Appends `export PLAN_ENGINE_CLI=...` and `export PLAN_ENGINE_ACK=...` into `"$CLAUDE_ENV_FILE"` for Claude's Bash tool calls (`plan_engine/core.py` and `guards.py` also resolve `$PLAN_ENGINE_CLI` / `$PLAN_ENGINE_ACK` via `HOOKS_DIR` fallback inside hook subprocesses).
 2. Unconditionally invokes `python3 -I -S "$PLUGIN_ROOT/hooks/ledger-cli.py" hook session-start` to emit `hookSpecificOutput.additionalContext` containing `protocol.md`, any `host_hardening_status()` / `detect_legacy_v2()` warnings (mirrored to `stderr`), and — when an active plan exists — `reconcile-checkpoint.md` plus any `REANCHOR-TOKEN`.

@@ -99,7 +99,7 @@ def _harness_version(harness_dir: str) -> str:
             return text
     except OSError:
         pass
-    return "0.3.0"
+    return "0.3.1"
 
 
 def sha256_bytes(data: bytes) -> str:

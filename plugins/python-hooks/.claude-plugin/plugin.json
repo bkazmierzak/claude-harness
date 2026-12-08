@@ -1,6 +1,6 @@
 {
   "name": "python-hooks",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Virtualenv/pip guard and automatic ruff lint/format on Python edits for Claude Code.",
   "author": {
     "name": "bkazmierzak"

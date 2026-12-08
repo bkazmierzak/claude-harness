@@ -873,12 +873,21 @@ def reanchor_corrupt(proj: Project) -> bool:
     return not (isinstance(data, dict) and isinstance(data.get("nonce"), str) and bool(data["nonce"]))
 
 
+_CHECKPOINT_GENERATED_RE = re.compile(r"\s*\(generated [^)]*\)$")
+
+
 def canonical_checkpoint_for_token(text: str) -> str:
-    """Strip rendered token lines so token derivation depends solely on checkpoint content."""
-    return "\n".join(
-        line for line in text.splitlines()
-        if not line.startswith("REANCHOR-TOKEN:") and not line.startswith("Ack after reading:")
-    )
+    """Strip rendered token lines and the header's generation timestamp, so the token depends
+    solely on checkpoint content. Re-rendering unchanged state (another session's SessionStart,
+    e.g. a fork running beside its parent) must not invalidate a token a session already holds."""
+    lines: List[str] = []
+    for line in text.splitlines():
+        if line.startswith("REANCHOR-TOKEN:") or line.startswith("Ack after reading:"):
+            continue
+        if line.startswith("# PLAN CHECKPOINT"):
+            line = _CHECKPOINT_GENERATED_RE.sub("", line)
+        lines.append(line)
+    return "\n".join(lines)
 
 
 def derive_reanchor_token(nonce: Optional[str], checkpoint_text: str) -> Optional[str]:

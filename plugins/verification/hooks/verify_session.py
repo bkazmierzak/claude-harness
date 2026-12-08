@@ -1,6 +1,6 @@
 """SessionStart and UserPromptSubmit hook for verify_on_stop baseline, retry state, and host security checks.
 
-On SessionStart (startup|resume|clear|compact):
+On SessionStart (startup|resume|clear|compact|fork):
   - Checks host hardening status and legacy v0.2.0 artifacts BEFORE git-root resolution (RM-5/RM-7),
     emitting WARNING/CRITICAL to stderr and hookSpecificOutput.additionalContext when unhardened,
     drifted, or legacy artifacts exist. Never mints hmac.key.
@@ -137,6 +137,9 @@ def main() -> int:
 
     if event == "SessionStart":
         source = data.get("source")
+        # startup and clear begin a new conversation, so take a fresh baseline. resume,
+        # compact and fork continue an existing one (a fork copies its parent's transcript),
+        # so keep the baseline and reset only this session's retries.
         force = source in (None, "", "startup", "clear")
         _verify_state.record_baseline(root, home, session_id, force=force)
         if not force:

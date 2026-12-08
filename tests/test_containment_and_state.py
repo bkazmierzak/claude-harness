@@ -664,8 +664,8 @@ class TestCheckFastAndSessionPinning(unittest.TestCase):
         (self.repo / "justfile").write_text("check-fast:\n    true\n", encoding="utf-8")
         h_next = _git_commit_all(self.repo, "tampered")
 
-        # compact & resume must preserve start_head and check_fast_hash, while resetting retries
-        for src in ("compact", "resume"):
+        # compact, resume & fork must preserve start_head and check_fast_hash, while resetting retries
+        for src in ("compact", "resume", "fork"):
             send_session_start(src)
             st_cur = _verify_state.read_state(str(self.repo), str(self.home))
             assert st_cur is not None

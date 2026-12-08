@@ -68,9 +68,9 @@ def _run_sync(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 
 class TestManifestsAndVersion(unittest.TestCase):
-    def test_version_and_pyproject_are_030(self) -> None:
+    def test_version_and_pyproject_are_031(self) -> None:
         version_text = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
-        self.assertEqual(version_text, "0.3.0")
+        self.assertEqual(version_text, "0.3.1")
 
         pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
         match = re.search(r'^version\s*=\s*"([^"]+)"', pyproject_text, re.M)

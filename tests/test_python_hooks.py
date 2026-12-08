@@ -703,7 +703,7 @@ class TestPythonHooksPlugin(unittest.TestCase):
 
         sess = hooks["SessionStart"]
         self.assertEqual(len(sess), 1)
-        self.assertEqual(sess[0].get("matcher"), "startup|resume|clear|compact")
+        self.assertEqual(sess[0].get("matcher"), "startup|resume|clear|compact|fork")
         self.assertEqual(len(sess[0].get("hooks", [])), 1)
         env_hook = sess[0]["hooks"][0]
         self.assertEqual(env_hook.get("type"), "command")

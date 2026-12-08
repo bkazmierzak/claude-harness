@@ -505,8 +505,12 @@ def on_session_start(data: Dict[str, Any]) -> int:
                 parts.append(lock_warn)
             if data.get("session_id"):
                 _clear_strikes(ctx.proj, f"stop:{data.get('session_id')}")
-            with contextlib.suppress(OSError):
-                core.remove(ctx.proj.path(core.LAST_REMINDER_STATE))
+            # A fork's transcript already holds its parent's reminders, and this state file is
+            # shared by every session on the project: clearing it on fork would force the
+            # parent's next reminder back to the full text.
+            if data.get("source") != "fork":
+                with contextlib.suppress(OSError):
+                    core.remove(ctx.proj.path(core.LAST_REMINDER_STATE))
             text = render.write_checkpoint(ctx.proj, ctx.ledger, ctx.tampered)
             core.log(ctx.proj, "session_start", source=data.get("source"),
                      session_id=data.get("session_id"))
