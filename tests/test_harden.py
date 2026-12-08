@@ -2162,5 +2162,459 @@ class TestHardenEngine(unittest.TestCase):
             self.assertTrue(hs.verify_ledger_hmac(str(self.home), proj.state_dir, raw_4, claude_dir=self.claude_dir))
 
 
+ESCAPE_ASK_RULE = "Bash(dangerouslyDisableSandbox:true)"
+
+ESCAPE_MISSING_ASK = f"permissions.ask({ESCAPE_ASK_RULE})"
+STRICT_EXCLUDED_COMMANDS = [
+    "gh pr view *",
+    "gh pr list *",
+    "gh pr diff *",
+    "gh pr checks *",
+    "gh pr create *",
+    "gh pr comment *",
+    "gh run view *",
+    "gh run list *",
+    "gh run watch *",
+    "gh issue view *",
+    "gh issue list *",
+    "gh auth status",
+    "git push *",
+]
+
+
+@unittest.skipIf(sys.platform == "win32", "sandbox escape needs an OS sandbox; win32 refusal covered by mocking sys.platform")
+class TestSandboxEscape(unittest.TestCase):
+    """v0.3.3 opt-in, prompt-gated sandbox escape (`harden --escape=prompt|off`)."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.home = self.tmp / "home"
+        self.claude_dir = self.home / ".claude"
+        self.claude_dir.mkdir(parents=True)
+        self.settings_path = self.claude_dir / "settings.json"
+        self.record_path = self.claude_dir / ".claude-harness-hardening.json"
+        self.harden_mod = _import_harden()
+        self.hs = _import_runtime_state()
+        self.parser = self.harden_mod.build_parser()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _args(self, *argv: str):
+        return self.parser.parse_args(
+            [*argv, "--claude-dir", str(self.claude_dir), "--harness-dir", str(REPO_ROOT)]
+        )
+
+    def _harden(self, *flags: str) -> dict:
+        rc, payload = self.harden_mod.cmd_harden(self._args("harden", *flags))
+        self.assertEqual(rc, 0, payload)
+        return payload
+
+    def _check(self) -> tuple[int, dict]:
+        return self.harden_mod.cmd_check(self._args("check"))
+
+    def _status(self) -> dict:
+        rc, payload = self.harden_mod.cmd_status(self._args("status"))
+        self.assertEqual(rc, 0)
+        return payload
+
+    def _settings(self) -> dict:
+        return json.loads(self.settings_path.read_text(encoding="utf-8"))
+
+    def _write_settings(self, data: dict) -> None:
+        self.settings_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    def _record(self) -> dict:
+        return json.loads(self.record_path.read_text(encoding="utf-8"))
+
+    def _seed_user_settings(self) -> dict:
+        user = {
+            "theme": "dark",
+            "permissions": {"ask": ["Bash(rm *)"]},
+            "sandbox": {"excludedCommands": ["docker *"]},
+        }
+        self._write_settings(user)
+        return user
+
+    def test_default_harden_is_strict_and_unchanged(self) -> None:
+        canonical = json.loads(HARDENING_PROFILE_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(self.harden_mod.build_hardening_profile(str(REPO_ROOT), platform_name="linux"), canonical)
+        self.assertEqual(
+            self.harden_mod.build_hardening_profile(str(REPO_ROOT), platform_name="linux", sandbox_escape="off"),
+            canonical,
+        )
+        with self.assertRaises(self.harden_mod.UsageError):
+            self.harden_mod.build_hardening_profile(str(REPO_ROOT), sandbox_escape="always")
+
+        self._seed_user_settings()
+        payload = self._harden()
+        self.assertEqual(payload["hardening_state"], "hardened")
+        self.assertEqual(payload["sandbox_escape"], "off")
+        live = self._settings()
+        self.assertIs(live["sandbox"]["allowUnsandboxedCommands"], False)
+        self.assertNotIn(ESCAPE_ASK_RULE, live["permissions"]["ask"])
+        self.assertEqual(self._record()["sandbox_escape"], "off")
+
+        # The default settings.json is byte-identical to an explicit --escape=off run.
+        default_bytes = self.settings_path.read_bytes()
+        self._harden("--escape=off")
+        self.assertEqual(self.settings_path.read_bytes(), default_bytes)
+
+    def test_prompt_mode_writes_both_pieces_and_records_choice(self) -> None:
+        self._seed_user_settings()
+        self._harden()
+        strict = self._settings()
+        self._harden("--escape=prompt")
+        # Prompt mode changes exactly two things relative to the strict profile.
+        expected = json.loads(json.dumps(strict))
+        expected["sandbox"]["allowUnsandboxedCommands"] = True
+        expected["permissions"]["ask"].append(ESCAPE_ASK_RULE)
+        self.assertEqual(self._settings(), expected)
+        payload = self._harden("--escape=prompt")
+        self.assertEqual(payload["hardening_state"], "hardened")
+        self.assertEqual(payload["sandbox_escape"], "prompt")
+        live = self._settings()
+        self.assertIs(live["sandbox"]["allowUnsandboxedCommands"], True)
+        self.assertIn(ESCAPE_ASK_RULE, live["permissions"]["ask"])
+        # User entries and the strict profile's own entries stay; excludedCommands is untouched.
+        self.assertIn("Bash(rm *)", live["permissions"]["ask"])
+        self.assertIn("Bash(gh *)", live["permissions"]["ask"])
+        self.assertEqual(live["sandbox"]["excludedCommands"], strict["sandbox"]["excludedCommands"])
+        self.assertEqual(self._record()["sandbox_escape"], "prompt")
+        # Keyed mode stays on: hmac.key is minted as in strict mode.
+        self.assertTrue((self.claude_dir / "verify-state" / "hmac.key").is_file())
+
+        # --escape omitted keeps the recorded mode.
+        self.assertEqual(self._harden()["sandbox_escape"], "prompt")
+        self.assertIs(self._settings()["sandbox"]["allowUnsandboxedCommands"], True)
+
+        dry = self._harden("--escape=off", "--dry-run")
+        self.assertEqual(dry["sandbox_escape"], "off")
+        self.assertEqual(self._record()["sandbox_escape"], "prompt")
+
+    def test_status_and_check_report_prompt_mode_as_hardened(self) -> None:
+        self._harden("--escape=prompt")
+        self.assertEqual(self.hs.host_hardening_status(self.claude_dir), ("hardened", []))
+
+        status = self._status()
+        self.assertIs(status["hardened"], True)
+        self.assertEqual(status["hardening_state"], "hardened")
+        self.assertEqual(status["sandbox_escape"], "prompt")
+        self.assertIn("sandbox_escape: prompt", self.harden_mod._format_human(status))
+
+        rc, chk = self._check()
+        self.assertEqual(rc, 0, chk)
+        self.assertEqual(chk["status"], "clean")
+        self.assertEqual(chk["sandbox_escape"], "prompt")
+        self.assertIn("sandbox_escape=prompt", self.harden_mod._format_human(chk))
+
+        rc_main, stdout, _, parsed = run_harden_main(
+            "status", "--json", "--claude-dir", str(self.claude_dir), "--harness-dir", str(REPO_ROOT)
+        )
+        self.assertEqual(rc_main, 0, stdout)
+        assert parsed is not None
+        self.assertEqual(parsed["sandbox_escape"], "prompt")
+
+        # A strict host reports off; so does a pre-0.3.3 record without the field.
+        self._harden("--escape=off")
+        self.assertEqual(self._status()["sandbox_escape"], "off")
+        rec = self._record()
+        del rec["sandbox_escape"]
+        self.record_path.write_text(json.dumps(rec, indent=2), encoding="utf-8")
+        self.assertEqual(self._status()["sandbox_escape"], "off")
+        rc_old, chk_old = self._check()
+        self.assertEqual(rc_old, 0, chk_old)
+
+    def test_unsandboxed_true_without_prompt_record_is_drift(self) -> None:
+        self._harden()
+        s = self._settings()
+        s["sandbox"]["allowUnsandboxedCommands"] = True
+        s["permissions"]["ask"].append(ESCAPE_ASK_RULE)
+        self._write_settings(s)
+
+        state, missing = self.hs.host_hardening_status(self.claude_dir)
+        self.assertEqual(state, "degraded_drift")
+        self.assertIn("sandbox.allowUnsandboxedCommands=false", missing)
+        rc, chk = self._check()
+        self.assertEqual(rc, 1)
+        self.assertIn("missing control: sandbox.allowUnsandboxedCommands=false", chk["drift_items"])
+        self.assertIn("differs: settings.json", chk["drift_items"])
+
+        # A prompt-mode host whose record disappears drops out of hardened too.
+        self._harden("--escape=prompt", "--rotate-key")
+        self.assertEqual(self.hs.host_hardening_status(self.claude_dir)[0], "hardened")
+        self.record_path.unlink()
+        state2, missing2 = self.hs.host_hardening_status(self.claude_dir)
+        self.assertEqual(state2, "degraded_drift")
+        self.assertIn("sandbox.allowUnsandboxedCommands=false", missing2)
+
+    def test_prompt_record_without_ask_rule_is_drift(self) -> None:
+        self._harden("--escape=prompt")
+        s = self._settings()
+        s["permissions"]["ask"].remove(ESCAPE_ASK_RULE)
+        self._write_settings(s)
+
+        state, missing = self.hs.host_hardening_status(self.claude_dir)
+        self.assertEqual(state, "degraded_drift")
+        self.assertEqual(missing, [ESCAPE_MISSING_ASK])
+        rc, chk = self._check()
+        self.assertEqual(rc, 1)
+        self.assertIn(f"missing control: {ESCAPE_MISSING_ASK}", chk["drift_items"])
+        self.assertEqual(self._status()["hardening_state"], "degraded_drift")
+
+        # Plain harden refuses in degraded_drift; --rotate-key restores the rule.
+        with self.assertRaises(self.harden_mod.RefusalError):
+            self.harden_mod.cmd_harden(self._args("harden"))
+        self._harden("--rotate-key")
+        self.assertIn(ESCAPE_ASK_RULE, self._settings()["permissions"]["ask"])
+        self.assertEqual(self.hs.host_hardening_status(self.claude_dir), ("hardened", []))
+
+    def test_check_flags_strict_settings_under_prompt_record(self) -> None:
+        self._harden()
+        strict = self._settings()
+        self._harden("--escape=prompt")
+        # Settings put back to strict by hand while the record still says prompt.
+        self._write_settings(strict)
+        self.assertEqual(self.hs.host_hardening_status(self.claude_dir)[0], "hardened")
+        rc, chk = self._check()
+        self.assertEqual(rc, 1)
+        self.assertEqual(chk["sandbox_escape"], "prompt")
+        self.assertIn("differs: settings.json", chk["drift_items"])
+        self.assertTrue(any(ESCAPE_ASK_RULE in line for line in chk["diffs"]))
+
+    def test_escape_off_round_trips_to_exact_strict_profile(self) -> None:
+        self._seed_user_settings()
+        self._harden()
+        strict_bytes = self.settings_path.read_bytes()
+        self._harden("--escape=prompt")
+        self.assertNotEqual(self.settings_path.read_bytes(), strict_bytes)
+        payload = self._harden("--escape=off")
+        self.assertEqual(payload["sandbox_escape"], "off")
+        self.assertEqual(self.settings_path.read_bytes(), strict_bytes)
+        self.assertEqual(self._record()["sandbox_escape"], "off")
+        rc, chk = self._check()
+        self.assertEqual(rc, 0, chk)
+
+    def test_escape_off_preserves_user_entries(self) -> None:
+        user = {
+            "permissions": {"ask": ["Bash(rm *)", ESCAPE_ASK_RULE]},
+            "sandbox": {"excludedCommands": ["docker *"]},
+        }
+        self._write_settings(user)
+        self._harden("--escape=prompt")
+        # The user adds entries of their own while prompt mode is on.
+        s = self._settings()
+        s["permissions"]["ask"].append("Bash(curl *)")
+        s["sandbox"]["excludedCommands"].append("podman *")
+        self._write_settings(s)
+
+        self._harden("--escape=off")
+        live = self._settings()
+        self.assertIs(live["sandbox"]["allowUnsandboxedCommands"], False)
+        # Entries the user had before prompt mode, or added during it, survive.
+        self.assertEqual(live["permissions"]["ask"].count(ESCAPE_ASK_RULE), 1)
+        self.assertIn("Bash(rm *)", live["permissions"]["ask"])
+        self.assertIn("Bash(curl *)", live["permissions"]["ask"])
+        self.assertIn("docker *", live["sandbox"]["excludedCommands"])
+        self.assertIn("podman *", live["sandbox"]["excludedCommands"])
+        self.assertEqual(self.hs.host_hardening_status(self.claude_dir), ("hardened", []))
+
+        # Unharden from prompt mode also leaves only the user's own settings.
+        self._harden("--escape=prompt")
+        rc, _ = self.harden_mod.cmd_unharden(self._args("unharden"))
+        self.assertEqual(rc, 0)
+        after = self._settings()
+        self.assertNotIn("allowUnsandboxedCommands", after.get("sandbox", {}))
+        self.assertEqual(after["permissions"]["ask"], ["Bash(rm *)", ESCAPE_ASK_RULE, "Bash(curl *)"])
+        self.assertEqual(after["sandbox"]["excludedCommands"], ["docker *", "podman *"])
+
+    def test_prompt_mode_flips_users_own_false_without_force_and_off_restores_it(self) -> None:
+        self._write_settings({"sandbox": {"allowUnsandboxedCommands": False}})
+        self._harden()
+        self._harden("--escape=prompt")
+        self.assertIs(self._settings()["sandbox"]["allowUnsandboxedCommands"], True)
+        self._harden("--escape=off")
+        self.assertIs(self._settings()["sandbox"]["allowUnsandboxedCommands"], False)
+        rc, _ = self.harden_mod.cmd_unharden(self._args("unharden"))
+        self.assertEqual(rc, 0)
+        self.assertIs(self._settings()["sandbox"]["allowUnsandboxedCommands"], False)
+
+    def test_interrupted_switch_to_prompt_fails_closed_until_harden_reruns(self) -> None:
+        # Simulate a crash between the settings.json swap and the record write: settings are in
+        # prompt mode, the committed record still says off, and the pending record says prompt.
+        self._harden()
+        off_record = self._record()
+        self._harden("--escape=prompt")
+        prompt_record = self._record()
+        self.record_path.write_text(json.dumps(off_record, indent=2), encoding="utf-8")
+        pending = self.claude_dir / ".claude-harness-hardening.pending.json"
+        pending.write_text(
+            json.dumps(
+                {
+                    "schema": 1,
+                    "target_settings_sha256": hashlib.sha256(self.settings_path.read_bytes()).hexdigest(),
+                    "record": prompt_record,
+                }
+            ),
+            encoding="utf-8",
+        )
+        # The unprotected pending file never vouches for allowUnsandboxedCommands=true.
+        self.assertEqual(self.hs.recorded_sandbox_escape(self.claude_dir), "off")
+        state, missing = self.hs.host_hardening_status(self.claude_dir)
+        self.assertEqual(state, "degraded_drift")
+        self.assertIn("sandbox.allowUnsandboxedCommands=false", missing)
+
+        # Plain harden promotes the pending record first, so it recovers without --rotate-key.
+        payload = self._harden()
+        self.assertEqual(payload["sandbox_escape"], "prompt")
+        self.assertFalse(pending.exists())
+        self.assertEqual(self._record()["sandbox_escape"], "prompt")
+        self.assertEqual(self.hs.host_hardening_status(self.claude_dir), ("hardened", []))
+
+    def test_win32_refuses_escape_prompt(self) -> None:
+        with mock.patch.object(sys, "platform", "win32"):
+            with self.assertRaises(self.harden_mod.UsageError) as ctx:
+                self.harden_mod.cmd_harden(
+                    self._args("harden", "--allow-uncontained-windows", "--escape=prompt")
+                )
+            self.assertIn("native Windows", str(ctx.exception))
+            self.assertIn("--escape=prompt", str(ctx.exception))
+            rc, _, err, _ = run_harden_main(
+                "harden",
+                "--allow-uncontained-windows",
+                "--escape",
+                "prompt",
+                "--claude-dir",
+                str(self.claude_dir),
+                "--harness-dir",
+                str(REPO_ROOT),
+            )
+            self.assertEqual(rc, 2)
+            self.assertIn("--escape=prompt", err)
+        self.assertFalse(self.settings_path.exists())
+        self.assertFalse(self.record_path.exists())
+
+    def test_bash_cli_passes_escape_through(self) -> None:
+        env = dict(os.environ)
+        env["HOME"] = str(self.home)
+        env["CLAUDE_DIR"] = str(self.claude_dir)
+        env.pop("CLAUDE_CONFIG_DIR", None)
+        cli = [shutil.which("bash") or "bash", str(REPO_ROOT / "bin" / "claude-harness")]
+
+        def run(*argv: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [*cli, *argv], cwd=str(self.tmp), env=env, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, check=False,
+            )
+
+        bad = run("harden", "--escape=always", "--json")
+        self.assertEqual(bad.returncode, 2, bad.stdout + bad.stderr)
+        self.assertFalse(self.settings_path.exists())
+
+        res = run("harden", "--escape=prompt", "--json")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(json.loads(res.stdout)["sandbox_escape"], "prompt")
+        self.assertIn(ESCAPE_ASK_RULE, self._settings()["permissions"]["ask"])
+
+        res_off = run("harden", "--escape", "off", "--json")
+        self.assertEqual(res_off.returncode, 0, res_off.stdout + res_off.stderr)
+        self.assertEqual(json.loads(res_off.stdout)["sandbox_escape"], "off")
+
+        status = run("status")
+        self.assertEqual(status.returncode, 0, status.stderr)
+        self.assertIn("sandbox_escape: off", status.stdout)
+
+
+@unittest.skipIf(sys.platform == "win32", "POSIX hmac.key flow; the profile list itself is platform-independent")
+class TestGhExclusions(unittest.TestCase):
+    """v0.3.3: the strict profile excludes only read-only and PR-creation gh subcommands."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.claude_dir = self.tmp / "home" / ".claude"
+        self.claude_dir.mkdir(parents=True)
+        self.settings_path = self.claude_dir / "settings.json"
+        self.harden_mod = _import_harden()
+        self.parser = self.harden_mod.build_parser()
+        # A harness checkout carrying the <= 0.3.2 profile with the blanket "gh *" exclusion.
+        self.old_harness = self.tmp / "old-harness"
+        shutil.copytree(REPO_ROOT / "core", self.old_harness / "core")
+        (self.old_harness / "VERSION").write_text("0.3.2\n", encoding="utf-8")
+        old_profile_path = self.old_harness / "core" / "hardening-profile.json"
+        old_profile = json.loads(old_profile_path.read_text(encoding="utf-8"))
+        old_profile["sandbox"]["excludedCommands"] = ["gh *", "git push *"]
+        old_profile_path.write_text(json.dumps(old_profile, indent=2), encoding="utf-8")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _run(self, cmd: str, *flags: str, harness: Path = REPO_ROOT):
+        args = self.parser.parse_args(
+            [cmd, *flags, "--claude-dir", str(self.claude_dir), "--harness-dir", str(harness)]
+        )
+        return getattr(self.harden_mod, f"cmd_{cmd}")(args)
+
+    def _excluded(self) -> list:
+        return json.loads(self.settings_path.read_text(encoding="utf-8"))["sandbox"]["excludedCommands"]
+
+    def test_profile_excludes_only_read_only_and_pr_creation_gh(self) -> None:
+        profile = json.loads(HARDENING_PROFILE_PATH.read_text(encoding="utf-8"))
+        excluded = profile["sandbox"]["excludedCommands"]
+        self.assertEqual(excluded, STRICT_EXCLUDED_COMMANDS)
+        self.assertNotIn("gh *", excluded)
+        forbidden = ("api", "merge", "close", "delete", "edit", "release", "repo", "secret", "workflow", "extension")
+        for entry in excluded:
+            for word in forbidden:
+                self.assertNotIn(f" {word}", entry, entry)
+        # Prompt mode leaves the list alone.
+        prompt = self.harden_mod.build_hardening_profile(str(REPO_ROOT), sandbox_escape="prompt")
+        self.assertEqual(prompt["sandbox"]["excludedCommands"], STRICT_EXCLUDED_COMMANDS)
+
+    def test_harden_replaces_harness_owned_blanket_gh_and_check_flags_it(self) -> None:
+        self.settings_path.write_text(json.dumps({"sandbox": {"excludedCommands": ["docker *"]}}), encoding="utf-8")
+        rc_old, _ = self._run("harden", harness=self.old_harness)
+        self.assertEqual(rc_old, 0)
+        self.assertEqual(self._excluded(), ["docker *", "gh *", "git push *"])
+
+        rc_chk, chk = self._run("check")
+        self.assertEqual(rc_chk, 1)
+        hint = [item for item in chk["drift_items"] if item.startswith("outdated:")]
+        self.assertEqual(len(hint), 1, chk["drift_items"])
+        self.assertIn("'gh *'", hint[0])
+        self.assertIn("claude-harness harden", hint[0])
+        self.assertIn("differs: settings.json", chk["drift_items"])
+
+        rc, payload = self._run("harden")
+        self.assertEqual(rc, 0, payload)
+        self.assertTrue(any("'gh *'" in w for w in payload["warnings"]), payload["warnings"])
+        self.assertEqual(self._excluded(), ["docker *", *STRICT_EXCLUDED_COMMANDS])
+        rc_clean, chk_clean = self._run("check")
+        self.assertEqual(rc_clean, 0, chk_clean)
+
+        # Upgrading a prompt-mode host works the same way.
+        self._run("harden", "--escape=prompt", harness=self.old_harness)
+        self.assertIn("gh *", self._excluded())
+        self._run("harden")
+        self.assertNotIn("gh *", self._excluded())
+        self.assertEqual(self.harden_mod._record_sandbox_escape(
+            json.loads((self.claude_dir / ".claude-harness-hardening.json").read_text(encoding="utf-8"))
+        ), "prompt")
+
+    def test_users_own_blanket_gh_entry_is_kept_and_not_flagged(self) -> None:
+        self.settings_path.write_text(json.dumps({"sandbox": {"excludedCommands": ["gh *"]}}), encoding="utf-8")
+        self._run("harden", harness=self.old_harness)
+        rc, payload = self._run("harden")
+        self.assertEqual(rc, 0, payload)
+        self.assertEqual(payload["warnings"], [])
+        self.assertEqual(self._excluded(), ["gh *", *STRICT_EXCLUDED_COMMANDS])
+        rc_chk, chk = self._run("check")
+        self.assertEqual(rc_chk, 0, chk)
+        # unharden leaves the user's entry behind.
+        self._run("unharden")
+        self.assertEqual(self._excluded(), ["gh *"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -4,6 +4,18 @@ All notable changes to `claude-harness` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.3] - 2026-12-08
+
+### Added
+
+- **Opt-in, prompt-gated sandbox escape (`claude-harness harden --escape=prompt`)**: Sets `sandbox.allowUnsandboxedCommands: true` and adds `Bash(dangerouslyDisableSandbox:true)` to `permissions.ask`; `sandbox.excludedCommands` is unchanged. The ask rule overrides auto mode, so Claude Code asks you before every unsandboxed command instead of letting the auto-mode classifier approve it (checked on Claude Code 2.1.339). The choice is recorded as `"sandbox_escape"` in `.claude-harness-hardening.json`, and `harden` without `--escape` keeps it. `--escape=off` removes exactly what prompt mode added and keeps your own entries. A command you approve runs outside the sandbox and can read `~/.claude/verify-state/hmac.key`; see `SECURITY.md`. Refused on native Windows, which has no OS sandbox.
+- **`sandbox_escape` in `status`, `check` and `harden` output** (`off` or `prompt`, text and `--json`).
+
+### Changed
+
+- **Narrower `gh` sandbox exclusion (strict profile)**: `sandbox.excludedCommands` no longer has the blanket `gh *`. Only read-only and PR-creation subcommands now run outside the sandbox: `gh pr view|list|diff|checks|create|comment *`, `gh run view|list|watch *`, `gh issue view|list *` and `gh auth status`. `git push *` is unchanged. Merges, closes, deletes and edits through `gh` now stay sandboxed, as do `gh api`, `release`, `repo`, `secret`, `workflow` and `extension`. **Upgraders must re-run `claude-harness harden`**: it replaces the harness-owned `gh *` with the new list and keeps a `gh *` you added yourself. Until then, `claude-harness check` reports the old entry as drift.
+- **Hardened-state check**: `sandbox.allowUnsandboxedCommands: true` now counts as hardened only when the hardening record says `prompt` and the ask rule is in `permissions.ask`; anything else is still drift. Prompt mode stays `hardened`, so `plan-engine` keeps keyed HMAC mode. `check` compares `settings.json` with the profile for the recorded mode, so it also flags a strict `settings.json` under a `prompt` record. Records written before 0.3.3 read as `off`.
+
 ## [0.3.2] - 2026-12-08
 
 ### Fixed

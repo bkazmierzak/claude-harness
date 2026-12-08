@@ -125,7 +125,14 @@ $$\text{Hardening Profile} \;>\; \text{\texttt{--base} JSON} \;>\; \text{Existin
 
 ### Host Hardening State Machine (`host_hardening_status`)
 
-`_harness_state.py` inspects `$CLAUDE_DIR/settings.json`: on POSIX it checks 5 mandatory controls (`sandbox.enabled`, `sandbox.allowUnsandboxedCommands=false`, `verify-state` in `denyRead` & `denyWrite`, `Read(verify-state)` & `Read(verify-state/**)` in `permissions.deny`, and `plugins/cache` in `denyWrite` & `Edit(plugins/cache/**)` in `permissions.deny`); on native Windows (`win32`) `is_host_hardened_win32()` checks `permissions.deny` (`Read(verify-state)`, `Read(verify-state/**)`, `Edit(plugins/cache/**)`), `env.CLAUDE_CODE_ENABLE_TODO_TOOLS="1"`, and `.claude-harness-hardening.json` `"allow_uncontained_windows": true`:
+`_harness_state.py` inspects `$CLAUDE_DIR/settings.json`: on POSIX it checks 5 mandatory controls (`sandbox.enabled`, the sandbox escape control, `verify-state` in `denyRead` & `denyWrite`, `Read(verify-state)` & `Read(verify-state/**)` in `permissions.deny`, and `plugins/cache` in `denyWrite` & `Edit(plugins/cache/**)` in `permissions.deny`); on native Windows (`win32`) `is_host_hardened_win32()` checks `permissions.deny` (`Read(verify-state)`, `Read(verify-state/**)`, `Edit(plugins/cache/**)`), `env.CLAUDE_CODE_ENABLE_TODO_TOOLS="1"`, and `.claude-harness-hardening.json` `"allow_uncontained_windows": true`.
+
+The sandbox escape control is met in one of two ways (`v0.3.3`):
+
+- **Strict (default, `harden --escape=off`)**: `sandbox.allowUnsandboxedCommands` is `false`.
+- **Prompt (`harden --escape=prompt`)**: `sandbox.allowUnsandboxedCommands` is `true` **and** `.claude-harness-hardening.json` records `"sandbox_escape": "prompt"` (only the committed record counts; the unprotected `.pending.json` of an interrupted `harden` does not, and re-running `harden` promotes it) **and** `Bash(dangerouslyDisableSandbox:true)` is in `permissions.ask`. The ask rule is mandatory: as a user-settings rule it overrides auto mode, so every escape is a user prompt; without it auto mode's classifier approves escapes itself.
+
+Any other value is a missing control: `true` without the `prompt` record reports `sandbox.allowUnsandboxedCommands=false`, and the `prompt` record without the ask rule reports `permissions.ask(Bash(dangerouslyDisableSandbox:true))`. Prompt mode stays `"hardened"`, so `plan-engine` keeps keyed HMAC mode; the trade-off is that an approved escape runs outside the sandbox and can read `hmac.key` (see `SECURITY.md`). `check` compares `settings.json` against the profile for the recorded mode, so a strict `settings.json` under a `prompt` record is drift too.
 
 - **`"hardened"`** *(POSIX)*: All 5 controls present. `harden` mints `~/.claude/verify-state/hmac.key` (`0600`, 32 bytes) **only after** `settings.json` is atomically swapped.
 - **`"hardened_no_sandbox"`** *(native Windows `win32`)*: Required controls and `"allow_uncontained_windows": true` (set via `claude-harness harden --allow-uncontained-windows`) present, with `hmac.key` absent. `hmac.key` is never minted on `win32`; `plan-engine` operates honestly in unkeyed `.ledger-digest` mode, `verify_on_stop.py` (`_is_host_hardened()` strictly `status == "hardened"`) always runs Stop checks fresh without trusting unsigned `stop-*.json` caches, `run_contained()` uses `sanitized_env()` + Win32 Job Object tree-kill, and `SessionStart` emits a concise `NOTICE` recommending **WSL2 + `bwrap`** for adversarial OS containment.
@@ -149,6 +156,7 @@ Written to `$CLAUDE_DIR/.claude-harness-hardening.json` (`schema: 3`):
 | `owned_settings` | `object` | Exact `env`, `scalars`, and `lists` entries added by `core/hardening-profile.json` (plus `existed`/`previous` for lossless `unharden`). |
 | `owned_base` | `object` | Exact settings contributions from `--base`. |
 | `allow_uncontained_windows` | `boolean` *(optional)* | Written as `true` on native Windows when opted in via `--allow-uncontained-windows` (omitted on POSIX). |
+| `sandbox_escape` | `"off" \| "prompt"` | Sandbox escape mode chosen with `harden --escape` (`v0.3.3`+). Records without the field (written before `v0.3.3`) read as `"off"`; the schema stays `3`. |
 
 ---
 
@@ -156,7 +164,7 @@ Written to `$CLAUDE_DIR/.claude-harness-hardening.json` (`schema: 3`):
 
 `claude-harness check` runs read-only:
 - Refuses (exit `1`) if `detect_legacy_v2($CLAUDE_DIR)` detects unmigrated `v0.1.0`/`v0.2.0` artifacts.
-- On POSIX, verifies `host_hardening_status($CLAUDE_DIR) == "hardened"`, `verify-state/hmac.key` exists as a regular `0600` 32-byte file, `.claude-harness-hardening.json` matches `schema: 3`, and `canonicalize_json(live_settings) == canonicalize_json(expected_settings)` (emitting a unified diff on drift).
+- On POSIX, verifies `host_hardening_status($CLAUDE_DIR) == "hardened"`, `verify-state/hmac.key` exists as a regular `0600` 32-byte file, `.claude-harness-hardening.json` matches `schema: 3`, and `canonicalize_json(live_settings) == canonicalize_json(expected_settings)` (emitting a unified diff on drift). `expected_settings` uses the profile for the recorded `sandbox_escape` mode, and `check` and `status` report that mode as `"sandbox_escape"`.
 - On native Windows (`win32`), verifies `host_hardening_status($CLAUDE_DIR) == "hardened_no_sandbox"`, `verify-state/hmac.key` is absent (any stray key triggers drift), `.claude-harness-hardening.json` has `schema: 3` and `allow_uncontained_windows: true`, and `settings.json` matches the `win32_overlay`-merged profile. `claude-harness status` reports `"os_sandbox": false` and `hmac_key.expected: false` (with `mode: "ntfs-default"` if a key file is inspected on Windows).
 
 Plugins coordinate exclusively via versioned JSON under `$CLAUDE_DIR/verify-state/` (`0700` on POSIX, NTFS default ACLs on Windows):

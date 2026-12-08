@@ -4,9 +4,9 @@
 
 | Version | Supported |
 |---|---|
-| `0.3.x` (`v0.3.2`) | Yes |
-| `0.2.x` (`v0.2.0`) | Upgrade to `v0.3.2` (`claude-harness migrate`) |
-| `0.1.x` (`v0.1.0`) | End of life (upgrade to `v0.3.2`) |
+| `0.3.x` (`v0.3.3`) | Yes |
+| `0.2.x` (`v0.2.0`) | Upgrade to `v0.3.3` (`claude-harness migrate`) |
+| `0.1.x` (`v0.1.0`) | End of life (upgrade to `v0.3.3`) |
 
 ## Reporting a Vulnerability
 
@@ -44,6 +44,25 @@ Please report security issues privately rather than opening a public issue:
 
 ---
 
+## `gh` Sandbox Exclusions (`v0.3.3`)
+
+The strict profile's `sandbox.excludedCommands` runs `git push *` outside the sandbox, along with only these `gh` subcommands: `gh pr view|list|diff|checks|create|comment *`, `gh run view|list|watch *`, `gh issue view|list *` and `gh auth status`. A trailing ` *` also matches the bare command. Excluded commands still go through `permissions.ask` (`Bash(gh *)`, `Bash(git push *)`). Every other `gh` subcommand stays sandboxed, including `gh api`, merges, closes, deletes and edits, and `release`, `repo`, `secret`, `workflow` and `extension`. Releases up to `v0.3.2` excluded all of `gh *`. `claude-harness check` flags that harness-owned entry, and re-running `claude-harness harden` replaces it.
+
+## Sandbox Escape Prompt Mode (`--escape=prompt`, `v0.3.3`)
+
+The default is unchanged: `claude-harness harden` (or `--escape=off`) writes `sandbox.allowUnsandboxedCommands: false`, Claude Code ignores `dangerouslyDisableSandbox`, and only the `excludedCommands` listed above run outside the OS sandbox.
+
+`claude-harness harden --escape=prompt` is an opt-in for people who would rather approve the odd unsandboxed command than run it themselves. It sets `sandbox.allowUnsandboxedCommands: true`, adds `Bash(dangerouslyDisableSandbox:true)` to `permissions.ask`, and records `"sandbox_escape": "prompt"` in `.claude-harness-hardening.json`.
+
+**A prompt you approve runs that command outside the sandbox.** It runs with your full user permissions and can read `~/.claude/verify-state/hmac.key`, the key that signs plan ledgers, verifier verdicts and check caches, as well as the secrets the sandbox normally hides (`~/.ssh`, `~/.aws`, `~/.config/gh`, and the rest of `denyRead`). A command that reads the key can forge plan seals and verdicts. Prompt mode therefore trusts you to read each "Bash command · unsandboxed" prompt and decline anything you did not expect. If you will not read every prompt, stay on the default.
+
+- **Why the ask rule is mandatory**: in auto mode, Claude Code's classifier would approve escapes on its own. The `Bash(dangerouslyDisableSandbox:true)` rule in user settings overrides auto mode, so every escape reaches you as a prompt (verified on Claude Code `2.1.339`, spike `P0-26`).
+- **Hardened-state check**: `allowUnsandboxedCommands: true` counts as hardened only when the record says `prompt` **and** the ask rule is in `permissions.ask`. `true` without the record, or the record without the ask rule, is a missing control (`degraded_drift` once `hmac.key` exists, so the key stops being trusted until `harden --rotate-key`). Prompt mode itself stays `hardened`, so `plan-engine` keeps keyed HMAC mode; `status` and `check` report `"sandbox_escape": "prompt"`.
+- **Turning it off**: `claude-harness harden --escape=off` removes exactly what prompt mode added and leaves your own entries. If you approved a command you are unsure of, also run `claude-harness harden --rotate-key` to replace `hmac.key`.
+- **Native Windows**: `hardened_no_sandbox` has no OS sandbox, so `--escape=prompt` is refused.
+
+---
+
 ## `v0.3.0` Risk Mitigations (`RM-1`–`RM-7`)
 
 ### `RM-1`: Unconditional 3-Layer Fail-Closed `PreToolUse` Contract vs. 4 Fail-Open Hooks
@@ -76,7 +95,7 @@ The 4 fail-open Python hooks (`pip_guard.py`, `ruff_on_edit.py`, `verify_on_stop
 - For standalone clean-room reviews outside the subagent context (where top-level `--agent` would ignore `omitClaudeMd: true`), `scripts/blind-diff-review.sh` runs headless `claude -p ... --bare --tools "" --strict-mcp-config` from an isolated empty temporary directory.
 
 ### `RM-5` & `RM-6`: `unhardened`, `hardened_no_sandbox`, `degraded_drift` Lockout, & `--rotate-key` / `--reseal-plans`
-`core/runtime/_harness_state.py` defines `host_hardening_status(claude_dir) -> tuple[str, list[str]]`: on POSIX it checks the 5 mandatory controls (`sandbox.enabled`, `sandbox.allowUnsandboxedCommands=false`, `verify-state` in `denyRead` & `denyWrite`, `Read(verify-state)` & `Read(verify-state/**)` in `permissions.deny`, and `plugins/cache` in `denyWrite` & `Edit(plugins/cache/**)` in `permissions.deny`); on `win32` (`is_host_hardened_win32()`) it checks `permissions.deny` (`Read(verify-state)`, `Read(verify-state/**)`, `Edit(plugins/cache/**)`), `env.CLAUDE_CODE_ENABLE_TODO_TOOLS="1"`, and `.claude-harness-hardening.json` `"allow_uncontained_windows": true`:
+`core/runtime/_harness_state.py` defines `host_hardening_status(claude_dir) -> tuple[str, list[str]]`: on POSIX it checks the 5 mandatory controls (`sandbox.enabled`, `sandbox.allowUnsandboxedCommands=false` or the opt-in prompt mode described under [Sandbox Escape Prompt Mode](#sandbox-escape-prompt-mode---escapeprompt-v033), `verify-state` in `denyRead` & `denyWrite`, `Read(verify-state)` & `Read(verify-state/**)` in `permissions.deny`, and `plugins/cache` in `denyWrite` & `Edit(plugins/cache/**)` in `permissions.deny`); on `win32` (`is_host_hardened_win32()`) it checks `permissions.deny` (`Read(verify-state)`, `Read(verify-state/**)`, `Edit(plugins/cache/**)`), `env.CLAUDE_CODE_ENABLE_TODO_TOOLS="1"`, and `.claude-harness-hardening.json` `"allow_uncontained_windows": true`:
 - **`unhardened`** (controls missing and `hmac.key` absent):
   - Runtime hooks **never** mint `hmac.key`. Both `verify_session.py` and `session-reinject.sh` check hardening **before** `resolve_git_root()` (so warnings fire in `~` or non-git directories) and emit `WARNING` to `stderr` and `additionalContext`.
   - `plan-engine` operates in unkeyed `.ledger-digest` mode and reports `"hardening_state": "unhardened"`.
