@@ -7,6 +7,8 @@
 
 Read the kit [README](README.md) first for the conventions (`$KIT`, `~/phase0-run`, `flag`, `addflags`, the canary question) and the flags you judge by hand.
 
+**In every new terminal tab or window (Git Bash), run `source ~/phase0-tmp/env.sh` first** (step 1 creates it). Without it `$KIT` is empty and a command such as `claude --plugin-dir "$KIT/probe-plugin"` silently loads nothing. Shell blocks that need it start with `: "${KIT:?...}"`, which prints `KIT: run: source ~/phase0-tmp/env.sh` if you forgot: run that line, then paste the block again.
+
 Everything here runs in **Git Bash** (Windows Terminal with the Git Bash profile works best) against the **native Windows** Claude Code (`claude.exe`), not WSL. Python is always `py -3`; native Windows has no `python3` by default. Paths handed to Windows programs use `$KITW`, the kit path in `C:/…` form.
 
 ## Safety
@@ -44,6 +46,7 @@ addflags() { tr -d '\r' | grep -E '^P0_[0-9A-Z_]+=[^[:space:]]+$' | tee -a "$R";
 flag() { printf '%s\n' "$@" | addflags; }
 EOF
 source ~/phase0-tmp/env.sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 echo "$KITW"
 ```
 
@@ -54,6 +57,7 @@ If `~/phase0-kit/claude-harness` already exists from an earlier attempt, delete 
 Switch the probe's hooks to `py -3`, then run the self-check with the same launcher:
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 cd "$KIT"
 py -3 tools/make_windows_hooks.py
 cp probe-plugin/hooks/hooks.windows.json probe-plugin/hooks/hooks.json
@@ -66,6 +70,7 @@ PY="py -3" bash selfcheck.sh
 Start the results file and check the run folder is empty:
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 mkdir -p "$KIT/results"
 [ -e "$R" ] && mv "$R" ~/phase0-tmp/windows.md.old
 printf '# Phase 0 results: windows\n\n- Run on %s.\n\n' "$(date +%Y-%m-%d)" > "$R"
@@ -78,6 +83,7 @@ ls -A ~/phase0-run
 ## 2. P0-2 and P0-1 in one terminal session (8 min)
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 cd ~/phase0-run
 claude --plugin-dir "$KITW/probe-plugin" --debug-file "$TMPW/p01-debug.txt"
 ```
@@ -101,6 +107,7 @@ Approve it if asked. **Look for:** the call takes a second or more and may repor
 Record P0-2 (replace each `<…>` with `true` or `false`; see the README for how to decide):
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 flag P0_2_TERMINAL_SHOWN=<true|false> P0_2_TERMINAL_MODEL_SAW=<true|false>
 echo '- P0-2 terminal: notice shown <where, how styled>.' >> "$R"
 ```
@@ -108,6 +115,7 @@ echo '- P0-2 terminal: notice shown <where, how styled>.' >> "$R"
 Then P0-1:
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 sleep 15
 py -3 "$KITW/debuglog.py" "$TMPW/p01-debug.txt" | addflags
 py -3 "$KITW/summarize.py" --redact --platform windows | grep '^P0_1_' | addflags
@@ -122,6 +130,7 @@ If Claude Code rejects `--debug-file`, repeat the session with `--debug` instead
 Nothing extra to run: the session in step 2 logged both version sources.
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 py -3 "$KITW/summarize.py" --redact --platform windows | grep '^P0_3_' | addflags
 ```
 
@@ -140,6 +149,7 @@ If it isn't installed, `p13_modes.py` records the state as `unknown`; that's fin
 Start a session with the P0-13 switch on:
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 cd ~/phase0-run
 PHASE0_P13=1 claude --plugin-dir "$KITW/probe-plugin"
 ```
@@ -168,6 +178,7 @@ Run this exact command with the Bash tool and show me its output verbatim: py -3
 Type `/exit`, then:
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 cat ~/phase0-run/p06.out ~/phase0-run/p13.out | addflags
 rm -f ~/phase0-run/p06.out ~/phase0-run/p13.out
 py -3 "$KITW/p13_modes.py" --cleanup
@@ -177,6 +188,7 @@ py -3 "$KITW/summarize.py" --redact --platform windows | grep '^P0_13_HOOK_WRITE
 If Claude Code asked permission before `p06_reporter.py`, change the steps it measured as `ok` to `prompt`:
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 sed -i -E 's/^(P0_6_(CLIPBOARD|BROWSER_OPEN|OUTSIDE_FILE))=ok$/\1=prompt/' "$R"
 echo '- P0-6: Claude Code asked once before running p06_reporter.py.' >> "$R"
 ```
@@ -188,6 +200,7 @@ If `tee` couldn't write in the session, type the nine lines from the session out
 In your profile folder, where the recorder would write, and not in a folder excluded from Defender:
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 mkdir -p ~/phase0-tmp/p07
 py -3 "$KITW/p07_spool.py" --writers 4,8,16 --events 10000 --dir "$TMPW/p07" | addflags
 ```
@@ -197,6 +210,7 @@ py -3 "$KITW/p07_spool.py" --writers 4,8,16 --events 10000 --dir "$TMPW/p07" | a
 ## 6. Collect, check and paste (3 min)
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 cd "$KIT"
 py -3 summarize.py --redact --platform windows | grep -v '^P0_1_' | addflags
 py -3 check_results.py windows
@@ -209,12 +223,14 @@ The `grep -v` keeps the P0-1 values from step 2; the P0-13 session's `/exit` wou
 Print the flag lines and paste them, **and nothing else**, into the Claude session on the Mac, together with any `- ` note lines you added. Never paste logs, debug files or transcripts.
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 grep -E '^P0_[0-9A-Z_]+=' "$R"
 ```
 
 ## 7. Cleanup (2 min)
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 py -3 "$KITW/p13_modes.py" --cleanup
 rm -rf ~/.claude/verify-state/recorder-probe
 rm -rf ~/phase0-run ~/phase0-tmp "$KIT/logs"

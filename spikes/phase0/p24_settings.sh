@@ -124,15 +124,20 @@ make_malformed "$work/control.json" "$work/malformed.json" || exit 1
 
 # run_claude <variant>: prints true/false (hooks loaded) on stdout.
 run_claude() {
-  local variant=$1 logs="$work/logs-$1" cwd="$work/cwd-$1" pid wd rc
+  local variant=$1 logs="$work/logs-$1" cwd="$work/cwd-$1" pid wd rc sleeps
   mkdir -p "$logs" "$cwd"
   cp "$work/$variant.json" "$cfg/settings.json"
   (cd "$cwd" && PHASE0_LOG_DIR="$logs" exec claude -p "say ok" </dev/null >"$work/$variant.out" 2>"$work/$variant.err") &
   pid=$!
-  ( sleep "$timeout_s"; kill -TERM "$pid" 2>/dev/null ) &
+  # The watchdog must not inherit stdout: this function runs inside $(...), and a sleep left holding
+  # that pipe would keep the caller waiting until the timeout. Its sleep is also killed explicitly
+  # (pgrep where available; Git Bash has none, and the redirect alone keeps the caller unblocked).
+  ( sleep "$timeout_s"; kill -TERM "$pid" 2>/dev/null ) >/dev/null 2>&1 &
   wd=$!
   wait "$pid"; rc=$?
+  sleeps=$(pgrep -P "$wd" 2>/dev/null)
   kill "$wd" 2>/dev/null; wait "$wd" 2>/dev/null
+  [ -n "$sleeps" ] && kill $sleeps 2>/dev/null
   note "$variant: claude exit $rc; stderr mentions settings: $(grep -qi 'settings' "$work/$variant.err" && echo yes || echo no)"
   if find "$logs" -type f -size +0c 2>/dev/null | grep -q .; then echo true; else echo false; fi
 }

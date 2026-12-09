@@ -38,7 +38,7 @@ The four runbooks don't depend on each other's results, so any one of them can b
 
 ## Conventions in every runbook
 
-- **`$KIT`** is the `spikes/phase0/` folder of a fresh clone of the `spikes/v0.4.0-phase0` branch. Each runbook's setup writes `~/phase0-tmp/env.sh`, which sets `KIT` and two shell helpers. **In every new terminal, run `source ~/phase0-tmp/env.sh` first.**
+- **`$KIT`** is the `spikes/phase0/` folder of a fresh clone of the `spikes/v0.4.0-phase0` branch. Each runbook's setup writes `~/phase0-tmp/env.sh`, which sets `KIT` and two shell helpers. **In every new terminal, run `source ~/phase0-tmp/env.sh` first.** Runbook shell blocks that need it start with `: "${KIT:?run: source ~/phase0-tmp/env.sh}"`, which stops with that message when `KIT` is unset.
 - **`~/phase0-run`** is an empty folder that sessions start in, outside every git repository. Sessions started from this repo, or from any project, would mix that project's hooks into the logs.
 - **`~/phase0-tmp`** holds everything else the runbook creates: debug logs, the npm prefix, the SDK venv, the P0-4 folder. Cleanup deletes it.
 - **`flag NAME=value`** appends one hand-judged flag to your results file. **`... | addflags`** appends only the `FLAG=value` lines of a script's output and drops notes. Both echo what they wrote. Values never contain spaces.

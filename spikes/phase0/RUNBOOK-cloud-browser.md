@@ -7,6 +7,8 @@
 
 Read the kit [README](README.md) first for the conventions and the flags you judge by hand.
 
+**In every new terminal tab or window on the Mac, run `source ~/phase0-tmp/env.sh` first** (step 1 creates it). Without it `$KIT` is empty and a command such as `claude --plugin-dir "$KIT/probe-plugin"` silently loads nothing. Shell blocks that need it start with `: "${KIT:?...}"`, which prints `KIT: run: source ~/phase0-tmp/env.sh` if you forgot: run that line, then paste the block again.
+
 **Run this runbook last,** after the Mac, WSL and Windows runbooks.
 
 ## How the probe gets into a cloud session
@@ -50,6 +52,7 @@ addflags() { tr -d '\r' | grep -E '^P0_[0-9A-Z_]+=[^[:space:]]+$' | tee -a "$R";
 flag() { printf '%s\n' "$@" | addflags; }
 EOF
 source ~/phase0-tmp/env.sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 mkdir -p "$KIT/results"
 [ -e "$R" ] && mv "$R" ~/phase0-tmp/cloud-browser.md.old
 printf '# Phase 0 results: cloud-browser\n\n- Run on %s.\n\n' "$(date +%Y-%m-%d)" > "$R"
@@ -58,6 +61,7 @@ printf '# Phase 0 results: cloud-browser\n\n- Run on %s.\n\n' "$(date +%Y-%m-%d)
 ## 2. Package the probe (2 min)
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 cd "$KIT/probe-plugin"
 zip -r -X ~/phase0-tmp/phase0-probe.zip . -x '*__pycache__*' -x 'hooks/hooks.windows.json'
 unzip -l ~/phase0-tmp/phase0-probe.zip
@@ -109,6 +113,7 @@ At [claude.ai/code](https://claude.ai/code), on the new-session screen:
 Record (replace each `<…>` with `true` or `false`):
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 flag P0_2_CLOUD_SHOWN=<true|false> P0_2_CLOUD_MODEL_SAW=<true|false>
 echo '- P0-2 cloud: notice <where, how styled, or not seen>.' >> "$R"
 ```
@@ -166,6 +171,7 @@ Copy only the flag lines from the cloud session, never the log listing or other 
 In your normal browser, logged in to GitHub as yourself:
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 cd "$KIT"
 python3 url_ceiling.py open --launcher open --lengths 4000 6000 6500 7000 8000 12000 16000
 ```
@@ -181,6 +187,7 @@ python3 url_ceiling.py open --launcher open --lengths <L+¼(H−L)> <L+½(H−L)
 Repeat until `H − L` is 100 or less, then record `L` and what `H` showed:
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 flag P0_5_LOGGED_IN_CEILING_BYTES=<L>
 echo '- P0-5: <H> bytes showed <truncated body / error page: which>.' >> "$R"
 ```
@@ -257,6 +264,7 @@ Then sign out of the second account and close the private window.
 `summarize.py` already ran inside the cloud session in step 6, because the logs live in the cloud VM; running it on the Mac would find nothing for this platform.
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 cd "$KIT"
 python3 check_results.py cloud-browser
 ```
@@ -266,6 +274,7 @@ python3 check_results.py cloud-browser
 Print the flag lines and paste them, **and nothing else**, into the Claude session on the Mac, together with any `- ` note lines you added. Never paste logs or transcripts.
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 grep -E '^P0_[0-9A-Z_]+=' "$R"
 ```
 
@@ -276,6 +285,7 @@ grep -E '^P0_[0-9A-Z_]+=' "$R"
 3. On the Mac:
 
    ```sh
+   : "${KIT:?run: source ~/phase0-tmp/env.sh}"
    rm -rf ~/.claude/verify-state/recorder-probe
    rm -rf ~/phase0-run ~/phase0-tmp "$KIT/logs"
    ```

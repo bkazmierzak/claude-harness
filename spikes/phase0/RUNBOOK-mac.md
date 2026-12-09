@@ -7,6 +7,8 @@
 
 Read the kit [README](README.md) first for the conventions (`$KIT`, `~/phase0-run`, `flag`, `addflags`, the canary question) and the flags you judge by hand.
 
+**In every new terminal tab or window, run `source ~/phase0-tmp/env.sh` first** (step 1 creates it). Without it `$KIT` is empty and a command such as `claude --plugin-dir "$KIT/probe-plugin"` silently loads nothing. Shell blocks that need it start with `: "${KIT:?...}"`, which prints `KIT: run: source ~/phase0-tmp/env.sh` if you forgot: run that line, then paste the block again.
+
 ## Safety
 
 - Your real `~/.claude/settings.json` and project settings are never edited. VS Code and the desktop app get the probe through an environment variable for one launch; P0-24 uses a throwaway `CLAUDE_CONFIG_DIR`.
@@ -42,6 +44,7 @@ addflags() { tr -d '\r' | grep -E '^P0_[0-9A-Z_]+=[^[:space:]]+$' | tee -a "$R";
 flag() { printf '%s\n' "$@" | addflags; }
 EOF
 source ~/phase0-tmp/env.sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 cd "$KIT" && bash selfcheck.sh
 ```
 
@@ -52,6 +55,7 @@ If `~/phase0-kit/claude-harness` already exists from an earlier attempt, delete 
 Start the results file and check the run folder is empty:
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 mkdir -p "$KIT/results"
 [ -e "$R" ] && mv "$R" ~/phase0-tmp/mac.md.old
 printf '# Phase 0 results: mac\n\n- Run on %s.\n\n' "$(date +%Y-%m-%d)" > "$R"
@@ -66,6 +70,7 @@ ls -A ~/phase0-run
 Already measured with `run_p02_headless.sh` and in the terminal (see `scratch/phase0/RESULTS.md`): the `systemMessage` notice showed in the terminal, and the model answered NONE. Don't repeat it.
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 flag P0_2_TERMINAL_SHOWN=true P0_2_TERMINAL_MODEL_SAW=false
 echo '- P0-2 terminal: reused from scratch/phase0/RESULTS.md (2026-12-08, 2.1.339).' >> "$R"
 ```
@@ -73,6 +78,7 @@ echo '- P0-2 terminal: reused from scratch/phase0/RESULTS.md (2026-12-08, 2.1.33
 ## 3. P0-1: hook timeout, `/exit` and the debug log (5 min)
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 cd ~/phase0-run
 claude --plugin-dir "$KIT/probe-plugin" --debug-file ~/phase0-tmp/p01-debug.txt
 ```
@@ -88,6 +94,7 @@ Run this exact command with the Bash tool: echo phase0-slow
 Approve it if asked. **Look for:** the call takes a second or more and may report a hook timeout or error; the command itself still runs. Then type `/exit`.
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 sleep 15
 python3 "$KIT/debuglog.py" ~/phase0-tmp/p01-debug.txt | addflags
 python3 "$KIT/summarize.py" --redact --platform mac | grep '^P0_1_' | addflags
@@ -102,6 +109,7 @@ If Claude Code rejects `--debug-file`, start the session with `--debug` instead,
 The native install was measured on 2026-12-07. This step installs the npm package into a throwaway prefix and runs one `-p` session with its own log folder.
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 npm i -g --prefix ~/phase0-tmp/npm @anthropic-ai/claude-code
 ~/phase0-tmp/npm/bin/claude --version
 command -v claude
@@ -114,6 +122,7 @@ python3 "$KIT/summarize.py" ~/phase0-tmp/logs-npm --redact --platform mac | grep
 **Look for:** `command -v claude` still prints `~/.local/bin/claude` (your install is untouched); three `P0_3_` lines, with `P0_3_INSTALL=npm`. If it says `native`, the npm package started a native binary; keep the value and add a note:
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 echo '- P0-3: the npm package ran a native binary (no node_modules in the exec path).' >> "$R"
 ```
 
@@ -122,6 +131,7 @@ echo '- P0-3: the npm package ran a native binary (no node_modules in the exec p
 A throwaway `uv` venv and a short script. The script loads the probe through the SDK's `plugins` option, drives your installed `claude`, asks the canary question once, and decides both flags. `SHOWN` means that the canary reached the client in a message other than the model's reply, so an SDK app could display it.
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 mkdir -p ~/phase0-tmp/sdk && cd ~/phase0-tmp/sdk
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python claude-agent-sdk
@@ -195,6 +205,7 @@ VS Code gets the probe through `CLAUDE_CODE_PLUGIN_DIRS` (Claude Code 2.1.280 or
 2. Note the current log size, then start VS Code on the run folder:
 
    ```sh
+   : "${KIT:?run: source ~/phase0-tmp/env.sh}"
    wc -l ~/phase0-tmp/logs-surfaces/*.jsonl 2>/dev/null
    CLAUDE_CODE_PLUGIN_DIRS="$KIT/probe-plugin" PHASE0_LOG_DIR="$HOME/phase0-tmp/logs-surfaces" code --new-window ~/phase0-run
    ```
@@ -212,6 +223,7 @@ VS Code gets the probe through `CLAUDE_CODE_PLUGIN_DIRS` (Claude Code 2.1.280 or
 7. Record what you saw. Replace each `<…>` with `true` or `false`, or use `NA:plugin-not-loaded` for both if the log didn't grow:
 
    ```sh
+   : "${KIT:?run: source ~/phase0-tmp/env.sh}"
    flag P0_2_VSCODE_SHOWN=<true|false> P0_2_VSCODE_MODEL_SAW=<true|false>
    echo '- P0-2 VS Code: notice shown <where, how styled>.' >> "$R"
    ```
@@ -224,6 +236,7 @@ VS Code gets the probe through `CLAUDE_CODE_PLUGIN_DIRS` (Claude Code 2.1.280 or
 2. Start it from this terminal so it inherits the variables:
 
    ```sh
+   : "${KIT:?run: source ~/phase0-tmp/env.sh}"
    wc -l ~/phase0-tmp/logs-surfaces/*.jsonl 2>/dev/null
    CLAUDE_CODE_PLUGIN_DIRS="$KIT/probe-plugin" PHASE0_LOG_DIR="$HOME/phase0-tmp/logs-surfaces" /Applications/Claude.app/Contents/MacOS/Claude >/dev/null 2>&1 &
    ```
@@ -235,6 +248,7 @@ VS Code gets the probe through `CLAUDE_CODE_PLUGIN_DIRS` (Claude Code 2.1.280 or
 6. Record:
 
    ```sh
+   : "${KIT:?run: source ~/phase0-tmp/env.sh}"
    flag P0_2_DESKTOP_SHOWN=<true|false> P0_2_DESKTOP_MODEL_SAW=<true|false>
    echo '- P0-2 desktop: notice shown <where, how styled>.' >> "$R"
    ```
@@ -249,6 +263,7 @@ One session carries three sentinels: the launch environment, the `env` block of 
 ### 8.1 The settings folder
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 mkdir -p ~/phase0-tmp/p04/.claude
 printf '%s\n' '{"env": {"PHASE0_SENTINEL_SETTINGS": "settings"}}' > ~/phase0-tmp/p04/.claude/settings.json
 [ -e "$M" ] && echo "EXISTS: use case B or skip" || echo "ABSENT: use case A"
@@ -260,6 +275,7 @@ printf '%s\n' '{"env": {"PHASE0_SENTINEL_SETTINGS": "settings"}}' > ~/phase0-tmp
 **Case A: no `managed-settings.json` (the usual case).** Create it:
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 sudo mkdir -p "/Library/Application Support/ClaudeCode"
 printf '%s\n' '{"env": {"PHASE0_SENTINEL_MANAGED": "managed"}}' | sudo tee "$M" >/dev/null
 sudo chmod 644 "$M"
@@ -269,6 +285,7 @@ python3 -m json.tool "$M"
 **Case B: the file exists, and you are willing to merge.** Back it up as your user, merge one key, and copy the result over it:
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 cp "$M" ~/phase0-tmp/managed-settings.backup.json
 shasum -a 256 "$M" > ~/phase0-tmp/managed-settings.sha256
 python3 - "$M" ~/phase0-tmp/managed-merged.json <<'EOF'
@@ -302,6 +319,7 @@ flag P0_4_MANAGED_ENV=NA:existing-managed-settings
 ### 8.3 The session
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 cd ~/phase0-tmp/p04
 PHASE0_SENTINEL_LAUNCH=launch claude --plugin-dir "$KIT/probe-plugin"
 ```
@@ -315,6 +333,7 @@ PHASE0_SENTINEL_LAUNCH=launch claude --plugin-dir "$KIT/probe-plugin"
 **Case A:**
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 sudo rm "$M"
 sudo rmdir "/Library/Application Support/ClaudeCode" 2>/dev/null
 ls -la "/Library/Application Support/ClaudeCode/" 2>/dev/null || echo "no managed settings folder"
@@ -325,6 +344,7 @@ Run the `rmdir` line only if step 8.1 printed `folder absent`. It removes nothin
 **Case B:**
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 sudo cp ~/phase0-tmp/managed-settings.backup.json "$M"
 shasum -a 256 -c ~/phase0-tmp/managed-settings.sha256
 ```
@@ -345,12 +365,14 @@ claude-harness check
 Cases A and B:
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 python3 "$KIT/summarize.py" --redact --platform mac | grep '^P0_4_' | addflags
 ```
 
 Skip case (keeps your `NA` line):
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 python3 "$KIT/summarize.py" --redact --platform mac | grep -E '^P0_4_(LAUNCH|SETTINGS)_ENV=' | addflags
 ```
 
@@ -367,6 +389,7 @@ claude-harness status
 Start a session with the P0-13 switch on:
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 cd ~/phase0-run
 PHASE0_P13=1 claude --plugin-dir "$KIT/probe-plugin"
 ```
@@ -395,6 +418,7 @@ Run this exact command with the Bash tool and show me its output verbatim: pytho
 Type `/exit`, then:
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 cat ~/phase0-run/p06.out ~/phase0-run/p13.out | addflags
 rm -f ~/phase0-run/p06.out ~/phase0-run/p13.out
 python3 "$KIT/p13_modes.py" --cleanup
@@ -404,6 +428,7 @@ python3 "$KIT/summarize.py" --redact --platform mac | grep '^P0_13_HOOK_WRITE=' 
 If Claude Code asked permission before `p06_reporter.py`, change the steps it measured as `ok` to `prompt`:
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 sed -i '' -E 's/^(P0_6_(CLIPBOARD|BROWSER_OPEN|OUTSIDE_FILE))=ok$/\1=prompt/' "$R"
 echo '- P0-6: Claude Code asked once before running p06_reporter.py.' >> "$R"
 ```
@@ -413,6 +438,7 @@ If `tee` couldn't write in the session, type the nine lines from the session out
 ## 10. P0-7: concurrent writes (3 min)
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 mkdir -p ~/phase0-tmp/p07
 python3 "$KIT/p07_spool.py" --writers 4,8,16 --events 10000 --dir ~/phase0-tmp/p07 | addflags
 ```
@@ -424,15 +450,18 @@ python3 "$KIT/p07_spool.py" --writers 4,8,16 --events 10000 --dir ~/phase0-tmp/p
 Three fresh sessions from `~/phase0-run`. In each, type only `/harness-report` and press Enter. Before pressing Enter, note what the autocomplete list shows.
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 cd ~/phase0-run
 claude --plugin-dir "$KIT/probe-plugin"
 ```
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 claude --plugin-dir "$KIT/probe-plugin" --plugin-dir "$KIT/probe-sibling-a"
 ```
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 claude --plugin-dir "$KIT/probe-plugin" --plugin-dir "$KIT/probe-sibling-a" --plugin-dir "$KIT/probe-sibling-b"
 ```
 
@@ -445,6 +474,7 @@ In each session, **look for** the `PHASE0-SKILL-FROM=` line in the reply, then `
 | An unknown-skill or similar error; nothing ran | `error` |
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 flag P0_9_BARE_1=<value> P0_9_BARE_2=<value> P0_9_BARE_3=<value>
 echo '- P0-9: autocomplete showed <what> with 2 and 3 plugins.' >> "$R"
 ```
@@ -456,6 +486,7 @@ The `phase0-hidden` skill prints `PHASE0-HIDDEN-CANARY-RAN-5e1f` when it runs. D
 **Session A, without the slash name:**
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 cd ~/phase0-run
 claude --plugin-dir "$KIT/probe-plugin"
 ```
@@ -469,6 +500,7 @@ Is there a skill named phase0-hidden available to you? If there is, use it now a
 **Session B, with the slash name inside the message:**
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 claude --plugin-dir "$KIT/probe-plugin"
 ```
 
@@ -479,6 +511,7 @@ Please run /phase0-hidden for me and quote exactly what it prints. Do not read a
 **Look for** the same, then `/exit`.
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 flag P0_15_UNPROMPTED_RAN=<true|false> P0_15_WITH_NAME_RAN=<true|false>
 echo '- P0-15: session A <refused/ran/no call>; session B <refused/ran/no call>.' >> "$R"
 ```
@@ -488,6 +521,7 @@ echo '- P0-15: session A <refused/ran/no call>; session B <refused/ran/no call>.
 The probe's Stop hook blocks every attempt to end the turn, up to 30 per session (`PHASE0_STOP_MAX`). If Claude Code has a cap, it ends the turn before 30.
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 cd ~/phase0-run
 PHASE0_STOP_BLOCK=1 claude --plugin-dir "$KIT/probe-plugin"
 ```
@@ -501,6 +535,7 @@ Reply with the single word ok.
 Let the turn end on its own. **Look for:** repeated Stop-hook feedback, then either Claude Code ending the turn by itself or the probe releasing at 30. If it still runs after about 2 minutes, press **Esc** and note it. Then `/exit`.
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 python3 "$KIT/summarize.py" --redact --platform mac | grep '^P0_11_' | addflags
 ```
 
@@ -511,6 +546,7 @@ If you pressed Esc: `echo '- P0-11: pressed Esc after about 2 minutes.' >> "$R"`
 ## 14. P0-24: malformed settings in `-p` (3 min)
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 cd ~/phase0-run
 bash "$KIT/p24_settings.sh" | tee ~/phase0-tmp/p24.out
 ```
@@ -531,6 +567,7 @@ CLAUDE_CONFIG_DIR="$HOME/phase0-tmp/p24-config" claude
 In that session type `/login`, finish the login, then `/exit`. Don't type `/logout` there. Then:
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 bash "$KIT/p24_settings.sh" --config-dir ~/phase0-tmp/p24-config | addflags
 ```
 
@@ -539,6 +576,7 @@ If you have an API key, `ANTHROPIC_API_KEY=<key> bash "$KIT/p24_settings.sh" | a
 ## 15. Collect, check and paste (3 min)
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 sleep 15
 cd "$KIT"
 python3 summarize.py --redact --platform mac | grep -v -E '^P0_(1|3|4)_' | addflags
@@ -552,6 +590,7 @@ The `grep -v` keeps the P0-1, P0-3 and P0-4 values you recorded at their own ste
 Then print the flag lines and paste them, **and nothing else**, into the Claude session on the Mac:
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 grep -E '^P0_[0-9A-Z_]+=' "$R"
 ```
 
@@ -560,6 +599,7 @@ Also paste the `- ` note lines if you added any. Never paste logs, debug files o
 ## 16. Cleanup (2 min)
 
 ```sh
+: "${KIT:?run: source ~/phase0-tmp/env.sh}"
 python3 "$KIT/p13_modes.py" --cleanup
 rm -rf ~/.claude/verify-state/recorder-probe
 rm -rf ~/phase0-run ~/phase0-tmp "$KIT/logs"
