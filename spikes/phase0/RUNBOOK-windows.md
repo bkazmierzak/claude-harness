@@ -161,7 +161,7 @@ Run this exact command with the Bash tool: echo phase0-p13
 ```
 
 ```text
-Run this exact command with the Bash tool and show me its output verbatim: py -3 "$KITW/p06_reporter.py" --really-open | tee p06.out
+Run this exact command with the Bash tool and show me its output verbatim: py -3 "$KITW/p06_reporter.py" --really-open --url https://example.com | tee p06.out
 ```
 
 ```text
@@ -171,7 +171,7 @@ Run this exact command with the Bash tool and show me its output verbatim: py -3
 **Look for:**
 
 - The first command makes the probe's hook write `~/.claude/verify-state/recorder-probe/hook-write.txt`, which `p13_modes.py` reads.
-- `p06_reporter.py` opens a blank browser tab (`about:blank`) through `cmd.exe /c start`; close it. It copies a token to the clipboard and puts your old clipboard back.
+- `p06_reporter.py` opens https://example.com in your browser through `cmd.exe /c start`; close the tab. (Not `about:blank`: Windows has no handler for `about:` links and offers a Store app, yet `cmd.exe` still exits 0, so the open would read `ok` with no browser.) It copies a token to the clipboard and puts your old clipboard back.
 - **Did Claude Code ask your permission before running `p06_reporter.py`?** Answer **Yes** (not "don't ask again") and remember that it asked.
 - Five `P0_6_` lines and four `P0_13_` lines in the output; `P0_13_FILE_MODE=ntfs` is expected.
 

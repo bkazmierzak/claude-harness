@@ -401,7 +401,7 @@ Run this exact command with the Bash tool: echo phase0-p13
 ```
 
 ```text
-Run this exact command with the Bash tool and show me its output verbatim: python3 "$KIT/p06_reporter.py" --really-open | tee p06.out
+Run this exact command with the Bash tool and show me its output verbatim: python3 "$KIT/p06_reporter.py" --really-open --url https://example.com | tee p06.out
 ```
 
 ```text
@@ -411,7 +411,7 @@ Run this exact command with the Bash tool and show me its output verbatim: pytho
 **Look for:**
 
 - The first command makes the probe's hook write `~/.claude/verify-state/recorder-probe/hook-write.txt`, which `p13_modes.py` reads.
-- `p06_reporter.py` opens a blank browser tab (`about:blank`); close it. It copies a token to the clipboard and puts your old clipboard back.
+- `p06_reporter.py` opens https://example.com in a browser tab; close it. It copies a token to the clipboard and puts your old clipboard back.
 - **Did Claude Code ask your permission before running `p06_reporter.py`?** Answer **Yes** (not "don't ask again") and remember that it asked.
 - Five `P0_6_` lines and four `P0_13_` lines in the output.
 
