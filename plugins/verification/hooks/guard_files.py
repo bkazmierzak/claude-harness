@@ -94,7 +94,8 @@ def _expand_home_tilde(path: str, home: str) -> str:
     return path
 
 
-def deny(message: str) -> NoReturn:
+def deny(site: str, message: str) -> NoReturn:
+    """Refuse with message. site is the literal denial-site ID (DL §4.1, core/recorder/denial-sites.json)."""
     print(f"BLOCKED by verification/hooks/guard_files.py: {message}", file=sys.stderr)
     sys.exit(2)
 
@@ -103,9 +104,9 @@ def read_input() -> tuple[str, str]:
     try:
         data = json.loads(sys.stdin.read())
     except ValueError:
-        deny("could not parse the hook input as JSON; refusing an unchecked write.")
+        deny("vf.gf.bad_json_input", "could not parse the hook input as JSON; refusing an unchecked write.")
     if not isinstance(data, dict):
-        deny("hook input is not a JSON object; refusing an unchecked write.")
+        deny("vf.gf.input_not_object", "hook input is not a JSON object; refusing an unchecked write.")
     session_id = data.get("session_id")
     sid = session_id if isinstance(session_id, str) else ""
     tool_input = data.get("tool_input")
@@ -113,7 +114,7 @@ def read_input() -> tuple[str, str]:
         return "", sid
     path = tool_input.get("file_path") or tool_input.get("notebook_path") or ""
     if not isinstance(path, str):
-        deny("the target path is not a string; refusing an unchecked write.")
+        deny("vf.gf.path_not_string", "the target path is not a string; refusing an unchecked write.")
     return path, sid
 
 
@@ -148,7 +149,7 @@ def check(path: str, root: str, home: str, opted: bool) -> None:
         norm_home,
     )
     if "/../" in f"/{p}/":
-        deny(f"'{path}' contains '..'. Use a normalized path.")
+        deny("vf.gf.dotdot_path", f"'{path}' contains '..'. Use a normalized path.")
     rel = relative_to(p, norm_root)
     if rel is None and not _is_abs_norm(p):
         rel = p
@@ -163,19 +164,19 @@ def check(path: str, root: str, home: str, opted: bool) -> None:
     rel_cf = rel.casefold() if rel is not None else None
 
     if name_cf in (".env", ".envrc") or name_cf.startswith(".env."):
-        deny(f"{shown} is a secrets file; agents may not write it.")
+        deny("vf.gf.secrets_file", f"{shown} is a secrets file; agents may not write it.")
     if "/secrets/" in anywhere_cf:
-        deny(f"{shown} is under secrets/; agents may not write it.")
+        deny("vf.gf.secrets_dir", f"{shown} is under secrets/; agents may not write it.")
     if "/.git/" in anywhere_cf + "/":
-        deny(f"{shown} is inside .git/. Use git commands instead of editing git internals.")
+        deny("vf.gf.git_internals", f"{shown} is inside .git/. Use git commands instead of editing git internals.")
     if anywhere_cf.endswith(("/.claude/settings.json", "/.claude/settings.local.json")):
-        deny(f"{shown} is a Claude Code settings file and is human-owned.")
+        deny("vf.gf.claude_settings", f"{shown} is a Claude Code settings file and is human-owned.")
     home_clean = norm_home
     home_rel = relative_to(p, home_clean)
     if home_rel is not None:
         for prot in HOME_PROTECTED:
             if relative_to(home_rel, prot) is not None:
-                deny(f"{shown} {OWNED}")
+                deny("vf.gf.home_owned", f"{shown} {OWNED}")
 
     cdir = _harness_contain._resolve_claude_dir(home_clean)
     cdir_clean = _harness_platform.msys_to_win_path(str(cdir)).replace("\\", "/").rstrip("/")
@@ -183,11 +184,11 @@ def check(path: str, root: str, home: str, opted: bool) -> None:
     if cdir_rel is not None:
         for prot in CLAUDE_DIR_PROTECTED_REL:
             if relative_to(cdir_rel, prot) is not None:
-                deny(f"{shown} {OWNED}")
+                deny("vf.gf.claude_dir_owned", f"{shown} {OWNED}")
 
     for plugin_root in _protected_plugin_roots(home_clean):
         if _harness_platform.is_under(p, plugin_root) or relative_to(p, plugin_root) is not None:
-            deny(f"{shown} {OWNED}")
+            deny("vf.gf.plugin_root_owned", f"{shown} {OWNED}")
 
     plan_state_env = os.environ.get("CLAUDE_PLAN_STATE_HOME", "")
     if plan_state_env:
@@ -203,15 +204,16 @@ def check(path: str, root: str, home: str, opted: bool) -> None:
         )
         for psh_base in (psh_abs, psh_canon):
             if _harness_platform.is_under(p, psh_base) or relative_to(p, psh_base) is not None:
-                deny(f"{shown} is plan-engine state and may only be modified via ledger-cli.py.")
+                deny("vf.gf.plan_state", f"{shown} is plan-engine state and may only be modified via ledger-cli.py.")
 
     if rel_cf is None:
         return
     if opted and (rel_cf in OPTIN_FILES_CF or rel_cf.startswith(OPTIN_DIRS_CF)):
-        deny(f"{rel} {OWNED}")
+        deny("vf.gf.optin_owned", f"{rel} {OWNED}")
     for pattern in filter(None, os.environ.get("PROTECTED_TEST_GLOBS", "").split(":")):
         if fnmatch.fnmatchcase(rel_cf, pattern.replace("\\", "/").casefold()):
             deny(
+                "vf.gf.protected_test",
                 f"{rel} is locked (PROTECTED_TEST_GLOBS={os.environ['PROTECTED_TEST_GLOBS']}). "
                 "Fix the code under test, not the test."
             )

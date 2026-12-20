@@ -685,6 +685,11 @@ def _record_clean_pass(
     _verify_state.write_state(root, home, state)
 
 
+def _note_denial(site: str) -> None:
+    """Mark a refusal that prints and exits without _handle_block; site is its literal denial-site ID
+    (DL §4.1). Messages stay byte-identical."""
+
+
 def _handle_block(
     root: str,
     home: str,
@@ -693,7 +698,10 @@ def _handle_block(
     stop_hook_active: bool,
     state_key: str,
     message: str,
+    *,
+    site: str,
 ) -> int:
+    """Block the Stop with message; site is its literal denial-site ID (DL §4.1)."""
     retries_raw = state.get("retries")
     retries = dict(retries_raw) if isinstance(retries_raw, dict) else {}
     prev = retries.get(session_id, 0)
@@ -812,6 +820,7 @@ def main() -> int:
                 return 0
             rc, msg = _run_checks(root, paths, budget, deadline, home=home)
             if rc != 0 and msg:
+                _note_denial("vf.stop.nosession_checks_failed")
                 print(msg, file=sys.stderr)
             return rc
 
@@ -843,7 +852,7 @@ def main() -> int:
                     session_id,
                     stop_hook_active,
                     state_key,
-                    cf_msg,
+                    cf_msg, site="vf.stop.check_fast_changed",
                 )
 
         head_moved = head != start_head
@@ -871,7 +880,7 @@ def main() -> int:
         )
         rc, msg = _run_checks(root, check_paths, budget, deadline, home=home, current_cf=current_cf)
         if rc != 0:
-            return _handle_block(root, home, state, session_id, stop_hook_active, state_key, msg)
+            return _handle_block(root, home, state, session_id, stop_hook_active, state_key, msg, site="vf.stop.checks_failed")
         if stash_changed:
             return _handle_block(
                 root,
@@ -882,7 +891,7 @@ def main() -> int:
                 state_key,
                 "Blocked completion: uncommitted changes were stashed during this session "
                 "without verification (`git stash list` changed). Pop or inspect the stash, "
-                "verify it, or ask the user before finishing.",
+                "verify it, or ask the user before finishing.", site="vf.stop.stash_changed",
             )
         _record_clean_pass(root, home, state, session_id, state_key, add_verified=host_hardened)
         return 0
@@ -891,8 +900,9 @@ def main() -> int:
         if session_id:
             state = _verify_state.read_state(repo_root, home) or {}
             return _handle_block(
-                repo_root, home, state, session_id, stop_hook_active, "containment", msg
+                repo_root, home, state, session_id, stop_hook_active, "containment", msg, site="vf.stop.containment_unavailable"
             )
+        _note_denial("vf.stop.nosession_containment")
         print(msg, file=sys.stderr)
         return 2
     except subprocess.TimeoutExpired:
@@ -903,8 +913,9 @@ def main() -> int:
         if session_id:
             state = _verify_state.read_state(repo_root, home) or {}
             return _handle_block(
-                repo_root, home, state, session_id, stop_hook_active, "timeout", msg
+                repo_root, home, state, session_id, stop_hook_active, "timeout", msg, site="vf.stop.timeout"
             )
+        _note_denial("vf.stop.nosession_timeout")
         print(msg, file=sys.stderr)
         return 2
     except OSError:

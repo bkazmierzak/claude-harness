@@ -162,7 +162,8 @@ OWNED = (
 )
 
 
-def deny(message: str) -> NoReturn:
+def deny(site: str, message: str) -> NoReturn:
+    """Refuse with message. site is the literal denial-site ID (DL §4.1, core/recorder/denial-sites.json)."""
     print(f"BLOCKED by verification/hooks/guard_bash.py: {message}", file=sys.stderr)
     sys.exit(2)
 
@@ -171,9 +172,9 @@ def read_input() -> tuple[str, str]:
     try:
         data = json.loads(sys.stdin.read())
     except ValueError:
-        deny("could not parse the hook input as JSON; refusing to run an unchecked command.")
+        deny("vf.gb.bad_json_input", "could not parse the hook input as JSON; refusing to run an unchecked command.")
     if not isinstance(data, dict):
-        deny("hook input is not a JSON object; refusing to run an unchecked command.")
+        deny("vf.gb.input_not_object", "hook input is not a JSON object; refusing to run an unchecked command.")
     session_id = data.get("session_id")
     sid = session_id if isinstance(session_id, str) else ""
     tool_input = data.get("tool_input")
@@ -183,7 +184,7 @@ def read_input() -> tuple[str, str]:
     if command is None:
         return "", sid
     if not isinstance(command, str):
-        deny("the command is not a string; refusing to run an unchecked command.")
+        deny("vf.gb.command_not_string", "the command is not a string; refusing to run an unchecked command.")
     return command, sid
 
 
@@ -522,20 +523,20 @@ def _is_git_remote_exec_flag(tok: str) -> bool:
 def _check_assignments(assignments: list[str]) -> None:
     for item in assignments:
         if ENV_BYPASS_RE.match(item):
-            deny("LEFTHOOK=0 / HUSKY=0 disables the git hooks. Fix the failing check instead.")
+            deny("vf.gb.lefthook_disabled", "LEFTHOOK=0 / HUSKY=0 disables the git hooks. Fix the failing check instead.")
         if item.startswith("LEFTHOOK_EXCLUDE="):
-            deny("LEFTHOOK_EXCLUDE skips git hook jobs.")
+            deny("vf.gb.lefthook_exclude", "LEFTHOOK_EXCLUDE skips git hook jobs.")
         name, _, val = item.partition("=")
         low_val = val.lower()
         if name == "GIT_CONFIG_PARAMETERS" or re.fullmatch(r"GIT_CONFIG_KEY_\d+", name):
             if "core.hookspath" in low_val:
-                deny("changing core.hooksPath disables the git hooks.")
+                deny("vf.gb.hookspath", "changing core.hooksPath disables the git hooks.")
             for key in DANGEROUS_GIT_CONFIG_EXACT:
                 if key in low_val:
-                    deny(f"{name} setting '{key}' can execute arbitrary programs.")
+                    deny("vf.gb.env_config_program", f"{name} setting '{key}' can execute arbitrary programs.")
             for pfx in DANGEROUS_GIT_CONFIG_PREFIXES:
                 if pfx in low_val:
-                    deny(f"{name} setting '{pfx}*' can execute arbitrary programs.")
+                    deny("vf.gb.env_config_program_prefix", f"{name} setting '{pfx}*' can execute arbitrary programs.")
 
 
 def _split_git(argv: list[str]) -> tuple[list[tuple[str, str]], str | None, list[str]]:
@@ -582,6 +583,7 @@ def _check_hook_bypass_options(sub: str, args: list[str]) -> None:
         if tok.startswith("-") and "=" not in tok:
             if len(tok) >= 6 and "--no-verify".startswith(tok):
                 deny(
+                    "vf.gb.no_verify_abbrev",
                     "--no-verify skips the git hooks. "
                     "Fix the failing check instead of bypassing it."
                 )
@@ -589,6 +591,7 @@ def _check_hook_bypass_options(sub: str, args: list[str]) -> None:
                 for idx, ch in enumerate(tok[1:]):
                     if ch == "n":
                         deny(
+                            "vf.gb.commit_n",
                             "'git commit -n' is --no-verify. "
                             "Commit without it and fix what the hooks report."
                         )
@@ -598,7 +601,7 @@ def _check_hook_bypass_options(sub: str, args: list[str]) -> None:
                             i += 1
                         break
         elif tok.startswith("--no-verify="):
-            deny("--no-verify skips the git hooks. Fix the failing check instead.")
+            deny("vf.gb.no_verify", "--no-verify skips the git hooks. Fix the failing check instead.")
         i += 1
 
 
@@ -632,17 +635,17 @@ def _check_git(argv: list[str], optin: bool, history_blocked: bool) -> None:
     gopts, sub, args = _split_git(argv)
     for opt, val in gopts:
         if VERIFY_STATE_RE.search(opt.replace("\\", "/")) or VERIFY_STATE_RE.search(val.replace("\\", "/")):
-            deny("~/.claude/verify-state is host-only verification state and cannot be accessed.")
+            deny("vf.gb.verify_state_access", "~/.claude/verify-state is host-only verification state and cannot be accessed.")
         if opt in ("-c", "--config-env"):
             key = _dangerous_git_config_key(val)
             if key == "core.hookspath":
-                deny("changing core.hooksPath disables the git hooks.")
+                deny("vf.gb.git_c_hookspath", "changing core.hooksPath disables the git hooks.")
             if key is not None:
-                deny(f"git {opt} setting '{key}' can execute arbitrary programs.")
+                deny("vf.gb.git_c_config_program", f"git {opt} setting '{key}' can execute arbitrary programs.")
     if sub is None:
         return
     if VERIFY_STATE_RE.search(sub.replace("\\", "/")) or _has_verify_state_git_arg(sub, args):
-        deny("~/.claude/verify-state is host-only verification state and cannot be accessed.")
+        deny("vf.gb.git_verify_state", "~/.claude/verify-state is host-only verification state and cannot be accessed.")
     if sub == "config":
         is_readonly = any(
             a
@@ -666,22 +669,22 @@ def _check_git(argv: list[str], optin: bool, history_blocked: bool) -> None:
             for a in args:
                 key = _dangerous_git_config_key(a)
                 if key == "core.hookspath":
-                    deny("changing core.hooksPath disables the git hooks.")
+                    deny("vf.gb.git_config_hookspath", "changing core.hooksPath disables the git hooks.")
                 if key is not None:
-                    deny(f"git config mutating '{key}' can execute arbitrary programs.")
+                    deny("vf.gb.git_config_program", f"git config mutating '{key}' can execute arbitrary programs.")
     if sub in GIT_REMOTE_EXEC_SUBS:
         for tok in args:
             if tok == "--":
                 break
             if _is_git_remote_exec_flag(tok):
-                deny(f"git {sub} '{tok}' overrides the remote helper program.")
+                deny("vf.gb.remote_helper_override", f"git {sub} '{tok}' overrides the remote helper program.")
     if sub in HOOK_GIT_SUBS:
         _check_hook_bypass_options(sub, args)
     if sub in GIT_WRITE_SUBS and any(_is_protected_token(a, optin) for a in args if a != "--"):
-        deny("git checkout/restore/rm/mv: " + OWNED)
+        deny("vf.gb.git_checkout_owned", "git checkout/restore/rm/mv: " + OWNED)
     if history_blocked:
         if sub in GIT_HISTORY_SUBS:
-            deny("git history is off-limits in this session (BLOCK_GIT_HISTORY=1).")
+            deny("vf.gb.git_history_blocked", "git history is off-limits in this session (BLOCK_GIT_HISTORY=1).")
         if sub == "grep":
             i = 0
             saw_dd = False
@@ -698,7 +701,7 @@ def _check_git(argv: list[str], optin: bool, history_blocked: bool) -> None:
                     i += 1
                     continue
                 if REV_ARG_RE.search(t):
-                    deny("git grep against past revisions is off-limits (BLOCK_GIT_HISTORY=1).")
+                    deny("vf.gb.git_grep_history", "git grep against past revisions is off-limits (BLOCK_GIT_HISTORY=1).")
                 i += 1
 
 
@@ -731,20 +734,20 @@ def _inline_scripts(argv: list[str]) -> list[str]:
 def _check_inline_protected(text: str, optin: bool, label: str) -> None:
     norm = _harness_platform.msys_to_win_path(text).replace("\\", "/")
     if VERIFY_STATE_RE.search(norm):
-        deny("~/.claude/verify-state is host-only verification state and cannot be accessed.")
+        deny("vf.gb.inline_verify_state", "~/.claude/verify-state is host-only verification state and cannot be accessed.")
     if (
         PROT_ALWAYS_INLINE_RE.search(norm)
         or (optin and PROT_OPTIN_INLINE_RE.search(norm))
         or _inline_hits_plugin_root(text)
     ):
-        deny(f"{label} targeting protected file: " + OWNED)
+        deny("vf.gb.inline_protected", f"{label} targeting protected file: " + OWNED)
 
 
 def _decode_powershell_encoded(b64: str) -> str:
     try:
         raw = base64.b64decode(b64, validate=True)
     except _B64_ERRORS:
-        deny("powershell -EncodedCommand with unreadable base64 payload: " + OWNED)
+        deny("vf.gb.pwsh_encoded_unreadable", "powershell -EncodedCommand with unreadable base64 payload: " + OWNED)
     if len(raw) % 2 == 0:
         try:
             return raw.decode("utf-16-le")
@@ -753,7 +756,7 @@ def _decode_powershell_encoded(b64: str) -> str:
     try:
         return raw.decode("utf-8")
     except _DECODE_ERRORS:
-        deny("powershell -EncodedCommand with undecodable payload: " + OWNED)
+        deny("vf.gb.pwsh_encoded_undecodable", "powershell -EncodedCommand with undecodable payload: " + OWNED)
 
 
 def _check_opaque_win_shell(
@@ -765,7 +768,7 @@ def _check_opaque_win_shell(
 ) -> None:
     for arg in args:
         if _is_protected_token(arg, optin):
-            deny(f"{base} targeting protected file: " + OWNED)
+            deny("vf.gb.opaque_shell_protected", f"{base} targeting protected file: " + OWNED)
         _check_inline_protected(arg, optin, base)
 
     if base == "cmd":
@@ -810,7 +813,7 @@ def _check_opaque_win_shell(
                     b64 = args[idx + 1]
                     step = 2
                 else:
-                    deny(f"{base} {arg} missing payload: " + OWNED)
+                    deny("vf.gb.opaque_shell_missing_payload", f"{base} {arg} missing payload: " + OWNED)
                 decoded = _decode_powershell_encoded(b64)
                 _check_inline_protected(decoded, optin, f"{base} {flag_raw}")
                 if depth < MAX_SUBST_DEPTH:
@@ -836,7 +839,7 @@ def _check_opaque_win_shell(
                 target = colon_val if sep == ":" else (args[idx + 1] if idx + 1 < len(args) else "")
                 if target:
                     if _is_protected_token(target, optin):
-                        deny(f"{base} {flag_raw} targeting protected file: " + OWNED)
+                        deny("vf.gb.opaque_shell_flag_protected", f"{base} {flag_raw} targeting protected file: " + OWNED)
                     _check_inline_protected(target, optin, f"{base} {flag_raw}")
                 break
             is_two_token_opt = (
@@ -854,7 +857,7 @@ def _check_opaque_win_shell(
             if sep == ":":
                 if colon_val:
                     if _is_protected_token(colon_val, optin):
-                        deny(f"{base} targeting protected file: " + OWNED)
+                        deny("vf.gb.opaque_shell_arg_protected", f"{base} targeting protected file: " + OWNED)
                     _check_inline_protected(colon_val, optin, base)
                 idx += 1
                 continue
@@ -887,15 +890,15 @@ def _check_segment(tokens: list[str], optin: bool, history_blocked: bool, depth:
     _check_assignments(assignments)
     for target in redirect_targets:
         if VERIFY_STATE_RE.search(_harness_platform.msys_to_win_path(target).replace("\\", "/")):
-            deny("~/.claude/verify-state is host-only verification state and cannot be accessed.")
+            deny("vf.gb.redirect_verify_state", "~/.claude/verify-state is host-only verification state and cannot be accessed.")
     for target in write_targets:
         if _is_protected_token(target, optin):
-            deny("redirection: " + OWNED)
+            deny("vf.gb.owned_redirect", "redirection: " + OWNED)
     if not argv:
         return
 
     if VERIFY_STATE_RE.search(_harness_platform.msys_to_win_path(argv[0]).replace("\\", "/")):
-        deny("~/.claude/verify-state is host-only verification state and cannot be accessed.")
+        deny("vf.gb.segment_verify_state", "~/.claude/verify-state is host-only verification state and cannot be accessed.")
 
     base = _harness_platform.norm_cmd_name(argv[0])
     stem = base.rstrip("0123456789.")
@@ -906,16 +909,16 @@ def _check_segment(tokens: list[str], optin: bool, history_blocked: bool, depth:
     else:
         for tok in args:
             if VERIFY_STATE_RE.search(_harness_platform.msys_to_win_path(tok).replace("\\", "/")):
-                deny("~/.claude/verify-state is host-only verification state and cannot be accessed.")
+                deny("vf.gb.argv_verify_state", "~/.claude/verify-state is host-only verification state and cannot be accessed.")
         if base in WRITE_VERBS:
             if any(_is_protected_token(a, optin) for a in args if not a.startswith("-")):
-                deny(OWNED)
+                deny("vf.gb.owned_write", OWNED)
         elif (
             base in ("sed", "perl")
             and any(INPLACE_OPT_RE.match(a) for a in args)
             and any(_is_protected_token(a, optin) for a in args if not a.startswith("-"))
         ):
-            deny(f"{base} -i: " + OWNED)
+            deny("vf.gb.inplace_edit_owned", f"{base} -i: " + OWNED)
 
     if base in OPAQUE_WIN_SHELLS:
         _check_opaque_win_shell(base, args, optin, history_blocked, depth)
@@ -928,7 +931,7 @@ def _check_segment(tokens: list[str], optin: bool, history_blocked: bool, depth:
                 or (optin and PROT_OPTIN_INLINE_RE.search(norm))
                 or _inline_hits_plugin_root(code)
             ):
-                deny(f"inline {base} code targeting protected file: " + OWNED)
+                deny("vf.gb.inline_code_owned", f"inline {base} code targeting protected file: " + OWNED)
 
     if depth < MAX_SUBST_DEPTH:
         if base in SHELL_RUNNERS:
@@ -946,34 +949,35 @@ def _check_segment(tokens: list[str], optin: bool, history_blocked: bool, depth:
         for a in args:
             if a == "--writebaseline":
                 deny(
+                    "vf.gb.type_baseline",
                     "re-baselining type errors hides new ones; ask the user to update the baseline."
                 )
             if a == "--add-noqa":
-                deny("mass-adding noqa comments hides lint findings; fix them or ask the user.")
+                deny("vf.gb.noqa_mass_add", "mass-adding noqa comments hides lint findings; fix them or ask the user.")
 
 
 def _check_fallback_regex(flat: str, optin: bool) -> None:
     """Fail-safe fallback when unbalanced quotes prevent full shlex tokenization."""
     if re.search(r"(?:^|\s)--no-v(?:erify|erif|eri|er|e)?(?=\s|=|$)", flat):
-        deny("--no-verify skips the git hooks. Fix the failing check instead of bypassing it.")
+        deny("vf.gb.fallback_no_verify", "--no-verify skips the git hooks. Fix the failing check instead of bypassing it.")
     low = flat.lower()
     if "git" in low:
         if "core.hookspath" in low:
-            deny("changing core.hooksPath disables the git hooks.")
+            deny("vf.gb.fallback_hookspath", "changing core.hooksPath disables the git hooks.")
         for key in DANGEROUS_GIT_CONFIG_EXACT:
             if key in low:
-                deny(f"git config setting '{key}' can execute arbitrary programs.")
+                deny("vf.gb.fallback_config_program", f"git config setting '{key}' can execute arbitrary programs.")
         if re.search(r"(?:^|\s)--(?:receive-pack|upload-pack|exec)(?:\s|=|$)", low):
-            deny("git remote helper override (--receive-pack/--upload-pack/--exec) is blocked.")
+            deny("vf.gb.fallback_remote_helper", "git remote helper override (--receive-pack/--upload-pack/--exec) is blocked.")
     if re.search(r"(?:^|[^A-Za-z0-9_])(?:LEFTHOOK|HUSKY)=[\"']?(?:0|false)", flat, re.IGNORECASE):
-        deny("LEFTHOOK=0 / HUSKY=0 disables the git hooks. Fix the failing check instead.")
+        deny("vf.gb.fallback_lefthook_disabled", "LEFTHOOK=0 / HUSKY=0 disables the git hooks. Fix the failing check instead.")
     norm = flat.replace("\\", "/")
     if (
         PROT_ALWAYS_INLINE_RE.search(norm)
         or (optin and PROT_OPTIN_INLINE_RE.search(norm))
         or _inline_hits_plugin_root(norm)
     ) and re.search(r"(?:^|[;&|(`\s])(?:rm|mv|cp|tee|sed\s+-i|perl\s+-i|python|node|>\s*)", norm):
-        deny(OWNED)
+        deny("vf.gb.fallback_owned", OWNED)
 
 
 def _check_command(command: str, optin: bool, history_blocked: bool, depth: int = 0) -> None:

@@ -222,7 +222,7 @@ def topo_order(phases: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         if state.get(pid) == 2:
             return
         if state.get(pid) == 1:
-            raise EngineError("phase dependency cycle: " + " -> ".join(stack + (pid,)))
+            raise EngineError("phase dependency cycle: " + " -> ".join(stack + (pid,)), site="pe.cli.visit_phase_dependency")
         state[pid] = 1
         for dep in by_id[pid].get("blocked_by", []) or []:
             if dep in by_id:
@@ -245,7 +245,7 @@ def find_phase(ledger: Dict[str, Any], pid: Optional[str]) -> Optional[Dict[str,
 def require_phase(ledger: Dict[str, Any], pid: str) -> Dict[str, Any]:
     ph = find_phase(ledger, pid)
     if ph is None:
-        raise EngineError(f"unknown phase {pid}")
+        raise EngineError(f"unknown phase {pid}", site="pe.cli.require_phase_unknown")
     return ph
 
 
@@ -266,7 +266,7 @@ def find_criterion(ledger: Dict[str, Any], ac_id: str) -> Tuple[Dict[str, Any], 
         for ac in ph.get("acceptance_criteria", []):
             if ac.get("id") == ac_id:
                 return ph, ac
-    raise EngineError(f"unknown criterion {ac_id}")
+    raise EngineError(f"unknown criterion {ac_id}", site="pe.cli.find_criterion_unknown")
 
 
 def live_invariants(ledger: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -334,15 +334,15 @@ def apply_patch(
 ) -> Tuple[Dict[str, Any], List[str]]:
     """Validate and apply ADR patch ops to a copy of the ledger. Returns (new_ledger, changes)."""
     if trigger not in TRIGGERS:
-        raise EngineError(f"trigger must be one of {TRIGGERS}")
+        raise EngineError(f"trigger must be one of {TRIGGERS}", site="pe.cli.apply_patch_trigger")
     if disposition not in DISPOSITIONS:
-        raise EngineError(f"disposition must be one of {DISPOSITIONS}")
+        raise EngineError(f"disposition must be one of {DISPOSITIONS}", site="pe.cli.apply_patch_disposition")
     if not isinstance(ops, list):
-        raise EngineError("patch must be a JSON list of operations")
+        raise EngineError("patch must be a JSON list of operations", site="pe.cli.apply_patch_json_list")
     if disposition == "REJECT_OUT_OF_SCOPE" and ops:
-        raise EngineError("REJECT_OUT_OF_SCOPE takes no patch operations")
+        raise EngineError("REJECT_OUT_OF_SCOPE takes no patch operations", site="pe.cli.apply_patch_reject_takes")
     if disposition == "DEFER_NEW_PHASE" and not any(o.get("op") == "add_phase" for o in ops):
-        raise EngineError("DEFER_NEW_PHASE requires an add_phase operation")
+        raise EngineError("DEFER_NEW_PHASE requires an add_phase operation", site="pe.cli.apply_patch_defer_new")
     new = copy.deepcopy(ledger)
     active_id = new.get("active_phase_id")
     changes: List[str] = []
@@ -350,14 +350,14 @@ def apply_patch(
         name = op.get("op") if isinstance(op, dict) else None
         if name in INVARIANT_OPS:
             if trigger != "invariant_amendment":
-                raise EngineError(f"{name} requires --trigger invariant_amendment")
+                raise EngineError(f"{name} requires --trigger invariant_amendment", site="pe.cli.apply_patch_requires_trigger_invariant")
         elif name in SCOPE_OPS:
             if trigger != "scope_change":
-                raise EngineError(f"{name} requires --trigger scope_change")
+                raise EngineError(f"{name} requires --trigger scope_change", site="pe.cli.apply_patch_requires_trigger_change")
         elif name not in ALLOWED_OPS[disposition]:
-            raise EngineError(f"op {name!r} is not allowed for {disposition}")
+            raise EngineError(f"op {name!r} is not allowed for {disposition}", site="pe.cli.apply_patch_op")
         if name in CURRENT_PHASE_OPS | SCOPE_OPS and op.get("phase") != active_id:
-            raise EngineError(f"{name} may only target the active phase ({active_id})")
+            raise EngineError(f"{name} may only target the active phase ({active_id})", site="pe.cli.apply_patch_target_active")
         changes.append(_apply_op(new, op, adr_id))
     return new, changes
 
@@ -368,7 +368,7 @@ def _apply_op(ledger: Dict[str, Any], op: Dict[str, Any], adr_id: str) -> str:
         ph = require_phase(ledger, op["phase"])
         desc = op.get("description")
         if not _is_str(desc):
-            raise EngineError("add_criterion.description required")
+            raise EngineError("add_criterion.description required", site="pe.cli.apply_op_add_criterion")
         ac = new_criterion({"id": _next_ac_id(ph), "description": desc,
                             "verify_cmd": op.get("verify_cmd")})
         ac["added_by"] = adr_id
@@ -379,10 +379,10 @@ def _apply_op(ledger: Dict[str, Any], op: Dict[str, Any], adr_id: str) -> str:
     if name == "amend_criterion":
         ph, ac = find_criterion(ledger, op.get("id", ""))
         if ph["id"] != op.get("phase"):
-            raise EngineError(f"{op.get('id')} is not in {op.get('phase')}")
+            raise EngineError(f"{op.get('id')} is not in {op.get('phase')}", site="pe.cli.apply_op_criterion_not_in_phase")
         if "description" in op:
             if not _is_str(op["description"]):
-                raise EngineError("amend_criterion.description must be non-empty")
+                raise EngineError("amend_criterion.description must be non-empty", site="pe.cli.apply_op_amend_criterion")
             ac["description"] = op["description"]
         if "verify_cmd" in op:
             ac["verify_cmd"] = op["verify_cmd"]
@@ -400,7 +400,7 @@ def _apply_op(ledger: Dict[str, Any], op: Dict[str, Any], adr_id: str) -> str:
         for p in op.get("paths", []):
             err = validate_rel_path(p)
             if err:
-                raise EngineError(f"expand_allowed_paths {p!r}: {err}")
+                raise EngineError(f"expand_allowed_paths {p!r}: {err}", site="pe.cli.apply_op_expand")
             if p not in ph["allowed_paths"]:
                 ph["allowed_paths"].append(p)
                 added.append(p)
@@ -408,7 +408,7 @@ def _apply_op(ledger: Dict[str, Any], op: Dict[str, Any], adr_id: str) -> str:
     if name == "add_composition_check":
         ph = require_phase(ledger, op["phase"])
         if not _is_str(op.get("cmd")):
-            raise EngineError("add_composition_check.cmd required")
+            raise EngineError("add_composition_check.cmd required", site="pe.cli.apply_op_add_composition")
         ph["composition_checks"].append(op["cmd"])
         return f"{ph['id']}: +composition check"
     if name == "allow_test_changes":
@@ -416,12 +416,12 @@ def _apply_op(ledger: Dict[str, Any], op: Dict[str, Any], adr_id: str) -> str:
         for p in op.get("paths", []):
             err = validate_rel_path(p)
             if err:
-                raise EngineError(f"allow_test_changes {p!r}: {err}")
+                raise EngineError(f"allow_test_changes {p!r}: {err}", site="pe.cli.apply_op_allow_test")
             ph["test_change_allowlist"].append(p)
         return f"{ph['id']}: test changes allowed for {op.get('paths')}"
     if name == "add_baseline_command":
         if not _is_str(op.get("cmd")):
-            raise EngineError("add_baseline_command.cmd required")
+            raise EngineError("add_baseline_command.cmd required", site="pe.cli.apply_op_add_baseline")
         ledger["baseline_regression_commands"].append(op["cmd"])
         return "+baseline command"
     if name == "add_phase":
@@ -433,18 +433,18 @@ def _apply_op(ledger: Dict[str, Any], op: Dict[str, Any], adr_id: str) -> str:
         if find_phase(ledger, spec.get("id")):
             errors.append(f"phase {spec.get('id')} already exists")
         if errors:
-            raise EngineError("add_phase: " + "; ".join(errors))
+            raise EngineError("add_phase: " + "; ".join(errors), site="pe.cli.apply_op_add_phase")
         ph = new_phase(spec)
         ph["added_by"] = adr_id
         ledger["phases"].append(ph)
         dag = check_dag(ledger["phases"])
         if dag:
-            raise EngineError("add_phase: " + "; ".join(dag))
+            raise EngineError("add_phase: " + "; ".join(dag), site="pe.cli.apply_op_add_phase_2")
         return f"+{ph['id']} '{ph['title']}' blocked_by {ph['blocked_by']}"
     if name == "add_invariant":
         nums = [int(i["id"].split("-")[1]) for i in ledger["global_invariants"]]
         if not _is_str(op.get("rule")):
-            raise EngineError("add_invariant.rule required (verbatim)")
+            raise EngineError("add_invariant.rule required (verbatim)", site="pe.cli.apply_op_add_invariant")
         inv = {"id": f"INV-{max(nums, default=0) + 1:02d}", "rule": op["rule"],
                "check_cmd": op.get("check_cmd"), "retired_by": None, "added_by": adr_id}
         ledger["global_invariants"].append(inv)
@@ -452,16 +452,16 @@ def _apply_op(ledger: Dict[str, Any], op: Dict[str, Any], adr_id: str) -> str:
     if name in ("amend_invariant", "retire_invariant"):
         inv = next((i for i in ledger["global_invariants"] if i["id"] == op.get("id")), None)
         if inv is None:
-            raise EngineError(f"unknown invariant {op.get('id')}")
+            raise EngineError(f"unknown invariant {op.get('id')}", site="pe.cli.apply_op_unknown_invariant")
         if name == "retire_invariant":
             inv["retired_by"] = adr_id
             return f"{inv['id']}: retired"
         if "rule" in op:
             if not _is_str(op["rule"]):
-                raise EngineError("amend_invariant.rule must be non-empty")
+                raise EngineError("amend_invariant.rule must be non-empty", site="pe.cli.apply_op_amend_invariant")
             inv["rule"] = op["rule"]
         if "check_cmd" in op:
             inv["check_cmd"] = op["check_cmd"]
         inv["amended_by"] = adr_id
         return f"{inv['id']}: amended"
-    raise EngineError(f"unknown op {name!r}")
+    raise EngineError(f"unknown op {name!r}", site="pe.cli.apply_op_unknown")

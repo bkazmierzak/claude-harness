@@ -51,10 +51,10 @@ def _require_cli_ticket(proj: Project, subcmd: str) -> str:
         if status == "allow":
             return status
         if status == "refuse":
-            raise EngineError(_unticketed_error_msg(subcmd, reason))
+            raise EngineError(_unticketed_error_msg(subcmd, reason), site="pe.cli.unticketed_refused")
     if os.path.lexists(proj.path(core.SEALED_MARKER)):
         if not core.has_live_pending_cli_ticket(proj, subcmd):
-            raise EngineError(_unticketed_error_msg(subcmd))
+            raise EngineError(_unticketed_error_msg(subcmd), site="pe.cli.unticketed_sealed")
     return status
 
 
@@ -85,11 +85,11 @@ def load(args: argparse.Namespace, allow_tampered: bool = False) -> Tuple[Projec
         if tampered:
             raise EngineError(f"plan-ledger.json and .ledger.last-good.json are both unreadable (corrupt) "
                               f"in {proj.state_dir}; restore from a backup or remove corrupt state and "
-                              "re-run /plan-init")
-        raise EngineError(f"no plan ledger for {proj.root} (state dir {proj.state_dir}); run /plan-init")
+                              "re-run /plan-init", site="pe.cli.load_ledger_json_last")
+        raise EngineError(f"no plan ledger for {proj.root} (state dir {proj.state_dir}); run /plan-init", site="pe.cli.load_no_ledger")
     if tampered and not allow_tampered:
         raise EngineError("plan-ledger.json was modified outside ledger-cli.py. "
-                          f"{core.tamper_recovery_hint(proj)[1]}")
+                          f"{core.tamper_recovery_hint(proj)[1]}", site="pe.cli.load_ledger_json_modified")
     return proj, ledger, tampered
 
 
@@ -98,7 +98,7 @@ def fresh(proj: Project) -> Dict[str, Any]:
     ledger, tampered = core.load_ledger(proj)
     if ledger is None or tampered:
         raise EngineError("ledger missing or modified outside ledger-cli.py. "
-                          f"{core.tamper_recovery_hint(proj)[1]}")
+                          f"{core.tamper_recovery_hint(proj)[1]}", site="pe.cli.fresh_ledger_missing")
     return ledger
 
 
@@ -322,7 +322,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     try:
         spec = json.loads(raw)
     except ValueError as exc:
-        raise EngineError(f"spec is not valid JSON: {exc}")
+        raise EngineError(f"spec is not valid JSON: {exc}", site="pe.cli.init_spec_valid")
     errors = validate_spec(spec)
     if errors:
         print("Spec validation failed:\n- " + "\n- ".join(errors), file=sys.stderr)
@@ -337,11 +337,11 @@ def cmd_init(args: argparse.Namespace) -> int:
             else bool(top and top != proj.root)
         )
         if top and mismatch:
-            raise EngineError(f"walk-up root {proj.root} != git toplevel {top}; run from the repo root")
+            raise EngineError(f"walk-up root {proj.root} != git toplevel {top}; run from the repo root", site="pe.cli.init_walk_root")
     existing, _ = core.load_ledger(proj)
     if existing is not None:
         raise EngineError(f"a plan ({existing.get('plan_id')}) already exists for {proj.root}; "
-                          "run `deactivate` first")
+                          "run `deactivate` first", site="pe.cli.init_already_exists")
     _require_cli_ticket(proj, "init")
     red = []
     for cmd in spec.get("baseline_regression_commands", []):
@@ -387,22 +387,22 @@ def _abandon_auth(proj: Project, args: argparse.Namespace) -> str:
         if entry.get("source") != "ask_user_question" or not core.prompt_user_text(entry).strip():
             raise EngineError(
                 f"prompt seq {entry.get('seq')} is {entry.get('source')!r}, not a non-empty "
-                "ask_user_question answer; ask the user with AskUserQuestion before --abandon"
+                "ask_user_question answer; ask the user with AskUserQuestion before --abandon", site="pe.cli.abandon_auth_prompt_seq"
             )
         return f"prompts.jsonl#seq={entry.get('seq')} (ask_user_question)"
     if getattr(args, "adr", None):
         rec = next((a for a in core.adrs(proj) if a.get("id") == args.adr), None)
         if rec is None:
-            raise EngineError(f"unknown ADR {args.adr!r} in decisions-adr.jsonl")
+            raise EngineError(f"unknown ADR {args.adr!r} in decisions-adr.jsonl", site="pe.cli.abandon_auth_unknown_adr")
         if rec.get("verbatim_verified") is not True or "(ask_user_question" not in str(rec.get("source_ref") or ""):
             raise EngineError(
                 f"{args.adr} is not backed by a verified AskUserQuestion answer "
-                f"(source_ref={rec.get('source_ref')!r})"
+                f"(source_ref={rec.get('source_ref')!r})", site="pe.cli.abandon_auth_backed_verified"
             )
         return str(rec["id"])
     raise EngineError(
         "--abandon requires human authorization via AskUserQuestion: pass "
-        "--prompt latest|<seq> (citing an ask_user_question answer) or --adr <ADR-ID>"
+        "--prompt latest|<seq> (citing an ask_user_question answer) or --adr <ADR-ID>", site="pe.cli.abandon_auth_requires_human"
     )
 
 
@@ -419,7 +419,7 @@ def cmd_deactivate(args: argparse.Namespace) -> int:
             corrupt = True
             plan_id = "corrupt"
         else:
-            raise EngineError(f"no plan ledger for {proj.root} (state dir {proj.state_dir}); run /plan-init")
+            raise EngineError(f"no plan ledger for {proj.root} (state dir {proj.state_dir}); run /plan-init", site="pe.cli.deactivate_no_ledger")
     else:
         if _host_hmac_tampered(proj, sec):
             tampered = True
@@ -451,12 +451,12 @@ def cmd_deactivate(args: argparse.Namespace) -> int:
         )
         raise EngineError(
             f"{why}; pass --abandon --reason '…' with --prompt latest|<seq> or --adr <ADR-ID> "
-            "backed by AskUserQuestion to archive anyway"
+            "backed by AskUserQuestion to archive anyway", site="pe.cli.deactivate_pass_abandon"
         )
     auth_ref = None
     if args.abandon:
         if not args.reason or not args.reason.strip():
-            raise EngineError("--abandon requires --reason")
+            raise EngineError("--abandon requires --reason", site="pe.cli.deactivate_abandon_requires")
         auth_ref = _abandon_auth(proj, args)
     stamp = core.now_iso().replace(":", "").replace("-", "")
     archive = os.path.join(proj.state_dir, "archive", f"{plan_id}-{stamp}")
@@ -488,22 +488,22 @@ def _prompt_entry(proj: Project, ref: str) -> Dict[str, Any]:
     Task notifications and subagent hand-backs are captured too, but are never user input."""
     entries = core.read_jsonl(proj.path(core.PROMPTS_LOG))
     if not entries:
-        raise EngineError("no captured prompts yet (prompts.jsonl is empty)")
+        raise EngineError("no captured prompts yet (prompts.jsonl is empty)", site="pe.cli.prompt_entry_no_captured_prompts")
     if ref == "latest":
         latest = next((e for e in reversed(entries) if core.is_user_authored(e)), None)
         if latest is None:
             raise EngineError("no user-authored prompt captured yet (prompts.jsonl holds only task "
-                              "notifications / subagent hand-backs)")
+                              "notifications / subagent hand-backs)", site="pe.cli.prompt_entry_no_user")
         return latest
     matches = [e for e in entries if str(e.get("seq")) == ref]
     if not matches:
-        raise EngineError(f"no captured prompt with seq {ref}")
+        raise EngineError(f"no captured prompt with seq {ref}", site="pe.cli.prompt_entry_no_captured_seq")
     user = [e for e in matches if core.is_user_authored(e)]
     if not user:
         kind = core.classify_prompt(matches[0].get("text") or "")[0] \
             if matches[0].get("source") == "user_prompt" else matches[0].get("source")
         raise EngineError(f"prompt seq {ref} is a {kind} record, not user-authored input; "
-                          "quote the user's own prompt or answer instead")
+                          "quote the user's own prompt or answer instead", site="pe.cli.prompt_entry_seq_record")
     return user[-1]
 
 
@@ -769,7 +769,7 @@ def cmd_log_adr(args: argparse.Namespace) -> int:
     elif args.excerpt_stdin:
         verbatim = sys.stdin.read().strip()
         if not verbatim:
-            raise EngineError("empty excerpt on stdin")
+            raise EngineError("empty excerpt on stdin", site="pe.cli.log_adr_empty_excerpt")
         recent = [e for e in core.read_jsonl(proj.path(core.PROMPTS_LOG)) if core.is_user_authored(e)][-20:]
         match = next((e for e in reversed(recent) if verbatim in core.prompt_user_text(e)), None)
         if match:
@@ -782,9 +782,9 @@ def cmd_log_adr(args: argparse.Namespace) -> int:
             raise EngineError("excerpt is not a verbatim substring of the user-authored text of the last 20 "
                               "user prompts/answers (task notifications and subagent hand-backs do not count; "
                               "for AskUserQuestion only the answers count); quote the user exactly, or pass "
-                              "--unverified-verbatim --source '<where>'")
+                              "--unverified-verbatim --source '<where>'", site="pe.cli.log_adr_excerpt_verbatim")
     else:
-        raise EngineError("pass --prompt latest|<seq> or --excerpt-stdin")
+        raise EngineError("pass --prompt latest|<seq> or --excerpt-stdin", site="pe.cli.log_adr_pass_prompt")
     ops: List[Dict[str, Any]] = []
     if args.patch:
         if args.patch == "-":
@@ -823,7 +823,7 @@ def cmd_log_adr(args: argparse.Namespace) -> int:
                 raise EngineError(
                     f"weakening ADR patch ops {weak} rejected ({reason}): requires a verified non-empty "
                     "AskUserQuestion answer from prompts.jsonl (pass --prompt <seq|latest> or "
-                    "--excerpt-stdin matching an ask_user_question record)"
+                    "--excerpt-stdin matching an ask_user_question record)", site="pe.cli.log_adr_weakening_patch_ops_rejected"
                 )
     affected = [a for a in (args.affected or "").split(",") if a]
     with Lock(proj.state_dir):
@@ -831,7 +831,7 @@ def cmd_log_adr(args: argparse.Namespace) -> int:
         if weak and not has_auq and prompt_seq <= int(current.get("init_prompt_seq") or 0):
             raise EngineError(
                 f"weakening ADR patch ops {weak} require a post-init prompt or verified non-empty "
-                "AskUserQuestion answer from prompts.jsonl"
+                "AskUserQuestion answer from prompts.jsonl", site="pe.cli.log_adr_weakening_patch_ops_require"
             )
         adr_id = core.next_adr_id(proj)
         new, changes = apply_patch(current, ops, args.trigger, args.disposition, adr_id)
@@ -873,9 +873,9 @@ def cmd_mark_criterion(args: argparse.Namespace) -> int:
     proj, ledger, _ = load(args)
     phase, ac = find_criterion(ledger, args.criterion)
     if ac.get("retired_by"):
-        raise EngineError(f"{ac['id']} was retired by {ac['retired_by']}")
+        raise EngineError(f"{ac['id']} was retired by {ac['retired_by']}", site="pe.cli.mark_criterion_retired")
     if phase.get("status") == "completed":
-        raise EngineError(f"{phase['id']} is already completed")
+        raise EngineError(f"{phase['id']} is already completed", site="pe.cli.mark_criterion_already_completed")
     ran_cmd = ac.get("verify_cmd")
     ran_desc = ac.get("description")
     if ran_cmd:
@@ -884,20 +884,20 @@ def cmd_mark_criterion(args: argparse.Namespace) -> int:
         evidence = None
     else:
         if not args.evidence:
-            raise EngineError(f"{ac['id']} has no verify_cmd (manual); pass --evidence '<what proves it>'")
+            raise EngineError(f"{ac['id']} has no verify_cmd (manual); pass --evidence '<what proves it>'", site="pe.cli.mark_criterion_no_verify")
         res, passes, evidence = None, True, args.evidence
     with Lock(proj.state_dir):
         current = fresh(proj)
         cur_phase, target = find_criterion(current, args.criterion)
         if target.get("retired_by"):
-            raise EngineError(f"{target['id']} was retired by {target['retired_by']} while running")
+            raise EngineError(f"{target['id']} was retired by {target['retired_by']} while running", site="pe.cli.mark_criterion_retired_running")
         if cur_phase.get("status") == "completed":
-            raise EngineError(f"{cur_phase['id']} was completed while running mark-criterion")
+            raise EngineError(f"{cur_phase['id']} was completed while running mark-criterion", site="pe.cli.mark_criterion_completed_running")
         if target.get("verify_cmd") != ran_cmd:
             raise EngineError(f"{target['id']} verify_cmd changed while running ({ran_cmd!r} -> "
-                              f"{target.get('verify_cmd')!r}); re-run mark-criterion")
+                              f"{target.get('verify_cmd')!r}); re-run mark-criterion", site="pe.cli.mark_criterion_verify_cmd")
         if ran_cmd is None and target.get("description") != ran_desc:
-            raise EngineError(f"{target['id']} description changed while running; re-run mark-criterion")
+            raise EngineError(f"{target['id']} description changed while running; re-run mark-criterion", site="pe.cli.mark_criterion_description_changed")
         target["passes"] = passes
         if evidence:
             target["evidence"] = evidence
@@ -916,20 +916,20 @@ def cmd_record_verdict(args: argparse.Namespace) -> int:
     try:
         data = json.load(sys.stdin)
     except ValueError as exc:
-        raise EngineError(f"verdict must be JSON on stdin: {exc}")
+        raise EngineError(f"verdict must be JSON on stdin: {exc}", site="pe.cli.record_verdict_json_stdin")
     pid = data.get("phase_id")
     phase = require_phase(ledger, pid)
     verdict = data.get("verdict")
     disc = data.get("discrepancy_type")
     cex = data.get("counterexamples") or []
     if verdict not in ("PASS", "FAIL"):
-        raise EngineError("verdict must be PASS or FAIL")
+        raise EngineError("verdict must be PASS or FAIL", site="pe.cli.record_verdict_pass_fail")
     if disc not in DISCREPANCIES:
-        raise EngineError(f"discrepancy_type must be one of {DISCREPANCIES}")
+        raise EngineError(f"discrepancy_type must be one of {DISCREPANCIES}", site="pe.cli.record_verdict_discrepancy_type")
     if verdict == "PASS" and (disc != "NONE" or cex):
-        raise EngineError("PASS requires discrepancy_type NONE and no counterexamples")
+        raise EngineError("PASS requires discrepancy_type NONE and no counterexamples", site="pe.cli.record_verdict_pass_requires")
     if verdict == "FAIL" and (disc == "NONE" or not cex):
-        raise EngineError("FAIL requires a discrepancy_type and at least one reproducible counterexample")
+        raise EngineError("FAIL requires a discrepancy_type and at least one reproducible counterexample", site="pe.cli.record_verdict_fail_requires")
     fp = gate.fingerprint(proj, phase.get("allowed_paths"))
     head = gitops.head(proj.root) if proj.is_git else "NO_GIT"
     rec = core.log(proj, "verifier_verdict", phase_id=pid, verdict=verdict, discrepancy_type=disc,
@@ -951,16 +951,16 @@ def _commit_checkpoint(proj: Project, ledger: Dict[str, Any], phase: Dict[str, A
     st = gitops.status(proj.root, True)
     if st["dirty"]:
         if ledger.get("checkpoint_policy", "auto_commit") != "auto_commit":
-            raise EngineError(f"working tree is dirty {st['dirty'][:10]}; commit the checkpoint first")
+            raise EngineError(f"working tree is dirty {st['dirty'][:10]}; commit the checkpoint first", site="pe.cli.commit_checkpoint_working_tree")
         add = gitops.git(proj.root, "add", "-A", "--", ".", *gitops.engine_excludes(proj.root))
         if add.returncode != 0:
-            raise EngineError("git add failed: " + add.stderr.strip()[:800])
+            raise EngineError("git add failed: " + add.stderr.strip()[:800], site="pe.cli.commit_checkpoint_git_add")
         msg = (f"plan({ledger['plan_id']}): {phase['id']} {phase['title']}\n\n"
                f"Plan-Phase: {ledger['plan_id']}/{phase['id']}\nVerified-Tree: {fp}")
         commit = gitops.git(proj.root, "commit", "-q", "-m", msg, timeout=600)
         if commit.returncode != 0:
             raise EngineError("checkpoint commit failed (fix the hook failure; never use --no-verify):\n"
-                              + (commit.stdout + commit.stderr).strip()[-1500:])
+                              + (commit.stdout + commit.stderr).strip()[-1500:], site="pe.cli.commit_checkpoint_failed_fix")
     after = gitops.status(proj.root, True)
     if after["dirty"] or gate.fingerprint(proj, allowed) != fp:
         _undo_rewritten_checkpoint(proj, ledger, phase, head0, verified, after)
@@ -995,7 +995,7 @@ def _undo_rewritten_checkpoint(proj: Project, ledger: Dict[str, Any], phase: Dic
                 f"is still awaiting_verification.\nRecovery: review the rewrite, re-run "
                 f"plan-engine:phase-verifier (phase ID only) on the rewritten tree, then run {again} "
                 "again. A hook that rewrites files on every run must be made idempotent, or the "
-                "checkpoint can never complete. Never bypass the hooks.")
+                "checkpoint can never complete. Never bypass the hooks.", site="pe.cli.undo_rewritten_checkpoint_git_hook")
         why = f"`git reset --soft {head0[:12]}` failed: {reset.stderr.strip()[:300]}"
     elif head1 == head0:
         why = "no checkpoint commit was created"
@@ -1008,13 +1008,13 @@ def _undo_rewritten_checkpoint(proj: Project, ledger: Dict[str, Any], phase: Dic
         f"`git status`; if a commit carrying '{trailer}' sits on top of {str(head0)[:12]}, undo "
         f"it with `git reset --soft {str(head0)[:12]}` (keeps your files). Then re-run "
         f"plan-engine:phase-verifier on the current tree and run {again} again. Make any rewriting "
-        "hook idempotent; never bypass the hooks.")
+        "hook idempotent; never bypass the hooks.", site="pe.cli.undo_rewritten_checkpoint_working_tree")
 
 
 def cmd_transition(args: argparse.Namespace) -> int:
     _require_cli_ticket(Project(args.cwd), "transition-phase")
     if getattr(args, "allow_in_scope_dirty", False) and args.status != "in_progress":
-        raise EngineError("--allow-in-scope-dirty may only be used with --status in_progress")
+        raise EngineError("--allow-in-scope-dirty may only be used with --status in_progress", site="pe.cli.transition_allow_dirty")
     proj, ledger, tampered = load(args)
     phase = require_phase(ledger, args.phase)
     target = args.status
@@ -1024,10 +1024,10 @@ def cmd_transition(args: argparse.Namespace) -> int:
     fp = None
     if target == "completed":
         if phase.get("status") != "awaiting_verification":
-            raise EngineError(f"{pid} must be awaiting_verification (is {phase.get('status')})")
+            raise EngineError(f"{pid} must be awaiting_verification (is {phase.get('status')})", site="pe.cli.transition_awaiting_verification")
         lock_msg = core.lockout_reason(proj)
         if lock_msg:
-            raise EngineError(lock_msg)
+            raise EngineError(lock_msg, site="pe.cli.transition_lockout")
         pre_digest = core.ledger_digest(ledger)
         fp = gate.fingerprint(proj, phase.get("allowed_paths"))
         if not gate.cached_pass(proj, pid, fp, pre_digest):
@@ -1051,18 +1051,18 @@ def cmd_transition(args: argparse.Namespace) -> int:
         adopted_dirty: Optional[List[str]] = None
         if target == "in_progress":
             if status == "completed":
-                raise EngineError(f"{pid} is already completed")
+                raise EngineError(f"{pid} is already completed", site="pe.cli.transition_already_completed")
             missing = deps_done(ledger, phase)
             if missing:
-                raise EngineError(f"{pid} is blocked_by unfinished {missing}")
+                raise EngineError(f"{pid} is blocked_by unfinished {missing}", site="pe.cli.transition_unfinished")
             act = find_phase(ledger, ledger.get("active_phase_id"))
             if act and act["id"] != pid and act.get("status") in ("in_progress", "awaiting_verification"):
-                raise EngineError(f"{act['id']} is {act['status']}; complete or block it first")
+                raise EngineError(f"{act['id']} is {act['status']}; complete or block it first", site="pe.cli.transition_complete_block")
             if not phase.get("base_commit") and not phase.get("started_at"):
                 if proj.is_git:
                     st = gitops.status(proj.root, True)
                     if st.get("error"):
-                        raise EngineError(f"cannot inspect git working tree: {st['error']}")
+                        raise EngineError(f"cannot inspect git working tree: {st['error']}", site="pe.cli.transition_inspect_git")
                     if st["dirty"]:
                         from . import guards
 
@@ -1073,7 +1073,7 @@ def cmd_transition(args: argparse.Namespace) -> int:
                             raise EngineError(
                                 f"working tree has dirty paths outside {pid} allowed_paths {allowed} "
                                 f"({out_of_scope[:10]}); ask the user to commit or stash unrelated work "
-                                "(never running ledger-cli.py themselves)"
+                                "(never running ledger-cli.py themselves)", site="pe.cli.transition_dirty_out_of_scope"
                             )
                         if not args.allow_in_scope_dirty:
                             raise EngineError(
@@ -1081,11 +1081,11 @@ def cmd_transition(args: argparse.Namespace) -> int:
                                 f"{pid} allowed_paths {allowed}; confirm with the user that this uncommitted "
                                 f"work belongs to {pid}, then re-run `{core.cli_cmd()} transition-phase {pid} "
                                 "--status in_progress --allow-in-scope-dirty` (otherwise ask the user to "
-                                "commit or stash it)"
+                                "commit or stash it)", site="pe.cli.transition_dirty_in_scope"
                             )
                         adopted_dirty = sorted(in_scope)
                     if not st["head"]:
-                        raise EngineError("repository has no commits; make an initial commit first")
+                        raise EngineError("repository has no commits; make an initial commit first", site="pe.cli.transition_repository_no")
                     phase["base_commit"] = st["head"]
                     if adopted_dirty is not None:
                         phase["adopted_dirty"] = adopted_dirty
@@ -1094,21 +1094,21 @@ def cmd_transition(args: argparse.Namespace) -> int:
             ledger["active_phase_id"] = pid
         elif target == "awaiting_verification":
             if status != "in_progress":
-                raise EngineError(f"{pid} must be in_progress (is {status})")
+                raise EngineError(f"{pid} must be in_progress (is {status})", site="pe.cli.transition_progress")
             open_ids = [a["id"] for a in unpassed(phase)]
             if open_ids:
-                raise EngineError(f"{pid} still has unpassed criteria {open_ids}")
+                raise EngineError(f"{pid} still has unpassed criteria {open_ids}", site="pe.cli.transition_still_unpassed")
             phase["status"] = "awaiting_verification"
         elif target == "completed":
             if status != "awaiting_verification":
-                raise EngineError(f"{pid} must be awaiting_verification (is {status})")
+                raise EngineError(f"{pid} must be awaiting_verification (is {status})", site="pe.cli.transition_awaiting_verification_2")
             open_ids = [a["id"] for a in unpassed(phase)]
             if open_ids:
-                raise EngineError(f"{pid} cannot complete: unpassed criteria {open_ids}")
+                raise EngineError(f"{pid} cannot complete: unpassed criteria {open_ids}", site="pe.cli.transition_complete_unpassed")
             if core.ledger_digest(ledger) != pre_digest:
-                raise EngineError(f"ledger changed while completing {pid}; re-verify and retry")
+                raise EngineError(f"ledger changed while completing {pid}; re-verify and retry", site="pe.cli.transition_ledger_changed")
             if gate.fingerprint(proj, phase.get("allowed_paths")) != fp:
-                raise EngineError(f"working tree changed while completing {pid}; re-verify and retry")
+                raise EngineError(f"working tree changed while completing {pid}; re-verify and retry", site="pe.cli.transition_working_tree")
             checkpoint = _commit_checkpoint(proj, ledger, phase, fp) if proj.is_git else "NO_GIT"
             phase["status"] = "completed"
             phase["checkpoint_commit"] = checkpoint
@@ -1117,9 +1117,9 @@ def cmd_transition(args: argparse.Namespace) -> int:
             ledger["active_phase_id"] = nxt["id"] if nxt else None
         elif target == "blocked":
             if status == "completed":
-                raise EngineError(f"{pid} is already completed (completed phases are terminal)")
+                raise EngineError(f"{pid} is already completed (completed phases are terminal)", site="pe.cli.transition_already_completed_phases")
             if not args.reason:
-                raise EngineError("--status blocked requires --reason")
+                raise EngineError("--status blocked requires --reason", site="pe.cli.transition_status_requires")
             phase["status"] = "blocked"
             phase["blocked_reason"] = args.reason
         _save_ledger_checked(proj, ledger, "transition-phase")
@@ -1146,11 +1146,11 @@ def cmd_ack(args: argparse.Namespace) -> int:
         print("No re-anchor pending.")
         return 0
     if not os.path.exists(proj.path(core.CHECKPOINT)):
-        raise EngineError(f"{proj.path(core.CHECKPOINT)} is missing; run `status` to regenerate it")
+        raise EngineError(f"{proj.path(core.CHECKPOINT)} is missing; run `status` to regenerate it", site="pe.cli.ack_missing_run")
     mismatch = f"token mismatch: read {proj.path(core.CHECKPOINT)} and pass its REANCHOR-TOKEN"
     expected = core.checkpoint_reanchor_token(proj, state)
     if not expected or not args.token or args.token != expected:
-        raise EngineError(mismatch)
+        raise EngineError(mismatch, site="pe.cli.ack_token_mismatch")
     # Every write/delete of the marker happens under the state lock (PostCompact, log-adr), so
     # re-read it under the lock: a newer marker written since the read above must survive.
     with Lock(proj.state_dir):
@@ -1160,7 +1160,7 @@ def cmd_ack(args: argparse.Namespace) -> int:
             return 0
         expected = core.checkpoint_reanchor_token(proj, state)
         if not expected or args.token != expected:
-            raise EngineError(mismatch)
+            raise EngineError(mismatch, site="pe.cli.ack_token_mismatch_locked")
         core.remove(proj.path(core.NEEDS_REANCHOR))
         core.log(proj, "reanchored", phase_id=state.get("phase"), reason=state.get("reason"))
     render.write_checkpoint(proj, ledger, tampered)
@@ -1186,7 +1186,7 @@ def cmd_log_event(args: argparse.Namespace) -> int:
     proj, ledger, _ = load(args, allow_tampered=True)
     text = args.text if args.text is not None else sys.stdin.read()
     if not text.strip():
-        raise EngineError("empty event text")
+        raise EngineError("empty event text", site="pe.cli.log_event_empty_text")
     core.log(proj, args.type, phase_id=args.phase or ledger.get("active_phase_id"), text=text.strip()[:8000])
     print(f"logged {args.type}")
     return 0
@@ -1245,7 +1245,7 @@ def cmd_restore(args: argparse.Namespace) -> int:
     proj = Project(args.cwd)
     layer_a_status = _require_cli_ticket(proj, "restore-ledger")
     if layer_a_status != "unreadable" and not core.can_restore_trusted(proj):
-        raise EngineError(core.tamper_recovery_hint(proj)[1])
+        raise EngineError(core.tamper_recovery_hint(proj)[1], site="pe.cli.restore_unavailable")
     with Lock(proj.state_dir):
         ledger = core.restore_last_sealed(proj)
         core.log(proj, "ledger_restored")
