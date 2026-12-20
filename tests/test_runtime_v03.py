@@ -310,6 +310,13 @@ class TestCanonicalHarnessState(unittest.TestCase):
             check_dropped(lambda c: c["sandbox"].__setitem__("enabled", False))
             # Control 1b: allowUnsandboxedCommands
             check_dropped(lambda c: c["sandbox"].__setitem__("allowUnsandboxedCommands", True))
+            # Control 1b with the escape ask rule but no hardening-record opt-in is still dropped (Q83)
+            check_dropped(
+                lambda c: (
+                    c["sandbox"].__setitem__("allowUnsandboxedCommands", True),
+                    c["permissions"]["ask"].append("Bash(dangerouslyDisableSandbox:true)"),
+                )
+            )
             # Control 2: verify-state in denyRead
             check_dropped(lambda c: c["sandbox"]["filesystem"].__setitem__("denyRead", []))
             # Control 3: verify-state in denyWrite

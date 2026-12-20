@@ -22,6 +22,14 @@ claude plugin disable plan-engine@claude-harness
 
 Host hardening (`claude-harness harden`) applies the shared `sandbox.*`, `permissions.deny`, `permissions.ask`, and `CLAUDE_CODE_ENABLE_TODO_TOOLS="1"` profile independently of which subset of harness plugins is currently enabled.
 
+The profile limits `sandbox.excludedCommands` to `gh pr view *`, `gh pr checks *`, `gh run view *`, `gh run list *` and `gh pr create *`. Other `gh` commands (such as `gh pr merge`) and `git push` run inside the sandbox and keep their `permissions.ask` rules. By default `sandbox.allowUnsandboxedCommands` is `false`. To let Claude ask to run a command outside the sandbox, pass `--allow-sandbox-escape` (macOS, Linux, WSL2):
+
+```bash
+claude-harness harden --allow-sandbox-escape
+```
+
+This sets `allowUnsandboxedCommands: true` and adds the ask rule `Bash(dangerouslyDisableSandbox:true)`, so each escape prompts, also in auto mode. The flag is not sticky: pass it on every `harden` run (including the one in a `--base` wrapper script) or the escape is turned off, with a warning.
+
 ---
 
 ## 2. Thin Private Overlay Pattern (`--base <settings.base.json>`)
@@ -39,7 +47,7 @@ set -euo pipefail
 REPO="$(cd "$(dirname "$0")" && pwd)"
 
 if ! command -v claude-harness >/dev/null 2>&1; then
-  curl -fsSL https://raw.githubusercontent.com/bkazmierzak/claude-harness/v0.3.2/install.sh | bash
+  curl -fsSL https://raw.githubusercontent.com/bkazmierzak/claude-harness/v0.3.3/install.sh | bash
 fi
 
 claude-harness harden --base "$REPO/settings.base.json" "$@"

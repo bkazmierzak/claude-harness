@@ -48,8 +48,11 @@
     "failIfUnavailable": false,
     "allowUnsandboxedCommands": false,
     "excludedCommands": [
-      "gh *",
-      "git push *"
+      "gh pr view *",
+      "gh pr checks *",
+      "gh run view *",
+      "gh run list *",
+      "gh pr create *"
     ],
     "filesystem": {
       "denyRead": [

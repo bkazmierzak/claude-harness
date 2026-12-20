@@ -112,6 +112,38 @@ class TestHardeningProfile(unittest.TestCase):
         self.assertIs(win_profile["sandbox"]["enabled"], True)
         self.assertIs(win_profile["sandbox"]["allowUnsandboxedCommands"], False)
 
+    def test_default_profile_is_strict_with_narrow_gh_exclusions(self) -> None:
+        # Q61 + Q86: only read-only gh calls and gh pr create leave the sandbox; git push stays in it.
+        profile = json.loads(HARDENING_PROFILE_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(
+            profile["sandbox"]["excludedCommands"],
+            ["gh pr view *", "gh pr checks *", "gh run view *", "gh run list *", "gh pr create *"],
+        )
+        self.assertEqual(profile["permissions"]["ask"], ["Bash(git push *)", "Bash(gh *)"])
+        self.assertIs(profile["sandbox"]["allowUnsandboxedCommands"], False)
+        self.assertNotIn("Bash(dangerouslyDisableSandbox:true)", profile["permissions"]["ask"])
+
+        harden_mod = _import_harden()
+        for plat in ("linux", "darwin", "win32"):
+            with self.subTest(platform_name=plat):
+                built = harden_mod.build_hardening_profile(str(REPO_ROOT), platform_name=plat)
+                self.assertIs(built["sandbox"]["allowUnsandboxedCommands"], False)
+                self.assertEqual(built["permissions"]["ask"], ["Bash(git push *)", "Bash(gh *)"])
+                self.assertEqual(built["sandbox"]["excludedCommands"], profile["sandbox"]["excludedCommands"])
+
+    def test_build_hardening_profile_with_sandbox_escape_sets_both_settings(self) -> None:
+        harden_mod = _import_harden()
+        built = harden_mod.build_hardening_profile(str(REPO_ROOT), allow_sandbox_escape=True)
+        self.assertIs(built["sandbox"]["allowUnsandboxedCommands"], True)
+        self.assertEqual(
+            built["permissions"]["ask"],
+            ["Bash(git push *)", "Bash(gh *)", "Bash(dangerouslyDisableSandbox:true)"],
+        )
+        self.assertEqual(harden_mod.SANDBOX_ESCAPE_ASK_RULE, "Bash(dangerouslyDisableSandbox:true)")
+        # The canonical file on disk is untouched by the opt-in build.
+        on_disk = json.loads(HARDENING_PROFILE_PATH.read_text(encoding="utf-8"))
+        self.assertIs(on_disk["sandbox"]["allowUnsandboxedCommands"], False)
+
 
 class TestHardenEngine(unittest.TestCase):
     def setUp(self) -> None:
@@ -748,6 +780,161 @@ class TestHardenEngine(unittest.TestCase):
 
     def _win_opt(self) -> tuple[str, ...]:
         return ("--allow-uncontained-windows",) if sys.platform == "win32" else ()
+
+    def _read_live_and_record(self) -> tuple[dict, dict]:
+        live = json.loads((self.claude_dir / "settings.json").read_text(encoding="utf-8"))
+        record = json.loads((self.claude_dir / ".claude-harness-hardening.json").read_text(encoding="utf-8"))
+        return live, record
+
+    @unittest.skipIf(sys.platform == "win32", "sandbox escape is refused on native Windows")
+    def test_allow_sandbox_escape_sets_settings_and_record_and_plain_rerun_turns_it_off(self) -> None:
+        hs = _import_runtime_state()
+        rule = "Bash(dangerouslyDisableSandbox:true)"
+        self.claude_dir.mkdir(parents=True)
+        user_settings = {"permissions": {"ask": ["Bash(rm *)"]}, "theme": "dark"}
+        (self.claude_dir / "settings.json").write_text(json.dumps(user_settings), encoding="utf-8")
+
+        res = self._run_cli("harden", "--allow-sandbox-escape", "--json")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        payload = json.loads(res.stdout)
+        self.assertEqual(payload["hardening_state"], "hardened")
+        self.assertEqual(payload["warnings"], [])
+        live, record = self._read_live_and_record()
+        self.assertIs(live["sandbox"]["allowUnsandboxedCommands"], True)
+        self.assertIn(rule, live["permissions"]["ask"])
+        self.assertIn("Bash(rm *)", live["permissions"]["ask"])
+        self.assertIs(record.get("sandbox_escape"), True)
+        self.assertEqual(hs.is_host_hardened(self.claude_dir), (True, []))
+        self.assertTrue((self.claude_dir / "verify-state" / "hmac.key").is_file())
+
+        # check compares against the escape profile the record opted into
+        chk = self._run_cli("check", "--json")
+        self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+        self.assertEqual(json.loads(chk.stdout)["status"], "clean")
+
+        # Re-running with the flag is a no-op and keeps the escape on without a warning
+        again = self._run_cli("harden", "--allow-sandbox-escape", "--json")
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertEqual(json.loads(again.stdout)["warnings"], [])
+        self.assertIs(self._read_live_and_record()[1].get("sandbox_escape"), True)
+
+        # A dry-run without the flag warns but writes nothing
+        before = (self.claude_dir / "settings.json").read_bytes()
+        dry = self._run_cli("harden", "--dry-run", "--json")
+        self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
+        dry_warnings = json.loads(dry.stdout)["warnings"]
+        self.assertEqual(len(dry_warnings), 1)
+        self.assertIn("sandbox escape turned off", dry_warnings[0])
+        self.assertEqual((self.claude_dir / "settings.json").read_bytes(), before)
+
+        # Q84: a plain re-run (no flag) turns the escape off and says so
+        plain = self._run_cli("harden", "--json")
+        self.assertEqual(plain.returncode, 0, plain.stdout + plain.stderr)
+        plain_payload = json.loads(plain.stdout)
+        self.assertEqual(plain_payload["hardening_state"], "hardened")
+        self.assertEqual(len(plain_payload["warnings"]), 1)
+        self.assertIn("sandbox escape turned off", plain_payload["warnings"][0])
+        self.assertIn("--allow-sandbox-escape", plain_payload["warnings"][0])
+        live, record = self._read_live_and_record()
+        self.assertIs(live["sandbox"]["allowUnsandboxedCommands"], False)
+        self.assertNotIn(rule, live["permissions"]["ask"])
+        self.assertIn("Bash(rm *)", live["permissions"]["ask"])
+        self.assertNotIn("sandbox_escape", record)
+        self.assertEqual(hs.is_host_hardened(self.claude_dir), (True, []))
+
+        # Human output carries the same warning
+        self.assertEqual(self._run_cli("harden", "--allow-sandbox-escape").returncode, 0)
+        human = self._run_cli("harden")
+        self.assertEqual(human.returncode, 0, human.stdout + human.stderr)
+        self.assertIn("warning: sandbox escape turned off", human.stdout)
+
+        # A later plain run has nothing to turn off: no warning, check clean
+        quiet = self._run_cli("harden", "--json")
+        self.assertEqual(json.loads(quiet.stdout)["warnings"], [])
+        chk2 = self._run_cli("check", "--json")
+        self.assertEqual(chk2.returncode, 0, chk2.stdout + chk2.stderr)
+
+        # unharden removes the escape settings along with the rest of the owned layer
+        self.assertEqual(self._run_cli("harden", "--allow-sandbox-escape").returncode, 0)
+        unh = self._run_cli("unharden", "--json")
+        self.assertEqual(unh.returncode, 0, unh.stdout + unh.stderr)
+        after = json.loads((self.claude_dir / "settings.json").read_text(encoding="utf-8"))
+        self.assertNotIn("sandbox", after)
+        self.assertEqual(after["permissions"]["ask"], ["Bash(rm *)"])
+
+    @unittest.skipIf(sys.platform == "win32", "sandbox escape is refused on native Windows")
+    def test_escape_on_host_with_removed_ask_rule_is_degraded(self) -> None:
+        hs = _import_runtime_state()
+        self.assertEqual(self._run_cli("harden", "--allow-sandbox-escape").returncode, 0)
+        live, _ = self._read_live_and_record()
+        live["permissions"]["ask"].remove("Bash(dangerouslyDisableSandbox:true)")
+        (self.claude_dir / "settings.json").write_text(json.dumps(live, indent=2), encoding="utf-8")
+        self.assertEqual(
+            hs.host_hardening_status(self.claude_dir),
+            ("degraded_drift", ["sandbox.allowUnsandboxedCommands=false"]),
+        )
+        res = self._run_cli("harden", "--allow-sandbox-escape")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("--rotate-key", res.stderr)
+
+    def test_allow_sandbox_escape_refused_on_native_windows(self) -> None:
+        harden_mod = _import_harden()
+        parser = harden_mod.build_parser()
+        with mock.patch.object(sys, "platform", "win32"):
+            for extra in (["--allow-uncontained-windows"], [], ["--allow-uncontained-windows", "--dry-run"]):
+                with self.subTest(extra=extra):
+                    args = parser.parse_args(
+                        [
+                            "harden",
+                            "--allow-sandbox-escape",
+                            *extra,
+                            "--claude-dir",
+                            str(self.claude_dir),
+                            "--harness-dir",
+                            str(REPO_ROOT),
+                        ]
+                    )
+                    with self.assertRaises(harden_mod.UsageError) as ctx:
+                        harden_mod.cmd_harden(args)
+                    self.assertIn("--allow-sandbox-escape", str(ctx.exception))
+                    self.assertIn("native Windows", str(ctx.exception))
+                    self.assertFalse((self.claude_dir / "settings.json").exists())
+                    self.assertFalse((self.claude_dir / ".claude-harness-hardening.json").exists())
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX profile upgrade path")
+    def test_reharden_replaces_old_broad_gh_exclusions(self) -> None:
+        # A host hardened by 0.3.2 (excludedCommands ["gh *", "git push *"]) loses both on re-harden.
+        old_harness = self.tmp / "old-harness"
+        shutil.copytree(REPO_ROOT / "core", old_harness / "core")
+        shutil.copy2(REPO_ROOT / "VERSION", old_harness / "VERSION")
+        old_profile_path = old_harness / "core" / "hardening-profile.json"
+        old_profile = json.loads(old_profile_path.read_text(encoding="utf-8"))
+        old_profile["sandbox"]["excludedCommands"] = ["gh *", "git push *"]
+        old_profile_path.write_text(json.dumps(old_profile, indent=2), encoding="utf-8")
+        env = dict(os.environ, HOME=str(self.home), USERPROFILE=str(self.home), CLAUDE_DIR=str(self.claude_dir))
+        env.pop("CLAUDE_CONFIG_DIR", None)
+        old_res = subprocess.run(
+            [sys.executable, str(HARDEN_PY), "harden", "--claude-dir", str(self.claude_dir), "--harness-dir", str(old_harness)],
+            cwd=str(REPO_ROOT),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(old_res.returncode, 0, old_res.stdout + old_res.stderr)
+        live, _ = self._read_live_and_record()
+        self.assertEqual(live["sandbox"]["excludedCommands"], ["gh *", "git push *"])
+
+        res = self._run_cli("harden", "--json")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        live, _ = self._read_live_and_record()
+        self.assertEqual(
+            live["sandbox"]["excludedCommands"],
+            ["gh pr view *", "gh pr checks *", "gh run view *", "gh run list *", "gh pr create *"],
+        )
+        self.assertIn("Bash(git push *)", live["permissions"]["ask"])
+        self.assertIn("Bash(gh *)", live["permissions"]["ask"])
 
     def test_harden_interrupted_on_hardening_metadata_write_recovers_and_unharden_works(self) -> None:
         # Subtest A: fresh harden crashes writing .claude-harness-hardening.json after settings.json succeeds

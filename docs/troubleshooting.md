@@ -146,6 +146,22 @@ claude-harness harden --reseal-plans
 
 ---
 
+## 8a. `gh` or `git push` Fails Inside the Sandbox
+
+**Symptom:** `gh pr merge`, other `gh` write commands, or `git push` can fail with an authentication or permission error, while `gh pr view`, `gh pr checks`, `gh run view`, `gh run list` and `gh pr create` work.
+
+**Why:** `sandbox.excludedCommands` only lets those five `gh` commands run outside the sandbox. Everything else runs sandboxed, where `~/.config/gh` and `~/.ssh` are hidden. The default profile sets `sandbox.allowUnsandboxedCommands: false`, so Claude cannot retry outside the sandbox.
+
+**Fix:** run the command yourself, or turn on the opt-in escape so Claude can ask each time (macOS, Linux, WSL2; refused on native Windows):
+
+```bash
+claude-harness harden --allow-sandbox-escape
+```
+
+Each `dangerouslyDisableSandbox` command then prompts, also in auto mode. A later `claude-harness harden` without the flag turns the escape off and prints `warning: sandbox escape turned off`; pass the flag again to keep it. If the `Bash(dangerouslyDisableSandbox:true)` ask rule is removed from `settings.json` while `allowUnsandboxedCommands` is `true`, the host counts as drifted (`sandbox.allowUnsandboxedCommands=false` missing); see section 7.
+
+---
+
 ## 9. `verify_on_stop.py` Fails Closed (`ContainmentUnavailable`)
 
 **Symptom:** On Linux without Bubblewrap (`bwrap`), on native Windows without `--allow-uncontained-windows` opt-in, or on another host without `/usr/bin/sandbox-exec`, the `Stop` hook (or `plan-engine` `TaskCompleted` gate) blocks (`exit 2`) with `ContainmentUnavailable` when uncommitted git changes exist.

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# install.sh - Non-mutating, pipe-safe CLI installer for claude-harness v0.3.2.
+# install.sh - Non-mutating, pipe-safe CLI installer for claude-harness v0.3.3.
 # Installs slim CLI (~/.local/bin/claude-harness) + share payload (~/.local/share/claude-harness).
 # Never mutates $CLAUDE_DIR unless --migrate is explicitly passed.
 # Written for bash 3.2 (macOS /bin/bash), Linux bash, and Windows Git Bash (MINGW/MSYS).
@@ -18,13 +18,13 @@ Usage: install.sh [options]
 
 Install the slim claude-harness CLI + share payload (including verification-kit templates).
 Safe for non-interactive piped execution and NEVER mutates $CLAUDE_DIR by default:
-  curl -fsSL https://raw.githubusercontent.com/bkazmierzak/claude-harness/v0.3.2/install.sh | bash
+  curl -fsSL https://raw.githubusercontent.com/bkazmierzak/claude-harness/v0.3.3/install.sh | bash
 
 Options:
   --migrate                   Run 'claude-harness migrate' after installing CLI to clean legacy v0.2.0
   --dry-run                   Preview installation without writing share/bin or $CLAUDE_DIR
   --no-fetch                  Disallow network downloads (uses local checkout or installed share dir)
-  --ref <tag>                 Release tag/ref to download in remote mode [v0.3.2]
+  --ref <tag>                 Release tag/ref to download in remote mode [v0.3.3]
   --force                     Forward --force to migrate (when --migrate is set)
   --json                      Emit machine-readable JSON output
   -h, --help                  Show this help message
@@ -35,7 +35,7 @@ Environment overrides:
   CLAUDE_HARNESS_SHARE_DIR    Share payload dir [$HOME/.local/share/claude-harness]
   CLAUDE_HARNESS_BIN_DIR      CLI binary dir [$HOME/.local/bin]
   CLAUDE_HARNESS_REPO         GitHub owner/repo [bkazmierzak/claude-harness]
-  CLAUDE_HARNESS_REF          Default pinned release tag [v0.3.2]
+  CLAUDE_HARNESS_REF          Default pinned release tag [v0.3.3]
   CLAUDE_HARNESS_TARBALL_URL  Override tarball URL (file:// or http(s)://)
   CLAUDE_HARNESS_TMP          Scratch parent dir [$TMPDIR or /tmp]
   GH_TOKEN / GITHUB_TOKEN     Optional Bearer token for private GitHub tarball download
@@ -77,7 +77,7 @@ while [ "$#" -gt 0 ]; do
       usage
       exit 0 ;;
     -V | --version)
-      printf 'claude-harness installer 0.3.2\n'
+      printf 'claude-harness installer 0.3.3\n'
       exit 0 ;;
     *)
       die "unknown option: $1 (see --help)" ;;
@@ -181,7 +181,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-REF="${REF_ARG:-${CLAUDE_HARNESS_REF:-v0.3.2}}"
+REF="${REF_ARG:-${CLAUDE_HARNESS_REF:-v0.3.3}}"
 SRC_ROOT=""
 SRC_REF="local"
 
@@ -404,7 +404,7 @@ if [ "$MIGRATE" = 0 ] && [ "$HAS_LEGACY" = 1 ]; then
   say "Legacy v0.2.0 claude-harness artifacts detected in $CLAUDE_DIR:"
   "${PYTHON_CMD[@]}" -X utf8 -c 'import json,sys; [print(f"  - {x}") for x in json.loads(sys.argv[1])]' "$LEGACY_JSON"
   echo
-  echo "Next steps (upgrade to v0.3.2):"
+  echo "Next steps (upgrade to v0.3.3):"
   echo "  1. claude-harness migrate"
   echo "  2. claude plugin marketplace add bkazmierzak/claude-harness"
   echo "  3. claude plugin install verification@claude-harness plan-engine@claude-harness"

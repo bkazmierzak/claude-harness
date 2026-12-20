@@ -35,6 +35,9 @@ MAX_VALID_HMACS = 64
 MAX_VERDICT_HMACS = 64
 MAX_CHECK_RECORDS = 128
 MAX_GATE_PASSES = 32
+HARDENING_RECORD_FILENAME = ".claude-harness-hardening.json"
+# Q57-Q60/Q83: the ask rule that makes every sandbox escape prompt when the opt-in escape is on.
+SANDBOX_ESCAPE_ASK_RULE = "Bash(dangerouslyDisableSandbox:true)"
 
 LEGACY_V2_HOOK_SCRIPTS: tuple[str, ...] = (
     # verification (5)
@@ -286,6 +289,22 @@ def _extract_deny_rule_targets(deny_list: list[Any], prefix: str) -> set[str]:
     return out
 
 
+def _sandbox_escape_opted_in(cdir: Path, settings: dict[str, Any]) -> bool:
+    """Q83: allowUnsandboxedCommands=true still counts as contained only when both hold:
+    the hardening record says `harden --allow-sandbox-escape` opted in (``sandbox_escape: true``),
+    and permissions.ask in the live settings still routes every escape through a prompt."""
+    perms = settings.get("permissions")
+    raw_ask = perms.get("ask") if isinstance(perms, dict) else None
+    if not isinstance(raw_ask, list) or SANDBOX_ESCAPE_ASK_RULE not in raw_ask:
+        return False
+    hardening_path = cdir / HARDENING_RECORD_FILENAME
+    try:
+        record = _read_json_dict(hardening_path) if hardening_path.is_file() else None
+    except STATE_ERRORS:
+        record = None
+    return isinstance(record, dict) and record.get("sandbox_escape") is True
+
+
 def is_host_hardened(claude_dir: Path | str) -> tuple[bool, list[str]]:
     cdir = Path(claude_dir)
     settings_path = cdir / "settings.json"
@@ -306,7 +325,10 @@ def is_host_hardened(claude_dir: Path | str) -> tuple[bool, list[str]]:
     else:
         if sandbox.get("enabled") is not True:
             missing.append("sandbox.enabled")
-        if sandbox.get("allowUnsandboxedCommands") is not False:
+        allow_unsandboxed = sandbox.get("allowUnsandboxedCommands")
+        if allow_unsandboxed is not False and not (
+            allow_unsandboxed is True and _sandbox_escape_opted_in(cdir, data)
+        ):
             missing.append("sandbox.allowUnsandboxedCommands=false")
         fs = sandbox.get("filesystem")
         raw_dr = fs.get("denyRead") if isinstance(fs, dict) else None
@@ -368,7 +390,7 @@ def is_host_hardened_win32(claude_dir: Path | str) -> tuple[bool, list[str]]:
     if not isinstance(env_map, dict) or env_map.get("CLAUDE_CODE_ENABLE_TODO_TOOLS") != "1":
         missing.append("env.CLAUDE_CODE_ENABLE_TODO_TOOLS=1")
 
-    hardening_path = cdir / ".claude-harness-hardening.json"
+    hardening_path = cdir / HARDENING_RECORD_FILENAME
     try:
         hardening_data = _read_json_dict(hardening_path) if hardening_path.is_file() else None
     except STATE_ERRORS:

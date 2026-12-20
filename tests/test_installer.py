@@ -363,6 +363,30 @@ class TestPrereqsAndGuards(BaseInstallerTest):
         self.assertEqual(fwd.returncode, 0, fwd.stdout + fwd.stderr)
         self.assertIn("--allow-uncontained-windows", json.loads(fwd.stdout)["argv"])
 
+    def test_cli_harden_passes_allow_sandbox_escape_flag(self) -> None:
+        help_res = self.run_cmd(["bash", str(CLI_BIN), "--help"])
+        self.assertEqual(help_res.returncode, 0, help_res.stderr)
+        self.assertIn("--allow-sandbox-escape", help_res.stdout)
+
+        mock_share = self.tmp_root / "mock-share-escape"
+        (mock_share / "core").mkdir(parents=True)
+        (mock_share / "core" / "protected-paths.json").write_text("{}", encoding="utf-8")
+        (mock_share / "core" / "hardening-profile.json").write_text("{}", encoding="utf-8")
+        (mock_share / "core" / "harden.py").write_text(
+            "import json, sys\nprint(json.dumps({'argv': sys.argv[1:]}))\n",
+            encoding="utf-8",
+        )
+        env = self.base_env(extra={"CLAUDE_HARNESS_SHARE_DIR": str(mock_share)})
+        fwd = self.run_cmd(
+            ["bash", str(CLI_BIN), "harden", "--allow-sandbox-escape", "--dry-run", "--json"],
+            env=env,
+        )
+        self.assertEqual(fwd.returncode, 0, fwd.stdout + fwd.stderr)
+        self.assertIn("--allow-sandbox-escape", json.loads(fwd.stdout)["argv"])
+        plain = self.run_cmd(["bash", str(CLI_BIN), "harden", "--dry-run", "--json"], env=env)
+        self.assertEqual(plain.returncode, 0, plain.stdout + plain.stderr)
+        self.assertNotIn("--allow-sandbox-escape", json.loads(plain.stdout)["argv"])
+
     def test_d7_relocated_claude_config_dir_refused_and_home_allowed(self) -> None:
         relocated = self.tmp_root / "relocated-claude"
         env_bad = self.base_env(extra={"CLAUDE_CONFIG_DIR": str(relocated)})
@@ -483,7 +507,7 @@ class TestInstallScriptV03(BaseInstallerTest):
         # Stage a local file:// tarball so piped stdin test runs cleanly without network
         srv_dir = self.tmp_root / "tarballs"
         srv_dir.mkdir()
-        tgz = srv_dir / "v0.3.2.tar.gz"
+        tgz = srv_dir / "v0.3.3.tar.gz"
         _create_tarball(tgz, REPO_ROOT)
 
         script_text = INSTALL_SH.read_text(encoding="utf-8")
@@ -508,7 +532,7 @@ class TestInstallScriptV03(BaseInstallerTest):
     def test_piped_stdin_remote_tarball_and_gh_token_no_leak(self) -> None:
         srv_dir = self.tmp_root / "srv"
         srv_dir.mkdir()
-        tgz = srv_dir / "v0.3.2.tar.gz"
+        tgz = srv_dir / "v0.3.3.tar.gz"
         _create_tarball(tgz, REPO_ROOT)
         try:
             server, port, thread = _start_http_server(srv_dir)
@@ -519,7 +543,7 @@ class TestInstallScriptV03(BaseInstallerTest):
             secret = "ghp_super_secret_test_token_12345"
             env = self.base_env(
                 extra={
-                    "CLAUDE_HARNESS_TARBALL_URL": f"http://127.0.0.1:{port}/v0.3.2.tar.gz",
+                    "CLAUDE_HARNESS_TARBALL_URL": f"http://127.0.0.1:{port}/v0.3.3.tar.gz",
                     "GH_TOKEN": secret,
                 }
             )
@@ -532,7 +556,7 @@ class TestInstallScriptV03(BaseInstallerTest):
             self.assertNotIn(secret, res.stdout)
             self.assertNotIn(secret, res.stderr)
             self.assertTrue((self.share_dir / "core" / "harden.py").is_file())
-            self.assertEqual((self.share_dir / ".harness-ref").read_text(encoding="utf-8").strip(), "v0.3.2")
+            self.assertEqual((self.share_dir / ".harness-ref").read_text(encoding="utf-8").strip(), "v0.3.3")
         finally:
             server.shutdown()
             server.server_close()
