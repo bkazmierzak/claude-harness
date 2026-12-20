@@ -12,8 +12,11 @@ Refusal shapes scanned:
 * `_handle_block(..., message, site=...)` in verify_on_stop.py;
 * `block(ctx, event, message, site=...)` in plan_engine/hooks.py;
 * `EngineError(message, site=...)` in plan_engine/{cli,ledger,core}.py (and anywhere else);
-* `Reason(site, text)` anywhere; every string-literal `return` in the pinned reason functions of
-  plan_engine/guards.py and gate.py must be one, and so must every literal gate failure;
+* `Reason(site, text)` anywhere; every refusal a pinned reason function of plan_engine/guards.py
+  or gate.py returns must be one, and so must every gate failure. The scan follows the returned
+  value through conditional expressions, `or`/`and`, and local variables (`reason = "..."` then
+  `return reason`): a string literal, a module string constant, an augmented `+=`, a call of an
+  unpinned function or any other value that is not provably a Reason is a refusal without an ID;
 * direct exits that print and return without a helper (`on_verifier_bash`, `verify_on_stop.main`,
   `pip_guard.main`): each `print(...)` there follows a `_note_denial(site)` statement.
 
@@ -55,10 +58,12 @@ UNIT_FILES: dict[str, str] = {
 
 DENY_FILES = frozenset({_VF + "guard_bash.py", _VF + "guard_files.py", _VF + "guard_blind_reviewer.py"})
 
-# Reason functions in guards.py and gate.py: every `return` of a non-empty string literal,
-# f-string or concatenation in them is a refusal and must be `Reason(site, text)`. Pinned: every
-# function whose name ends in _reason/_check/_problem must be listed, and so must every function
-# that returns a string literal at all (unless it is in NON_REASON_FUNCS).
+# Reason functions in guards.py and gate.py: every value they return is a refusal and must be
+# `Reason(site, text)`, None, or the result of another pinned reason function (directly, through a
+# local variable, or through a module dispatch table of pinned functions). Pinned: every function
+# whose name ends in _reason/_check/_problem must be listed, and so must every function that
+# returns a string literal at all, directly or through a local variable (unless it is in
+# NON_REASON_FUNCS).
 PINNED_REASON_FUNCS: dict[str, frozenset[str]] = {
     _PE + "guards.py": frozenset(
         {
@@ -92,6 +97,7 @@ PINNED_REASON_FUNCS: dict[str, frozenset[str]] = {
             "_nested_shell_problem",
             "_alias_problem",
             "_check_git_scope",
+            "_check_git",
             "_check_git_split",
             "_fallback_bash",
             "_sort_policy",
@@ -123,6 +129,7 @@ PINNED_REASON_FUNCS: dict[str, frozenset[str]] = {
             "verifier_check",
             "_verifier_check",
             "_literal_words_problem",
+            "_mkdir_policy",
         }
     ),
     _PE + "gate.py": frozenset({"verdict_problem"}),
@@ -134,6 +141,7 @@ PINNED_TUPLE_REASON_FUNCS: dict[str, dict[str, int]] = {
         "_check_substitutions": 0,
         "_checked_readings": 0,
         "_sed_part": 1,
+        "_sed_address": 1,
         "mkdir_operands": 0,
     },
     _PE + "gate.py": {},
@@ -141,8 +149,10 @@ PINNED_TUPLE_REASON_FUNCS: dict[str, dict[str, int]] = {
 
 # Functions in those files that return string or tuple literals that are not refusals.
 NON_REASON_FUNCS: dict[str, frozenset[str]] = {
-    _PE + "guards.py": frozenset({"_realpath_glob_prefix", "sanctioned", "git_program_entry"}),
-    _PE + "gate.py": frozenset({"_check_fast_hash"}),
+    _PE + "guards.py": frozenset(
+        {"_realpath_glob_prefix", "sanctioned", "git_program_entry", "_parse_transition_args"}
+    ),
+    _PE + "gate.py": frozenset({"_check_fast_hash", "run_gate"}),
 }
 
 # Functions whose `failures.append(...)` / `failures += [...]` literals are gate refusals.
@@ -429,6 +439,168 @@ def _marker_site(stmt: ast.AST) -> ast.Call | None:
     return None
 
 
+class _Unpacked:
+    """Element `index` of a tuple unpacked from `value` (`a, b = f(...)`)."""
+
+    def __init__(self, value: ast.AST, index: int) -> None:
+        self.value = value
+        self.index = index
+
+
+def _bindings(fn: ast.AST) -> dict[str, list]:
+    """Simple-name bindings in fn's own body: name -> bound values.
+
+    A value is an expression, an `ast.AugAssign`, an `_Unpacked`, or None when it is opaque
+    (a parameter, loop target, `with ... as`, `except ... as`).
+    """
+    out: dict[str, list] = {}
+
+    def bind(target: ast.AST, value) -> None:
+        if isinstance(target, ast.Name):
+            out.setdefault(target.id, []).append(value)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            vals = None
+            if isinstance(value, (ast.Tuple, ast.List)) and len(value.elts) == len(target.elts):
+                vals = value.elts
+            for i, elt in enumerate(target.elts):
+                if vals is not None:
+                    bind(elt, vals[i])
+                else:
+                    bind(elt, _Unpacked(value, i) if isinstance(value, ast.AST) else None)
+        elif isinstance(target, ast.Starred):
+            bind(target.value, None)
+
+    args = fn.args
+    for a in [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]:
+        if a is not None:
+            out.setdefault(a.arg, []).append(None)
+    for node in _own_nodes(fn):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                bind(target, node.value)
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            bind(node.target, node.value)
+        elif isinstance(node, ast.AugAssign):
+            bind(node.target, node)
+        elif isinstance(node, ast.NamedExpr):
+            bind(node.target, node.value)
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            bind(node.target, None)
+        elif isinstance(node, ast.withitem) and node.optional_vars is not None:
+            bind(node.optional_vars, None)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            out.setdefault(node.name, []).append(None)
+    return out
+
+
+@dataclass
+class _ReasonScope:
+    consts: dict[str, str]
+    pinned: frozenset[str]
+    tuples: dict[str, int]
+    defined: frozenset[str]
+    dispatch: frozenset[str]  # module dicts whose values are all pinned functions or None
+
+
+def _dispatch_tables(tree: ast.Module, reason_funcs: set[str]) -> frozenset[str]:
+    names = set()
+    for stmt in tree.body:
+        target, value = None, None
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            target, value = stmt.targets[0], stmt.value
+        elif isinstance(stmt, ast.AnnAssign):
+            target, value = stmt.target, stmt.value
+        if not (isinstance(target, ast.Name) and isinstance(value, ast.Dict) and value.values):
+            continue
+        if all(
+            (isinstance(v, ast.Name) and v.id in reason_funcs)
+            or (isinstance(v, ast.Constant) and v.value is None)
+            for v in value.values
+        ):
+            names.add(target.id)
+    return frozenset(names)
+
+
+def _unsited(expr, binds: dict[str, list], scope: _ReasonScope, seen: frozenset[str]) -> list[tuple]:
+    """Refusal values reachable from a returned expression that carry no site ID.
+
+    Each item is (kind, node, message, issue); kind is "literal" (a string literal, module string
+    constant or augmented `+=`) or "unwrapped" (any other value not provably a Reason).
+    """
+    if expr is None:
+        return []
+    if isinstance(expr, _Unpacked):
+        # `reason, x = f(...)`: fine when f is a pinned tuple function and this is its reason
+        # element; an element of any other call of a function in this file must be one.
+        call = expr.value
+        if (
+            isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Name)
+            and call.func.id in scope.defined
+            and scope.tuples.get(call.func.id) != expr.index
+        ):
+            issue = (
+                f"returns element {expr.index} of {call.func.id}(...), which is not pinned in "
+                "PINNED_TUPLE_REASON_FUNCS with that index"
+            )
+            return [("unwrapped", call, call, issue)]
+        return []  # other unpacked values are opaque, like parameters
+    if isinstance(expr, ast.AugAssign):
+        if isinstance(expr.op, ast.Add) and (
+            _is_strlit(expr.value) or (isinstance(expr.value, ast.Name) and expr.value.id in scope.consts)
+        ):
+            issue = "`+=` of text on a returned refusal drops its site; return Reason(site, text)"
+            return [("literal", expr, expr.value, issue)]
+        return []
+    if isinstance(expr, ast.Constant):
+        if isinstance(expr.value, str) and expr.value != "":
+            return [("literal", expr, expr, "string literal is not Reason(site, text)")]
+        return []
+    if _is_reason_call(expr):
+        return []
+    if _is_strlit(expr):
+        return [("literal", expr, expr, "string literal is not Reason(site, text)")]
+    if isinstance(expr, ast.IfExp):
+        return _unsited(expr.body, binds, scope, seen) + _unsited(expr.orelse, binds, scope, seen)
+    if isinstance(expr, ast.BoolOp):
+        return [item for v in expr.values for item in _unsited(v, binds, scope, seen)]
+    if isinstance(expr, ast.Name):
+        if expr.id in binds:
+            if expr.id in seen:
+                return []
+            inner = seen | {expr.id}
+            return [item for v in binds[expr.id] for item in _unsited(v, binds, scope, inner)]
+        if expr.id in scope.consts:
+            return [("literal", expr, expr, f"module string constant {expr.id} is not Reason(site, text)")]
+        return []
+    if (
+        isinstance(expr, ast.Subscript)
+        and isinstance(expr.value, ast.Call)
+        and isinstance(expr.value.func, ast.Name)
+        and isinstance(expr.slice, ast.Constant)
+        and scope.tuples.get(expr.value.func.id) == expr.slice.value
+    ):
+        return []  # f(...)[i] of a pinned tuple function's reason element
+    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name):
+        name = expr.func.id
+        if name in scope.pinned or name in scope.tuples:
+            return []
+        bound = binds.get(name)
+        if bound and all(
+            isinstance(v, ast.Subscript) and isinstance(v.value, ast.Name) and v.value.id in scope.dispatch
+            for v in bound
+        ):
+            return []
+        if name in scope.defined:
+            issue = (
+                f"returns {name}(...), which is not a pinned reason function: pin it "
+                "or wrap the value in Reason(site, text)"
+            )
+            return [("unwrapped", expr, expr, issue)]
+    text = ast.unparse(expr)
+    return [("unwrapped", expr, expr, f"returns `{text[:60]}` without a site: wrap it in Reason(site, text)")]
+
+
 def scan_file(rel: str) -> tuple[list[Site], list[str]]:
     """All refusal sites in one unit file, and structural problems (unclassified functions)."""
     path = REPO_ROOT / rel
@@ -445,9 +617,11 @@ def scan_file(rel: str) -> tuple[list[Site], list[str]]:
         site_expr: ast.AST | None,
         message: ast.AST | None,
         marker: ast.AST | None = None,
+        issue: str = "",
         **extra,
     ) -> None:
-        site, issue = _literal_site(site_expr)
+        site, missing = _literal_site(site_expr)
+        issue = (issue or missing) if site is None else missing
         sites.append(
             Site(
                 rel,
@@ -488,45 +662,66 @@ def scan_file(rel: str) -> tuple[list[Site], list[str]]:
             else:
                 add("reason", node, None, node.args[-1] if node.args else None)
 
-    # Reason functions: unwrapped string returns are refusals without an ID.
+    # Reason functions: returned values that are not provably a Reason are refusals without an ID.
     pinned = PINNED_REASON_FUNCS.get(rel)
+    tuples = PINNED_TUPLE_REASON_FUNCS.get(rel, {})
+    all_funcs = list(_functions(tree))
+    defined = {fn.name for fn in all_funcs}
+    scope = _ReasonScope(
+        consts,
+        frozenset(pinned or ()),
+        dict(tuples),
+        frozenset(defined),
+        _dispatch_tables(tree, set(pinned or ()) | set(tuples)),
+    )
+    reported: set[int] = set()
+
+    def add_unsited(items: list[tuple], stmt: ast.AST) -> None:
+        for _kind, node, message, issue in items:
+            if id(node) not in reported:
+                reported.add(id(node))
+                add("reason", node, None, message, issue=issue, return_stmt=stmt)
+
     if pinned is not None:
-        tuples = PINNED_TUPLE_REASON_FUNCS.get(rel, {})
         non_reason = NON_REASON_FUNCS.get(rel, frozenset())
-        defined = set()
-        for fn in _functions(tree):
-            defined.add(fn.name)
+        for fn in all_funcs:
             classified = fn.name in pinned or fn.name in tuples or fn.name in non_reason
             if fn.name.endswith(("_reason", "_check", "_problem")) and fn.name not in pinned:
                 problems.append(
                     f"{rel}: {fn.name} ends in _reason/_check/_problem but is not in PINNED_REASON_FUNCS"
                 )
+            binds = _bindings(fn)
             for node in _own_nodes(fn):
                 if not isinstance(node, ast.Return) or node.value is None:
                     continue
                 value = node.value
-                if _is_strlit(value) or _is_reason_call(value):
-                    if fn.name in pinned:
-                        if not _is_reason_call(value):
-                            add("reason", value, None, value, return_stmt=node)
-                    elif not classified:
-                        problems.append(
-                            f"{rel}:{node.lineno}: {fn.name} returns a string literal but "
-                            "is neither pinned as a reason function nor in NON_REASON_FUNCS"
-                        )
-                elif isinstance(value, ast.Tuple) and any(
-                    _is_strlit(e) or _is_reason_call(e) for e in value.elts
-                ):
+                if isinstance(value, ast.Tuple):
                     if fn.name in tuples:
                         idx = tuples[fn.name]
                         elt = value.elts[idx] if idx < len(value.elts) else None
-                        if elt is not None and _is_strlit(elt):
-                            add("reason", elt, None, elt, return_stmt=node)
-                    elif not classified:
+                        if elt is not None:
+                            add_unsited(_unsited(elt, binds, scope, frozenset()), node)
+                    elif not classified and any(
+                        _is_reason_call(e)
+                        or any(kind == "literal" for kind, *_ in _unsited(e, binds, scope, frozenset()))
+                        for e in value.elts
+                    ):
                         problems.append(
                             f"{rel}:{node.lineno}: {fn.name} returns a tuple with a string "
                             "literal but is neither pinned nor in NON_REASON_FUNCS"
                         )
+                    continue
+                items = _unsited(value, binds, scope, frozenset())
+                if fn.name in pinned:
+                    add_unsited(items, node)
+                elif not classified and (
+                    _is_reason_call(value) or any(kind == "literal" for kind, *_ in items)
+                ):
+                    problems.append(
+                        f"{rel}:{node.lineno}: {fn.name} returns a string literal (directly or "
+                        "through a local variable) but is neither pinned as a reason function "
+                        "nor in NON_REASON_FUNCS"
+                    )
         for name in sorted((set(pinned) | set(tuples) | set(non_reason)) - defined):
             problems.append(f"{rel}: pinned function {name} no longer exists; update the pinned lists")
 
@@ -557,9 +752,9 @@ def scan_file(rel: str) -> tuple[list[Site], list[str]]:
                         elts = [val.elt]
                     elif isinstance(val, ast.List):
                         elts = list(val.elts)
+                binds = _bindings(fn)
                 for elt in elts:
-                    if _is_strlit(elt):
-                        add("reason", elt, None, elt)
+                    add_unsited(_unsited(elt, binds, scope, frozenset()), node)
 
     # Direct exits.
     for fname in PINNED_DIRECT_EXIT_FUNCS.get(rel, frozenset()):

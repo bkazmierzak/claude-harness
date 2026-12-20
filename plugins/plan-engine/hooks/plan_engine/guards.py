@@ -4350,7 +4350,7 @@ def _check_bash_toks(toks: List[Tok], cwds: List[Optional[str]], state_dir: Opti
     if not _matches_agent_type(agent_type, "phase-verifier") and command_may_record_verdict(
             [[w.value for w in q] for q in seqs if q], cwd,
             [[not w.known for w in q] for q in seqs if q], heredoc_bodies):
-        return _RECORD_VERDICT_REASON
+        return Reason("pe.guards.bash_toks_record_verdict", _RECORD_VERDICT_REASON)
     for seg, seq in zip(segs, seqs):
         if not (seg.argv or seg.redirects or seg.wrappers):
             continue  # assignment-only segment ('X=1;'): check_bash has always skipped these
@@ -5159,14 +5159,14 @@ def _check_git_split(split: GitSplit, cwd: str, state_dir: Optional[str],
             if not reason:
                 dkey = _dangerous_git_config_key(key)
                 if dkey:
-                    reason = f"git -c setting '{dkey}' can execute arbitrary programs."
+                    reason = Reason("pe.guards.git_split_c_setting", f"git -c setting '{dkey}' can execute arbitrary programs.")
         elif name.startswith("-c") and not name.startswith("--") and len(name) > 2:
             key, eq2, val = name[2:].partition("=")
             reason = _alias_problem(key, val if eq2 else "")
             if not reason:
                 dkey = _dangerous_git_config_key(key)
                 if dkey:
-                    reason = f"git -c setting '{dkey}' can execute arbitrary programs."
+                    reason = Reason("pe.guards.git_split_c_attached_setting", f"git -c setting '{dkey}' can execute arbitrary programs.")
         elif name == "--config-env":
             spec = rest if eq else (v or "")
             key = spec.partition("=")[0]
@@ -5174,7 +5174,7 @@ def _check_git_split(split: GitSplit, cwd: str, state_dir: Optional[str],
             if not reason:
                 dkey = _dangerous_git_config_key(key)
                 if dkey:
-                    reason = f"git --config-env setting '{dkey}' can execute arbitrary programs."
+                    reason = Reason("pe.guards.git_split_config_env_setting", f"git --config-env setting '{dkey}' can execute arbitrary programs.")
         else:
             reason = None
         if reason:
@@ -5987,7 +5987,8 @@ def _git_policy(argv: List[str]) -> Optional[str]:
                     "(the read-only verifier only accepts options it knows)."))
         reason = GIT_GLOBAL_OPTS[tok.partition("=")[0]][1]
         if reason:
-            return reason if reason.startswith("git ") else f"git {tok} {reason}"
+            return (Reason("pe.guards.git_global_option_refused", reason) if reason.startswith("git ")
+                    else Reason("pe.guards.git_global_option_not_allowed", f"git {tok} {reason}"))
     if sub not in GIT_READONLY:
         return Reason("pe.guards.git_not_readonly", f"git {sub} is not read-only.")
     if any(a.startswith("--output") for a in args):
@@ -7069,7 +7070,7 @@ def _verifier_check(cmd: str, declared: Sequence[str], cwds: List[Optional[str]]
         try:
             text, inners = substitutions(cmd, depth)
         except ValueError as e:
-            return str(e)
+            return Reason("pe.guards.verifier_substitutions_unreadable", str(e))
         outer_cwds = _verifier_cwds(text, cwds)
         for body in inners:
             reason = _verifier_check(

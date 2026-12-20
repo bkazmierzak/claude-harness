@@ -1842,6 +1842,24 @@
       "introduced": "0.4.0",
       "retired": null
     },
+    "pe.gate.lockout": {
+      "template": "{lock_msg}",
+      "params": [
+        {
+          "name": "lock_msg",
+          "class": "<STR>"
+        }
+      ],
+      "parse_path": [
+        "none"
+      ],
+      "protected": false,
+      "integrity": true,
+      "recovery": null,
+      "roundtrip": "fixture",
+      "introduced": "0.4.0",
+      "retired": null
+    },
     "pe.gate.manual_unconfirmed": {
       "template": "verifier did not confirm manual criteria {missing}.",
       "params": [
@@ -1943,6 +1961,24 @@
       ],
       "protected": false,
       "integrity": false,
+      "recovery": null,
+      "roundtrip": "fixture",
+      "introduced": "0.4.0",
+      "retired": null
+    },
+    "pe.gate.verdict_lockout": {
+      "template": "{lock_msg}",
+      "params": [
+        {
+          "name": "lock_msg",
+          "class": "<STR>"
+        }
+      ],
+      "parse_path": [
+        "none"
+      ],
+      "protected": false,
+      "integrity": true,
       "recovery": null,
       "roundtrip": "fixture",
       "introduced": "0.4.0",
@@ -2397,6 +2433,19 @@
         "pe_lexer"
       ],
       "protected": true,
+      "integrity": false,
+      "recovery": null,
+      "roundtrip": "exact",
+      "introduced": "0.4.0",
+      "retired": null
+    },
+    "pe.guards.bash_toks_record_verdict": {
+      "template": "ledger-cli.py record-verdict may only be run by plan-engine:phase-verifier (independent fresh-context verification). A command that may run it (any interpreter option or path to the CLI, an abbreviated, pattern or variable subcommand, a script path from a variable, glob or substitution, xargs, inline code) is treated as running it.",
+      "params": [],
+      "parse_path": [
+        "pe_lexer"
+      ],
+      "protected": false,
       "integrity": false,
       "recovery": null,
       "roundtrip": "exact",
@@ -3225,6 +3274,46 @@
       "introduced": "0.4.0",
       "retired": null
     },
+    "pe.guards.git_global_option_not_allowed": {
+      "template": "git {tok} {reason}",
+      "params": [
+        {
+          "name": "tok",
+          "class": "<STR>"
+        },
+        {
+          "name": "reason",
+          "class": "<STR>"
+        }
+      ],
+      "parse_path": [
+        "pe_lexer"
+      ],
+      "protected": false,
+      "integrity": false,
+      "recovery": null,
+      "roundtrip": "exact",
+      "introduced": "0.4.0",
+      "retired": null
+    },
+    "pe.guards.git_global_option_refused": {
+      "template": "{reason}",
+      "params": [
+        {
+          "name": "reason",
+          "class": "<STR>"
+        }
+      ],
+      "parse_path": [
+        "pe_lexer"
+      ],
+      "protected": false,
+      "integrity": false,
+      "recovery": null,
+      "roundtrip": "exact",
+      "introduced": "0.4.0",
+      "retired": null
+    },
     "pe.guards.git_grep_open": {
       "template": "git grep {a} (-O/--open-files-in-pager) runs a pager command.",
       "params": [
@@ -3569,9 +3658,63 @@
       "introduced": "0.4.0",
       "retired": null
     },
+    "pe.guards.git_split_c_attached_setting": {
+      "template": "git -c setting '{dkey}' can execute arbitrary programs.",
+      "params": [
+        {
+          "name": "dkey",
+          "class": "<STR>"
+        }
+      ],
+      "parse_path": [
+        "pe_lexer"
+      ],
+      "protected": false,
+      "integrity": false,
+      "recovery": null,
+      "roundtrip": "exact",
+      "introduced": "0.4.0",
+      "retired": null
+    },
+    "pe.guards.git_split_c_setting": {
+      "template": "git -c setting '{dkey}' can execute arbitrary programs.",
+      "params": [
+        {
+          "name": "dkey",
+          "class": "<STR>"
+        }
+      ],
+      "parse_path": [
+        "pe_lexer"
+      ],
+      "protected": false,
+      "integrity": false,
+      "recovery": null,
+      "roundtrip": "exact",
+      "introduced": "0.4.0",
+      "retired": null
+    },
     "pe.guards.git_split_changing_core": {
       "template": "changing core.hooksPath disables git hooks; fix the failing hook instead.",
       "params": [],
+      "parse_path": [
+        "pe_lexer"
+      ],
+      "protected": false,
+      "integrity": false,
+      "recovery": null,
+      "roundtrip": "exact",
+      "introduced": "0.4.0",
+      "retired": null
+    },
+    "pe.guards.git_split_config_env_setting": {
+      "template": "git --config-env setting '{dkey}' can execute arbitrary programs.",
+      "params": [
+        {
+          "name": "dkey",
+          "class": "<STR>"
+        }
+      ],
       "parse_path": [
         "pe_lexer"
       ],
@@ -5832,6 +5975,24 @@
         },
         {
           "name": "base",
+          "class": "<STR>"
+        }
+      ],
+      "parse_path": [
+        "pe_lexer"
+      ],
+      "protected": false,
+      "integrity": false,
+      "recovery": null,
+      "roundtrip": "exact",
+      "introduced": "0.4.0",
+      "retired": null
+    },
+    "pe.guards.verifier_substitutions_unreadable": {
+      "template": "{str}",
+      "params": [
+        {
+          "name": "str",
           "class": "<STR>"
         }
       ],

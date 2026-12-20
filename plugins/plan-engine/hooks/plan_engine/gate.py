@@ -96,7 +96,7 @@ def verdict_problem(proj: Project, phase: Dict[str, Any], fp: str,
                     *, require_verdict_hmac: bool = False) -> Optional[str]:
     lock_msg = core.lockout_reason(proj)
     if lock_msg:
-        return lock_msg
+        return Reason("pe.gate.verdict_lockout", lock_msg)
     verdict = latest_verdict(proj, phase["id"])
     if verdict is None:
         return (Reason("pe.gate.no_verdict", f"no independent verifier verdict for {phase['id']}: dispatch plan-engine:phase-verifier "
@@ -170,7 +170,7 @@ def run_gate(proj: Project, ledger: Dict[str, Any], phase: Dict[str, Any],
     results: List[Dict[str, Any]] = []
     lock_msg = core.lockout_reason(proj)
     if lock_msg:
-        failures.append(lock_msg)
+        failures.append(Reason("pe.gate.lockout", lock_msg))
     elif tampered:
         failures.append(Reason("pe.gate.ledger_tampered", f"plan-ledger.json was modified outside ledger-cli.py. {core.tamper_recovery_hint(proj)[1]}"))
     for ac in live_criteria(phase):
