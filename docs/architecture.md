@@ -125,7 +125,7 @@ $$\text{Hardening Profile} \;>\; \text{\texttt{--base} JSON} \;>\; \text{Existin
 
 ### Host Hardening State Machine (`host_hardening_status`)
 
-`_harness_state.py` inspects `$CLAUDE_DIR/settings.json`: on POSIX it checks 5 mandatory controls (`sandbox.enabled`, `sandbox.allowUnsandboxedCommands=false`, `verify-state` in `denyRead` & `denyWrite`, `Read(verify-state)` & `Read(verify-state/**)` in `permissions.deny`, and `plugins/cache` in `denyWrite` & `Edit(plugins/cache/**)` in `permissions.deny`); on native Windows (`win32`) `is_host_hardened_win32()` checks `permissions.deny` (`Read(verify-state)`, `Read(verify-state/**)`, `Edit(plugins/cache/**)`), `env.CLAUDE_CODE_ENABLE_TODO_TOOLS="1"`, and `.claude-harness-hardening.json` `"allow_uncontained_windows": true`:
+`_harness_state.py` inspects `$CLAUDE_DIR/settings.json`: on POSIX it checks 5 mandatory controls (`sandbox.enabled`, `sandbox.allowUnsandboxedCommands=false` (`true` passes only when `.claude-harness-hardening.json` has `"sandbox_escape": true` and `permissions.ask` contains `Bash(dangerouslyDisableSandbox:true)`), `verify-state` in `denyRead` & `denyWrite`, `Read(verify-state)` & `Read(verify-state/**)` in `permissions.deny`, and `plugins/cache` in `denyWrite` & `Edit(plugins/cache/**)` in `permissions.deny`); on native Windows (`win32`) `is_host_hardened_win32()` checks `permissions.deny` (`Read(verify-state)`, `Read(verify-state/**)`, `Edit(plugins/cache/**)`), `env.CLAUDE_CODE_ENABLE_TODO_TOOLS="1"`, and `.claude-harness-hardening.json` `"allow_uncontained_windows": true`:
 
 - **`"hardened"`** *(POSIX)*: All 5 controls present. `harden` mints `~/.claude/verify-state/hmac.key` (`0600`, 32 bytes) **only after** `settings.json` is atomically swapped.
 - **`"hardened_no_sandbox"`** *(native Windows `win32`)*: Required controls and `"allow_uncontained_windows": true` (set via `claude-harness harden --allow-uncontained-windows`) present, with `hmac.key` absent. `hmac.key` is never minted on `win32`; `plan-engine` operates honestly in unkeyed `.ledger-digest` mode, `verify_on_stop.py` (`_is_host_hardened()` strictly `status == "hardened"`) always runs Stop checks fresh without trusting unsigned `stop-*.json` caches, `run_contained()` uses `sanitized_env()` + Win32 Job Object tree-kill, and `SessionStart` emits a concise `NOTICE` recommending **WSL2 + `bwrap`** for adversarial OS containment.
@@ -149,6 +149,7 @@ Written to `$CLAUDE_DIR/.claude-harness-hardening.json` (`schema: 3`):
 | `owned_settings` | `object` | Exact `env`, `scalars`, and `lists` entries added by `core/hardening-profile.json` (plus `existed`/`previous` for lossless `unharden`). |
 | `owned_base` | `object` | Exact settings contributions from `--base`. |
 | `allow_uncontained_windows` | `boolean` *(optional)* | Written as `true` on native Windows when opted in via `--allow-uncontained-windows` (omitted on POSIX). |
+| `sandbox_escape` | `boolean` *(optional)* | Written as `true` when the last `harden` passed `--allow-sandbox-escape` (omitted otherwise; never on native Windows). `check` then compares against the escape profile. |
 
 ---
 

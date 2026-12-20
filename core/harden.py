@@ -34,6 +34,7 @@ import _harness_state  # noqa: E402
 HARDENING_SCHEMA = 3
 HARDENING_FILENAME = ".claude-harness-hardening.json"
 HARDENING_PENDING_FILENAME = ".claude-harness-hardening.pending.json"
+SANDBOX_ESCAPE_ASK_RULE = _harness_state.SANDBOX_ESCAPE_ASK_RULE
 LEGACY_MANIFEST_FILENAME = ".claude-harness-manifest.json"
 VOLATILE_HARDENING_KEYS = frozenset({"applied_at"})
 PURGE_VERIFY_DIRS: tuple[str, ...] = ("verify-state",)
@@ -99,7 +100,7 @@ def _harness_version(harness_dir: str) -> str:
             return text
     except OSError:
         pass
-    return "0.3.2"
+    return "0.3.3"
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -253,6 +254,7 @@ def build_hardening_profile(
     harness_dir: str,
     *,
     platform_name: str | None = None,
+    allow_sandbox_escape: bool = False,
 ) -> dict[str, Any]:
     prot = load_protected_paths(harness_dir, platform_name=platform_name)
     profile_path = os.path.join(harness_dir, "core", "hardening-profile.json")
@@ -298,6 +300,16 @@ def build_hardening_profile(
             for item in lst:
                 if "plan-state" in item or "plugins/data" in item:
                     raise UsageError(f"sandbox.filesystem.{target_key} must not contain {item!r}")
+
+    if allow_sandbox_escape:
+        # Q57-Q60: opt-in escape. Unsandboxed commands are allowed, but the ask rule makes
+        # every dangerouslyDisableSandbox call prompt, including in auto mode (spike P0-26).
+        profile["sandbox"]["allowUnsandboxedCommands"] = True
+        ask_list = profile["permissions"].setdefault("ask", [])
+        if not isinstance(ask_list, list):
+            raise UsageError("core/hardening-profile.json permissions.ask must be a list")
+        if SANDBOX_ESCAPE_ASK_RULE not in ask_list:
+            ask_list.append(SANDBOX_ESCAPE_ASK_RULE)
 
     return profile
 
@@ -661,6 +673,7 @@ def _build_hardening_record(
     owned_base: dict[str, Any],
     applied_at: str | None = None,
     allow_uncontained_windows: bool = False,
+    sandbox_escape: bool = False,
 ) -> dict[str, Any]:
     ts = applied_at or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     record: dict[str, Any] = {
@@ -675,6 +688,8 @@ def _build_hardening_record(
     }
     if allow_uncontained_windows:
         record["allow_uncontained_windows"] = True
+    if sandbox_escape:
+        record["sandbox_escape"] = True
     return record
 
 
@@ -848,6 +863,12 @@ def cmd_harden(
     _pre_swap_hook: Callable[[], None] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     win32 = _harness_platform.is_windows()
+    allow_escape = bool(getattr(args, "allow_sandbox_escape", False))
+    if win32 and allow_escape:
+        raise UsageError(
+            "--allow-sandbox-escape is not supported on native Windows: there is no Bash sandbox "
+            "to escape (hardened_no_sandbox). Run harden without it, or use WSL2."
+        )
     claude_dir = _resolve_claude_dir_arg(args.claude_dir)
     harness_dir = os.path.abspath(os.path.expanduser(args.harness_dir))
     home = str(Path(claude_dir).parent)
@@ -890,13 +911,25 @@ def cmd_harden(
             "or run inside WSL2 + bwrap."
         )
 
-    profile_settings = build_hardening_profile(harness_dir)
+    profile_settings = build_hardening_profile(harness_dir, allow_sandbox_escape=allow_escape)
     base_path, base_hash, base_dict = _resolve_base(args.base)
 
     settings_path = os.path.join(claude_dir, "settings.json")
     warnings: list[str] = []
     if corrupt_hardening_err is not None:
         warnings.append(f"--force: replacing invalid {HARDENING_FILENAME} ({corrupt_hardening_err})")
+    # Q84: the escape is not sticky; a run without the flag turns it off.
+    if (
+        not allow_escape
+        and isinstance(old_hardening, dict)
+        and old_hardening.get("sandbox_escape") is True
+    ):
+        warnings.append(
+            "sandbox escape turned off: this run did not pass --allow-sandbox-escape, so "
+            "sandbox.allowUnsandboxedCommands is set back to false and the "
+            f"{SANDBOX_ESCAPE_ASK_RULE} ask rule is removed. "
+            "Re-run 'claude-harness harden --allow-sandbox-escape' to keep it on."
+        )
     live_settings: dict[str, Any] = {}
     if os.path.lexists(settings_path):
         try:
@@ -963,6 +996,7 @@ def cmd_harden(
         owned_settings=new_owned_settings,
         owned_base=new_owned_base,
         allow_uncontained_windows=(win32 and allow_win32),
+        sandbox_escape=allow_escape,
     )
 
     kpath = _harness_state.verify_state_dir(home, claude_dir=claude_dir) / "hmac.key"
@@ -1810,12 +1844,16 @@ def cmd_check(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             + "\n  - ".join(legacy_findings)
         )
 
-    profile_settings = build_hardening_profile(harness_dir)
     base_path, base_hash, base_dict = _resolve_base(args.base)
     reconciled_record = _reconcile_pending_hardening(claude_dir, mutate=False)
     old_hardening = (
         reconciled_record if reconciled_record is not None else _read_json_if_dict(hardening_path)
     )
+    # A host hardened with --allow-sandbox-escape is checked against the escape profile.
+    recorded_escape = (
+        not win32 and isinstance(old_hardening, dict) and old_hardening.get("sandbox_escape") is True
+    )
+    profile_settings = build_hardening_profile(harness_dir, allow_sandbox_escape=recorded_escape)
 
     h_state, missing_controls = _harness_state.host_hardening_status(claude_dir)
     drift_items: list[str] = []
@@ -2421,6 +2459,14 @@ def build_parser() -> argparse.ArgumentParser:
                 "--allow-uncontained-windows",
                 action="store_true",
                 help="Explicitly allow hardening on native Windows without OS sandbox containment",
+            )
+            sp.add_argument(
+                "--allow-sandbox-escape",
+                action="store_true",
+                help=(
+                    "Set sandbox.allowUnsandboxedCommands=true and ask before every "
+                    "dangerouslyDisableSandbox command (not sticky; refused on native Windows)"
+                ),
             )
         if name == "unharden":
             sp.add_argument(

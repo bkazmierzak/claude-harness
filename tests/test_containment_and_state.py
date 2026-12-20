@@ -1196,6 +1196,70 @@ class TestHarnessState(unittest.TestCase):
                 self.hs.mint_hmac_key(str(self.home))
             self.assertIsNone(self.hs._read_trusted_hmac_key(str(self.home)))
 
+    def test_allow_unsandboxed_true_needs_escape_record_and_ask_rule(self) -> None:
+        # Q83: allowUnsandboxedCommands=true is contained only with the record opt-in AND the ask rule.
+        rule = self.hs.SANDBOX_ESCAPE_ASK_RULE
+        self.assertEqual(rule, "Bash(dangerouslyDisableSandbox:true)")
+        cdir = self.home / ".claude"
+        record_path = cdir / ".claude-harness-hardening.json"
+        dropped = ["sandbox.allowUnsandboxedCommands=false"]
+
+        def setup(allow_value: object, with_rule: bool, record: dict | None) -> None:
+            _write_hardened_settings_for_home(self.home)
+            settings = json.loads((cdir / "settings.json").read_text(encoding="utf-8"))
+            settings["sandbox"]["allowUnsandboxedCommands"] = allow_value
+            if with_rule:
+                settings["permissions"]["ask"].append(rule)
+            (cdir / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
+            if record is None:
+                if record_path.exists():
+                    record_path.unlink()
+            else:
+                record_path.write_text(json.dumps(record), encoding="utf-8")
+
+        opted = {"schema": 3, "sandbox_escape": True}
+        cases = [
+            # (allowUnsandboxedCommands, ask rule present, record, expected missing)
+            (True, True, opted, []),
+            (True, False, opted, dropped),
+            (True, True, None, dropped),
+            (True, True, {"schema": 3}, dropped),
+            (True, True, {"schema": 3, "sandbox_escape": False}, dropped),
+            (True, True, {"schema": 3, "sandbox_escape": "true"}, dropped),
+            (True, False, None, dropped),
+            ("true", True, opted, dropped),
+            (None, True, opted, dropped),
+            # The ask rule without allowUnsandboxedCommands=true changes nothing.
+            (False, True, None, []),
+            (False, True, opted, []),
+            (False, False, opted, []),
+        ]
+        for allow_value, with_rule, record, expected in cases:
+            with self.subTest(allow=allow_value, rule=with_rule, record=record):
+                setup(allow_value, with_rule, record)
+                self.assertEqual(self.hs.is_host_hardened(cdir), (expected == [], expected))
+                st, st_missing = self.hs.host_hardening_status(cdir, platform_name="darwin")
+                self.assertEqual(st, "hardened" if not expected else "unhardened")
+                self.assertEqual(st_missing, expected)
+
+        # A corrupt or non-file record never opts in.
+        setup(True, True, None)
+        record_path.write_text("{not json", encoding="utf-8")
+        self.assertEqual(self.hs.is_host_hardened(cdir), (False, dropped))
+        record_path.unlink()
+        record_path.mkdir()
+        self.assertEqual(self.hs.is_host_hardened(cdir), (False, dropped))
+        record_path.rmdir()
+
+        # The ask rule must be the exact string Claude Code matches.
+        _write_hardened_settings_for_home(self.home)
+        settings = json.loads((cdir / "settings.json").read_text(encoding="utf-8"))
+        settings["sandbox"]["allowUnsandboxedCommands"] = True
+        settings["permissions"]["ask"].append("Bash(dangerouslyDisableSandbox: true)")
+        (cdir / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
+        record_path.write_text(json.dumps(opted), encoding="utf-8")
+        self.assertEqual(self.hs.is_host_hardened(cdir), (False, dropped))
+
     def test_win32_stray_hmac_key_triggers_degraded_drift(self) -> None:
         cdir = self.home / ".claude"
         _write_hardened_settings_for_home(self.home)

@@ -31,6 +31,7 @@ Options (harden):
   --rotate-key                Purge caches/stops, mark active plans needs_reseal, and rotate hmac.key
   --reseal-plans              Re-sign inspected active plans with active hmac.key
   --allow-uncontained-windows Explicitly allow hardening on native Windows without OS sandbox containment
+  --allow-sandbox-escape      Allow unsandboxed Bash, asking before every escape (not sticky; not on native Windows)
   --dry-run                   Preview actions without modifying disk
   --force                     Override version gate, drop-refusal, and invalid JSON
   --json                      Emit machine-readable JSON output
@@ -297,7 +298,7 @@ EOF
 }
 
 run_harden() {
-  local base_file="" rotate_key=0 reseal_plans=0 allow_uncontained_windows=0 dry_run=0 force=0 json_mode=0
+  local base_file="" rotate_key=0 reseal_plans=0 allow_uncontained_windows=0 allow_sandbox_escape=0 dry_run=0 force=0 json_mode=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --base)
@@ -308,6 +309,7 @@ run_harden() {
       --rotate-key) rotate_key=1; shift ;;
       --reseal-plans) reseal_plans=1; shift ;;
       --allow-uncontained-windows) allow_uncontained_windows=1; shift ;;
+      --allow-sandbox-escape) allow_sandbox_escape=1; shift ;;
       --dry-run) dry_run=1; shift ;;
       --force) force=1; shift ;;
       --json) json_mode=1; shift ;;
@@ -339,6 +341,7 @@ run_harden() {
   [ "$rotate_key" = 1 ] && args+=(--rotate-key)
   [ "$reseal_plans" = 1 ] && args+=(--reseal-plans)
   [ "$allow_uncontained_windows" = 1 ] && args+=(--allow-uncontained-windows)
+  [ "$allow_sandbox_escape" = 1 ] && args+=(--allow-sandbox-escape)
   [ "$dry_run" = 1 ] && args+=(--dry-run)
   [ "$force" = 1 ] && args+=(--force)
   [ "$json_mode" = 1 ] && args+=(--json)

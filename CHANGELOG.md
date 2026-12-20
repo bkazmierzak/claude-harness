@@ -4,6 +4,18 @@ All notable changes to `claude-harness` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.3] - 2026-12-20
+
+### Added
+
+- **Opt-in sandbox escape (`claude-harness harden --allow-sandbox-escape`)**: Sets `sandbox.allowUnsandboxedCommands: true`, adds the ask rule `Bash(dangerouslyDisableSandbox:true)` to `permissions.ask`, and records `"sandbox_escape": true` in `.claude-harness-hardening.json`. Every command Claude asks to run outside the sandbox then prompts, also in auto mode: spike P0-26 confirmed on Claude Code 2.1.353 that the ask rule prompts in auto mode and does not prompt for ordinary sandboxed Bash. The default profile stays strict (`allowUnsandboxedCommands: false`, no extra ask rule). The flag is not sticky: a later `harden` without it turns the escape off and adds a warning to the output (Q57–Q60, Q84).
+- **Native Windows refuses `--allow-sandbox-escape`**: `harden` exits `2` with a usage error, since `hardened_no_sandbox` has no Bash sandbox to escape. macOS, Linux and WSL2 support the flag (Q85).
+
+### Changed
+
+- **Narrower `sandbox.excludedCommands`**: `["gh *", "git push *"]` becomes `["gh pr view *", "gh pr checks *", "gh run view *", "gh run list *", "gh pr create *"]`. Other `gh` commands, `gh pr merge` included, and `git push` now run inside the sandbox; with the escape on they go through its prompt. `permissions.ask` still has `Bash(git push *)` and `Bash(gh *)`. Re-running `harden` removes the old entries (Q61, Q86, Q87).
+- **Containment check (`_harness_state.is_host_hardened`)**: `sandbox.allowUnsandboxedCommands: true` now counts as hardened only when `.claude-harness-hardening.json` has `"sandbox_escape": true` and `permissions.ask` contains `Bash(dangerouslyDisableSandbox:true)`. Any other `true`, such as one with the ask rule removed, is still reported as the missing control `sandbox.allowUnsandboxedCommands=false` (Q83). `claude-harness check` compares a host that opted in against the escape profile.
+
 ## [0.3.2] - 2026-12-08
 
 ### Fixed
