@@ -20,6 +20,7 @@ EXPECTED_SHARED_MAP = {
     "plan-engine": ("_harness_platform.py", "_harness_contain.py", "_harness_state.py", "_verify_state.py"),
     "python-hooks": ("_harness_platform.py", "_harness_contain.py"),
 }
+EXPECTED_RECORDER_DATA = ("denial-sites.json",)
 _SYMLINK_ERRORS = (OSError, NotImplementedError)
 
 
@@ -38,6 +39,7 @@ def _seed_temp_repo(tmp: Path) -> Path:
     root = tmp / "repo"
     (root / ".claude-plugin").mkdir(parents=True)
     (root / "core" / "runtime").mkdir(parents=True)
+    (root / "core" / "recorder").mkdir(parents=True)
     (root / "scripts").mkdir(parents=True)
 
     shutil.copy2(REPO_ROOT / "VERSION", root / "VERSION")
@@ -46,6 +48,8 @@ def _seed_temp_repo(tmp: Path) -> Path:
     shutil.copy2(REPO_ROOT / "core" / "protected-paths.json", root / "core" / "protected-paths.json")
     for fname in ("_harness_platform.py", "_harness_contain.py", "_harness_state.py", "_verify_state.py"):
         shutil.copy2(REPO_ROOT / "core" / "runtime" / fname, root / "core" / "runtime" / fname)
+    for fname in EXPECTED_RECORDER_DATA:
+        shutil.copy2(REPO_ROOT / "core" / "recorder" / fname, root / "core" / "recorder" / fname)
     for plugin in EXPECTED_PLUGINS:
         pdir = root / "plugins" / plugin / ".claude-plugin"
         pdir.mkdir(parents=True)
@@ -141,6 +145,47 @@ class TestSyncSharedScript(unittest.TestCase):
                 self.assertTrue(dst.is_file(), f"Missing {dst}")
                 self.assertFalse(dst.is_symlink(), f"Must not be symlink: {dst}")
                 self.assertEqual(dst.read_bytes(), src.read_bytes(), f"Drift in {dst}")
+            for fname in EXPECTED_RECORDER_DATA:
+                dst = REPO_ROOT / "plugins" / plugin / "hooks" / "_shared" / fname
+                src = REPO_ROOT / "core" / "recorder" / fname
+                self.assertTrue(dst.is_file(), f"Missing {dst}")
+                self.assertFalse(dst.is_symlink(), f"Must not be symlink: {dst}")
+                self.assertEqual(dst.read_bytes(), src.read_bytes(), f"Drift in {dst}")
+
+    def test_sync_copies_denial_site_registry_and_check_validates_it(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = _seed_temp_repo(Path(td))
+            self.assertEqual(_run_sync(root).returncode, 0)
+            self.assertEqual(_run_sync(root, "--check").returncode, 0)
+            for plugin in EXPECTED_PLUGINS:
+                copy = root / "plugins" / plugin / "hooks" / "_shared" / "denial-sites.json"
+                self.assertTrue(copy.is_file(), f"Missing {copy}")
+
+            # Drift in a synced registry copy fails --check
+            target = root / "plugins" / "plan-engine" / "hooks" / "_shared" / "denial-sites.json"
+            orig = target.read_bytes()
+            target.write_bytes(orig + b"\n")
+            drift = _run_sync(root, "--check")
+            self.assertEqual(drift.returncode, 1)
+            self.assertIn("denial-sites.json", drift.stdout + drift.stderr)
+            target.write_bytes(orig)
+
+            # A canonical registry with the wrong schema or no sites fails --check
+            canon = root / "core" / "recorder" / "denial-sites.json"
+            canon_orig = canon.read_bytes()
+            for bad in ({"schema": 2, "sites": {"vf.gb.x": {}}, "aliases": {}}, {"schema": 1, "sites": {}, "aliases": {}}):
+                canon.write_text(json.dumps(bad), encoding="utf-8")
+                self.assertEqual(_run_sync(root).returncode, 0)
+                res = _run_sync(root, "--check")
+                self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                self.assertIn("denial-sites.json", res.stdout + res.stderr)
+            canon.write_bytes(canon_orig)
+
+            # A missing canonical registry fails --check
+            canon.unlink()
+            missing = _run_sync(root, "--check")
+            self.assertEqual(missing.returncode, 1)
+            self.assertIn("denial-sites.json", missing.stdout + missing.stderr)
 
     def test_sync_creates_copies_and_check_detects_drift_symlinks_version_and_schema(self) -> None:
         with tempfile.TemporaryDirectory() as td:

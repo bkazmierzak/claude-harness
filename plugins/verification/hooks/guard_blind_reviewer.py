@@ -47,7 +47,8 @@ WILDCARD_CHARS = "*?[{"
 TARGET_FIELDS = ("file_path", "path", "pattern", "glob")
 
 
-def deny(message: str) -> NoReturn:
+def deny(site: str, message: str) -> NoReturn:
+    """Refuse with message. site is the literal denial-site ID (DL §4.1, core/recorder/denial-sites.json)."""
     print(f"BLOCKED by verification/hooks/guard_blind_reviewer.py: {message}", file=sys.stderr)
     sys.exit(2)
 
@@ -119,35 +120,35 @@ def check_target(
     if not raw:
         return
     if "/../" in f"/{raw.replace(chr(92), '/')}/":
-        deny(f"path '{raw}' contains '..'; use a normalized path.")
+        deny("vf.br.dotdot_path", f"path '{raw}' contains '..'; use a normalized path.")
     variants = _expand(raw, home, cwd)
     for var in variants:
         if "/.claude/plan-state" in var or var.endswith("/.claude/plan-state"):
-            deny("blind-reviewer may not read plan-state files.")
+            deny("vf.br.plan_state", "blind-reviewer may not read plan-state files.")
         if "/.claude/verify-state" in var or var.endswith("/.claude/verify-state"):
-            deny("blind-reviewer may not read verify-state files.")
+            deny("vf.br.verify_state", "blind-reviewer may not read verify-state files.")
         for base in bases:
             if _harness_platform.is_under(var, base) or var == base or var.startswith(base + "/"):
-                deny("blind-reviewer may not read plan-state or verify-state files.")
+                deny("vf.br.plan_or_verify_state", "blind-reviewer may not read plan-state or verify-state files.")
         segments = [seg for seg in var.split("/") if seg]
         if segments:
             name = segments[-1]
             if name in PROTECTED_FILE_NAMES:
-                deny(f"blind-reviewer may not read plan-state file '{name}'.")
+                deny("vf.br.plan_state_file", f"blind-reviewer may not read plan-state file '{name}'.")
             if any(
                 _is_forbidden_claude_md_segment(seg, allow_wildcard=not is_grep_regex)
                 for seg in segments
             ):
-                deny(f"blind-reviewer may not read CLAUDE.md files ('{raw}').")
+                deny("vf.br.claude_md", f"blind-reviewer may not read CLAUDE.md files ('{raw}').")
 
 
 def main() -> int:
     try:
         data = json.loads(sys.stdin.read())
     except ValueError:
-        deny("could not parse hook input JSON.")
+        deny("vf.br.bad_json_input", "could not parse hook input JSON.")
     if not isinstance(data, dict):
-        deny("hook input is not a JSON object.")
+        deny("vf.br.input_not_object", "hook input is not a JSON object.")
 
     # RM-3: Check agent_type FIRST before any expanduser/getcwd/realpath/_forbidden_bases.
     if not _harness_state.matches_agent_type(data.get("agent_type"), "blind-reviewer"):
@@ -157,7 +158,7 @@ def main() -> int:
     if tool_input is None:
         return 0
     if not isinstance(tool_input, dict):
-        deny("tool_input is not a JSON object.")
+        deny("vf.br.tool_input_not_object", "tool_input is not a JSON object.")
 
     tool_name = data.get("tool_name")
     home = _harness_platform.resolve_home()
@@ -173,7 +174,7 @@ def main() -> int:
         if val is None:
             continue
         if not isinstance(val, str):
-            deny(f"tool_input.{field} is not a string.")
+            deny("vf.br.field_not_string", f"tool_input.{field} is not a string.")
         check_target(
             val,
             home,

@@ -355,10 +355,16 @@ def _tool_response_failed(data: Dict[str, Any]) -> bool:
     return False
 
 
-def block(ctx: Optional[Ctx], event: str, message: str, **fields: Any) -> int:
+def _note_denial(site: str) -> None:
+    """Mark a refusal that prints and returns 2 without block(); site is its literal denial-site ID
+    (DL §4.1). Messages stay byte-identical."""
+
+
+def block(ctx: Optional[Ctx], event: str, message: str, *, site: str, **fields: Any) -> int:
+    """Print message and return 2. site is the literal denial-site ID (DL §4.1)."""
     if ctx is not None:
         try:
-            core.log(ctx.proj, "hook_block", event=event, reason=message[:400], **fields)
+            core.log(ctx.proj, "hook_block", event=event, site=site, reason=message[:400], **fields)
         except OSError:
             pass
     print(message, file=sys.stderr)
@@ -388,7 +394,7 @@ def on_pre_compact(data: Dict[str, Any]) -> int:
             f"plan-engine deferred this {trigger} compaction once: phase {pid} is mid-edit "
             f"with {len(st['dirty'])} uncommitted file(s). Finish the current micro-step and record "
             f"progress (`{core.cli_cmd()} mark-criterion …` / `log-event`) first. The next compaction "
-            "attempt will be allowed."))
+            "attempt will be allowed."), site="pe.hooks.precompact_defer")
     print(render.preserve_block(ctx.proj, ctx.ledger))
     return 0
 
@@ -803,7 +809,7 @@ def _repair_or_block_restore(ctx: Ctx, prefix: str) -> Optional[int]:
     proj = ctx.proj
     can_restore, hint = core.tamper_recovery_hint(proj)
     if not can_restore:
-        return block(ctx, "pre-tool", f"{prefix} {hint}")
+        return block(ctx, "pre-tool", f"{prefix} {hint}", site="pe.hooks.restore_unavailable")
     hs = core.harness_state()
     home = core.home()
     if hs is not None and hs.is_sealed(home, proj.state_dir):
@@ -842,9 +848,9 @@ def _pre_bash_restricted_check(
         if _cli_only_in(cmd, subcmd, frozenset({"deactivate"})):
             err = _verify_host_abandon_auth(ctx, cmd, cwd)
             if err:
-                return (True, block(ctx, "pre-tool", err))
+                return (True, block(ctx, "pre-tool", err, site="pe.hooks.lockout_deactivate_unauthorized"))
             return (False, None)
-        return (True, block(ctx, "pre-tool", f"Blocked: {lock_msg}"))
+        return (True, block(ctx, "pre-tool", f"Blocked: {lock_msg}", site="pe.hooks.lockout_bash"))
 
     if _cli_only_in(cmd, subcmd, _TAMPER_READONLY_SUBS):
         if ctx.corrupt and core.read_ledger_bytes(proj) is None:
@@ -872,11 +878,11 @@ def _pre_bash_restricted_check(
     if _cli_only_in(cmd, subcmd, frozenset({"deactivate"})):
         err = _verify_host_abandon_auth(ctx, cmd, cwd)
         if err:
-            return (True, block(ctx, "pre-tool", err))
+            return (True, block(ctx, "pre-tool", err, site="pe.hooks.tamper_deactivate_unauthorized"))
         return (False, None)
 
     _can_restore, hint = core.tamper_recovery_hint(proj)
-    return (True, block(ctx, "pre-tool", f"{prefix} {hint}"))
+    return (True, block(ctx, "pre-tool", f"{prefix} {hint}", site="pe.hooks.tamper_bash"))
 
 
 def _issue_cli_ticket_if_eligible(
@@ -896,7 +902,7 @@ def _issue_cli_ticket_if_eligible(
     home = core.home()
     lock_msg = core.lockout_reason(proj)
     if lock_msg and subcmd != "deactivate":
-        return block(ctx, "pre-tool", f"Blocked: {lock_msg}")
+        return block(ctx, "pre-tool", f"Blocked: {lock_msg}", site="pe.hooks.ticket_lockout")
     if subcmd == "transition-phase" and target_status == "completed":
         pid = target_phase or (ctx.phase.get("id") if isinstance(ctx.phase, dict) else None)
         if pid and hs.has_state(home, proj.state_dir):
@@ -912,7 +918,7 @@ def _issue_cli_ticket_if_eligible(
                     ctx,
                     "pre-tool",
                     f"Blocked: transitioning {pid} to completed requires a host-attested PASS verdict "
-                    "from plan-engine:phase-verifier (forged or unattested verifier_verdict rejected).",
+                    "from plan-engine:phase-verifier (forged or unattested verifier_verdict rejected).", site="pe.hooks.ticket_transition_unattested",
                 )
     raw_bytes = core.read_ledger_bytes(proj)
     pre_sha = hashlib.sha256(raw_bytes).hexdigest() if raw_bytes is not None else ""
@@ -937,7 +943,7 @@ def _issue_cli_ticket_if_eligible(
         )
     except OSError:
         if hs.has_state(home, proj.state_dir):
-            return block(ctx, "pre-tool", "Blocked: could not record CLI ticket in verify-state.")
+            return block(ctx, "pre-tool", "Blocked: could not record CLI ticket in verify-state.", site="pe.hooks.ticket_record_failed")
     else:
         if subcmd not in _TAMPER_READONLY_SUBS and (
             hs.has_hmac_key(home) or os.path.lexists(proj.path(core.SEALED_MARKER))
@@ -973,12 +979,12 @@ def on_pre_tool(data: Dict[str, Any]) -> int:
             declared = [] if (ctx.corrupt or ctx.tampered) else declared_commands(ctx.ledger)
             reason = guards.verifier_check(cmd, declared, cwd, plan_root)
             if reason:
-                return block(ctx, "pre-tool", f"Blocked (phase-verifier is read-only): {reason}")
+                return block(ctx, "pre-tool", f"Blocked (phase-verifier is read-only): {reason}", site="pe.hooks.verifier_pre_tool")
         scope = (plan_root, ctx.phase.get("allowed_paths", []), data.get("scratchpad_dir")) if strict else None
         reason = guards.check_bash(cmd, cwd, proj.state_dir, agent, scope=scope)
         if reason:
             return block(ctx, "pre-tool", f"Blocked by plan-engine: {reason} Plan state changes go "
-                                          f"through `{core.cli_cmd()} <subcommand>`.")
+                                          f"through `{core.cli_cmd()} <subcommand>`.", site="pe.hooks.bash_guard")
         subcmd, target_status, target_phase = guards.ledger_cli_ticket_info(
             cmd, cwd, proj.state_dir, agent
         )
@@ -996,7 +1002,7 @@ def on_pre_tool(data: Dict[str, Any]) -> int:
                     "Blocked: Context compaction or a major requirement shift occurred. Read "
                     f"`{proj.path(core.CHECKPOINT)}` and run `{core.cli_cmd()} ack-reanchor --token <TOKEN>` "
                     f"(or `{core.ack_cmd()} <TOKEN>`) before modifying code or running commands. "
-                    "The REANCHOR-TOKEN is in that file.",
+                    "The REANCHOR-TOKEN is in that file.", site="pe.hooks.reanchor_required",
                 )
         hs = core.harness_state()
         if (
@@ -1005,7 +1011,7 @@ def on_pre_tool(data: Dict[str, Any]) -> int:
             and hs.is_sealed(core.home(), proj.state_dir)
             and guards.mentions_mutating_ledger_cli(cmd, cwd, proj.state_dir)
         ):
-            return block(ctx, "pre-tool", _UNTICKETED_CLI_MSG.format(cli=core.cli_cmd()))
+            return block(ctx, "pre-tool", _UNTICKETED_CLI_MSG.format(cli=core.cli_cmd()), site="pe.hooks.unticketed_cli")
         if subcmd is not None:
             blocked = _issue_cli_ticket_if_eligible(
                 ctx, data, cmd, cwd, agent, subcmd, target_status, target_phase
@@ -1030,25 +1036,25 @@ def on_pre_tool(data: Dict[str, Any]) -> int:
         return block(ctx, "pre-tool", (
             f"Blocked: {target} is {what} and may not be edited directly while {plan_ref} "
             f"is active. Ledger changes go through `{core.cli_cmd()}` "
-            "(use /plan-triage for scope/constraint changes)."))
+            "(use /plan-triage for scope/constraint changes)."), site="pe.hooks.edit_protected")
     if _matches_agent(agent, "phase-verifier"):
-        return block(ctx, "pre-tool", "Blocked: plan-engine:phase-verifier is read-only (verify, do not repair).")
+        return block(ctx, "pre-tool", "Blocked: plan-engine:phase-verifier is read-only (verify, do not repair).", site="pe.hooks.verifier_edit")
     if lock_msg or ctx.corrupt or ctx.tampered:
         if not guards.under(target, plan_root) and guards.outside_root_allowed(target, data.get("scratchpad_dir")):
             return 0
         if lock_msg:
-            return block(ctx, "pre-tool", f"Blocked: {lock_msg}")
+            return block(ctx, "pre-tool", f"Blocked: {lock_msg}", site="pe.hooks.tamper_lockout")
         _can_restore, hint = core.tamper_recovery_hint(proj)
         if ctx.corrupt:
             return block(ctx, "pre-tool", (
                 f"Blocked: plan-ledger.json and .ledger.last-good.json are both unreadable "
-                f"(corrupt plan state in {proj.state_dir}). {hint}"))
-        return block(ctx, "pre-tool", f"Blocked: plan-ledger.json was modified outside ledger-cli.py. {hint}")
+                f"(corrupt plan state in {proj.state_dir}). {hint}"), site="pe.hooks.edit_corrupt")
+        return block(ctx, "pre-tool", f"Blocked: plan-ledger.json was modified outside ledger-cli.py. {hint}", site="pe.hooks.edit_tampered")
     if ctx.reanchor:
         return block(ctx, "pre-tool", (
             "Blocked: Context compaction or a major requirement shift occurred. Read "
             f"`{proj.path(core.CHECKPOINT)}` and run `{core.cli_cmd()} ack-reanchor --token <TOKEN>` "
-            f"(or `{core.ack_cmd()} <TOKEN>`) before modifying code. The REANCHOR-TOKEN is in that file."))
+            f"(or `{core.ack_cmd()} <TOKEN>`) before modifying code. The REANCHOR-TOKEN is in that file."), site="pe.hooks.reanchor_required_edit")
     if not strict:
         return 0
     allowed = ctx.phase.get("allowed_paths", [])
@@ -1070,13 +1076,13 @@ def on_pre_tool(data: Dict[str, Any]) -> int:
                 f"Blocked by plan-engine scope lock: {rel} is outside {ctx.phase['id']} allowed_paths "
                 f"{allowed}. Stay in scope, or run /plan-triage to log an ADR that expands scope "
                 "(ABSORB_INTO_CURRENT_PHASE) or defers the work to a new phase (DEFER_NEW_PHASE)."),
-                path=rel)
+                path=rel, site="pe.hooks.scope_outside_allowed")
         return 0
     if not guards.outside_root_allowed(target, data.get("scratchpad_dir")):
         return block(ctx, "pre-tool", (
             f"Blocked by plan-engine scope lock: {target} is outside the project root {plan_root} "
             f"while phase {ctx.phase['id']} is active (allowed: {allowed}, plus temp/scratchpad dirs). "
-            "Use /plan-triage if this work is genuinely required."), path=target)
+            "Use /plan-triage if this work is genuinely required."), path=target, site="pe.hooks.scope_outside_root")
     return 0
 
 
@@ -1112,13 +1118,13 @@ def _post_bash_verify_hmac(ctx: Ctx, data: Dict[str, Any]) -> Tuple[Optional[int
                     if hs.consume_cli_ticket_and_sign(home, sdir, ticket_id, None, deactivate=True):
                         consumed = True
                         return (0, False)
-                    return (block(ctx, "post-bash", "Blocked (HMAC): could not consume deactivate ticket cleanly."), False)
+                    return (block(ctx, "post-bash", "Blocked (HMAC): could not consume deactivate ticket cleanly.", site="pe.hooks.hmac_deactivate_ticket"), False)
                 if sealed:
                     return (
                         block(
                             ctx,
                             "post-bash",
-                            "Blocked (HMAC tamper): plan-ledger.json was removed without a valid deactivate ticket.",
+                            "Blocked (HMAC tamper): plan-ledger.json was removed without a valid deactivate ticket.", site="pe.hooks.hmac_ledger_removed_deactivate",
                         ),
                         False,
                     )
@@ -1130,7 +1136,7 @@ def _post_bash_verify_hmac(ctx: Ctx, data: Dict[str, Any]) -> Tuple[Optional[int
                         block(
                             ctx,
                             "post-bash",
-                            "Blocked (HMAC tamper): plan-ledger.json modified during read-only CLI command.",
+                            "Blocked (HMAC tamper): plan-ledger.json modified during read-only CLI command.", site="pe.hooks.hmac_readonly_modified",
                         ),
                         False,
                     )
@@ -1148,7 +1154,7 @@ def _post_bash_verify_hmac(ctx: Ctx, data: Dict[str, Any]) -> Tuple[Optional[int
                     block(
                         ctx,
                         "post-bash",
-                        "Blocked (HMAC tamper): plan-ledger.json or .ledger-digest failed validation after Bash command.",
+                        "Blocked (HMAC tamper): plan-ledger.json or .ledger-digest failed validation after Bash command.", site="pe.hooks.hmac_validation_failed",
                     ),
                     False,
                 )
@@ -1163,7 +1169,7 @@ def _post_bash_verify_hmac(ctx: Ctx, data: Dict[str, Any]) -> Tuple[Optional[int
                     ok = hs.consume_cli_ticket_and_sign(home, sdir, ticket_id, raw_bytes)
                 if not ok:
                     return (
-                        block(ctx, "post-bash", "Blocked (HMAC tamper): verifier verdict or ledger attestation failed."),
+                        block(ctx, "post-bash", "Blocked (HMAC tamper): verifier verdict or ledger attestation failed.", site="pe.hooks.hmac_verdict_attestation"),
                         False,
                     )
                 consumed = True
@@ -1188,7 +1194,7 @@ def _post_bash_verify_hmac(ctx: Ctx, data: Dict[str, Any]) -> Tuple[Optional[int
                         block(
                             ctx,
                             "post-bash",
-                            f"Blocked (HMAC tamper): plan-ledger.json changed during failed {subcmd} command.",
+                            f"Blocked (HMAC tamper): plan-ledger.json changed during failed {subcmd} command.", site="pe.hooks.hmac_failed_command_changed",
                         ),
                         False,
                     )
@@ -1198,7 +1204,7 @@ def _post_bash_verify_hmac(ctx: Ctx, data: Dict[str, Any]) -> Tuple[Optional[int
                             ctx,
                             "post-bash",
                             "Blocked (HMAC tamper): plan-ledger.json remains tampered after failed deactivate. "
-                            f"{core.tamper_recovery_hint(ctx.proj)[1]}",
+                            f"{core.tamper_recovery_hint(ctx.proj)[1]}", site="pe.hooks.hmac_deactivate_still_tampered",
                         ),
                         False,
                     )
@@ -1228,7 +1234,7 @@ def _post_bash_verify_hmac(ctx: Ctx, data: Dict[str, Any]) -> Tuple[Optional[int
                                 block(
                                     ctx,
                                     "post-bash",
-                                    "Blocked (HMAC tamper): completed phase transition lacks host-attested verdict.",
+                                    "Blocked (HMAC tamper): completed phase transition lacks host-attested verdict.", site="pe.hooks.hmac_transition_unattested",
                                 ),
                                 False,
                             )
@@ -1240,14 +1246,14 @@ def _post_bash_verify_hmac(ctx: Ctx, data: Dict[str, Any]) -> Tuple[Optional[int
                         if subcmd == "restore-ledger"
                         else "Blocked (HMAC tamper): plan-ledger.json modified without valid ticket authorization."
                     )
-                    return (block(ctx, "post-bash", msg), False)
+                    return (block(ctx, "post-bash", msg, site="pe.hooks.hmac_ticket_invalid"), False)
                 consumed = True
                 if led_after is None or dig_tampered:
                     return (
                         block(
                             ctx,
                             "post-bash",
-                            "Blocked (HMAC tamper): plan-ledger.json or .ledger-digest remains invalid after restore-ledger.",
+                            "Blocked (HMAC tamper): plan-ledger.json or .ledger-digest remains invalid after restore-ledger.", site="pe.hooks.hmac_restore_invalid",
                         ),
                         False,
                     )
@@ -1290,7 +1296,7 @@ def _post_bash_verify_hmac(ctx: Ctx, data: Dict[str, Any]) -> Tuple[Optional[int
                     ctx,
                     "post-bash",
                     "Blocked (HMAC tamper): plan-ledger.json was removed without a valid ledger-cli ticket. "
-                    f"{core.tamper_recovery_hint(ctx.proj)[1]}",
+                    f"{core.tamper_recovery_hint(ctx.proj)[1]}", site="pe.hooks.hmac_ledger_removed",
                 ),
                 False,
             )
@@ -1298,30 +1304,30 @@ def _post_bash_verify_hmac(ctx: Ctx, data: Dict[str, Any]) -> Tuple[Optional[int
     if sealed:
         led_after, dig_tampered = core.load_ledger(ctx.proj)
         if lock_msg and not dig_tampered and led_after is not None:
-            return (block(ctx, "post-bash", f"Blocked: {lock_msg}"), False)
+            return (block(ctx, "post-bash", f"Blocked: {lock_msg}", site="pe.hooks.post_bash_lockout"), False)
         if led_after is None or dig_tampered or not hs.verify_ledger_hmac(
             home, sdir, raw_bytes, seal_if_missing=False
         ):
             if lock_msg:
-                return (block(ctx, "post-bash", f"Blocked: {lock_msg}"), False)
+                return (block(ctx, "post-bash", f"Blocked: {lock_msg}", site="pe.hooks.post_bash_lockout_invalid"), False)
             return (
                 block(
                     ctx,
                     "post-bash",
                     "Blocked (HMAC tamper): plan-ledger.json modified outside a ticketed ledger-cli.py call "
-                    f"(host HMAC mismatch). {core.tamper_recovery_hint(ctx.proj)[1]}",
+                    f"(host HMAC mismatch). {core.tamper_recovery_hint(ctx.proj)[1]}", site="pe.hooks.hmac_mismatch",
                 ),
                 False,
             )
     elif lock_msg:
-        return (block(ctx, "post-bash", f"Blocked: {lock_msg}"), False)
+        return (block(ctx, "post-bash", f"Blocked: {lock_msg}", site="pe.hooks.post_bash_lockout_unsealed"), False)
     elif ctx.tampered or ctx.corrupt:
         return (
             block(
                 ctx,
                 "post-bash",
                 "Blocked: plan-ledger.json failed integrity verification after Bash command. "
-                f"{core.tamper_recovery_hint(ctx.proj)[1]}",
+                f"{core.tamper_recovery_hint(ctx.proj)[1]}", site="pe.hooks.post_bash_integrity",
             ),
             False,
         )
@@ -1380,7 +1386,7 @@ def on_post_bash(data: Dict[str, Any]) -> int:
             f"allowed_paths {allowed}: {outside[:10]}. Revert out-of-scope edits, or run "
             "/plan-triage (`log-adr`) if this scope expansion is needed."
         ),
-        paths=outside[:20],
+        paths=outside[:20], site="pe.hooks.post_bash_dirty",
     )
 
 
@@ -1395,6 +1401,7 @@ def on_verifier_bash(data: Dict[str, Any]) -> int:
     cwd = _canon(data.get("cwd") or os.getcwd())
     reason = guards.verifier_check(cmd, declared_commands(ledger), cwd, proj.root)
     if reason:
+        _note_denial("pe.hooks.verifier_readonly")
         print(f"Blocked (phase-verifier is read-only): {reason} Allowed: read-only inspection "
               "(git diff/status/show/log, ls, cat, rg, head, tail, wc, …), commands declared in "
               f"plan-ledger.json, and `{core.cli_cmd()} status|record-verdict|resolve-dir|run-checks`.",
@@ -1412,14 +1419,14 @@ def on_task_completed(data: Dict[str, Any]) -> int:
     if ctx.corrupt:
         return block(ctx, "task-completed", (
             f"Blocked: plan-ledger.json and .ledger.last-good.json are both unreadable in {ctx.proj.state_dir}; "
-            f"{core.tamper_recovery_hint(ctx.proj)[1]}"))
+            f"{core.tamper_recovery_hint(ctx.proj)[1]}"), site="pe.hooks.task_completed_corrupt")
     lock_msg = core.lockout_reason(ctx.proj)
     if lock_msg:
-        return block(ctx, "task-completed", f"Blocked: {lock_msg}")
+        return block(ctx, "task-completed", f"Blocked: {lock_msg}", site="pe.hooks.task_completed_lockout")
     if ctx.tampered:
         return block(ctx, "task-completed", (
             f"Blocked: plan-ledger.json failed integrity/HMAC verification in {ctx.proj.state_dir}. "
-            f"{core.tamper_recovery_hint(ctx.proj)[1]}"))
+            f"{core.tamper_recovery_hint(ctx.proj)[1]}"), site="pe.hooks.task_completed_integrity")
     ledger = ctx.ledger
     raw_plan_id = ledger.get("plan_id") if isinstance(ledger, dict) else None
     plan_id = raw_plan_id if isinstance(raw_plan_id, str) else ""
@@ -1718,7 +1725,7 @@ def on_stop(data: Dict[str, Any]) -> int:
     if ctx.corrupt:
         return block(ctx, "stop", (
             f"Blocked: plan-ledger.json and .ledger.last-good.json are both unreadable in {ctx.proj.state_dir}; "
-            f"{core.tamper_recovery_hint(ctx.proj)[1]}"))
+            f"{core.tamper_recovery_hint(ctx.proj)[1]}"), site="pe.hooks.stop_corrupt")
     phase = ctx.phase
     lock_msg = core.lockout_reason(ctx.proj)
     if phase is None or phase.get("status") not in ("in_progress", "awaiting_verification"):
@@ -1784,7 +1791,7 @@ def on_stop(data: Dict[str, Any]) -> int:
     return block(ctx, "stop", (
         "Blocked: your last message claims completion, but " + " and ".join(problems) + "."
         + retry_note + " Do not claim completion until the ledger says so. Next: "
-        + render.next_step(ctx.proj, ctx.ledger, ctx.tampered, ctx.reanchor) + tail))
+        + render.next_step(ctx.proj, ctx.ledger, ctx.tampered, ctx.reanchor) + tail), site="pe.hooks.stop_incomplete_claim")
 
 
 # ---------------------------------------------------------------- dispatch

@@ -125,6 +125,12 @@ jobs:
         run: |
           "$CI_PY" -m unittest discover -s plugins/plan-engine/hooks/plan_engine/tests -v
 
+      - name: Run public bench subset (D2 corpus, D5 latency probe)
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          "$CI_PY" -m unittest discover -s tests/bench -t tests/bench -v
+
       - name: Run verification plugin selftest
         env:
           PYTHONDONTWRITEBYTECODE: "1"

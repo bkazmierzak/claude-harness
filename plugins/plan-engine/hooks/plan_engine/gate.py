@@ -11,7 +11,7 @@ import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import core, gitops
-from .core import Project
+from .core import Project, Reason
 from .ledger import live_criteria, live_invariants
 from .guards import path_allowed
 
@@ -96,28 +96,28 @@ def verdict_problem(proj: Project, phase: Dict[str, Any], fp: str,
                     *, require_verdict_hmac: bool = False) -> Optional[str]:
     lock_msg = core.lockout_reason(proj)
     if lock_msg:
-        return lock_msg
+        return Reason("pe.gate.verdict_lockout", lock_msg)
     verdict = latest_verdict(proj, phase["id"])
     if verdict is None:
-        return (f"no independent verifier verdict for {phase['id']}: dispatch plan-engine:phase-verifier "
-                "(give it only the phase ID) so it records a PASS.")
+        return (Reason("pe.gate.no_verdict", f"no independent verifier verdict for {phase['id']}: dispatch plan-engine:phase-verifier "
+                "(give it only the phase ID) so it records a PASS."))
     if verdict.get("verdict") != "PASS":
-        return (f"latest verifier verdict for {phase['id']} is {verdict.get('verdict')} "
-                f"({verdict.get('discrepancy_type')}); fix the counterexamples and re-verify.")
+        return (Reason("pe.gate.verdict_not_pass", f"latest verifier verdict for {phase['id']} is {verdict.get('verdict')} "
+                f"({verdict.get('discrepancy_type')}); fix the counterexamples and re-verify."))
     if verdict.get("tree_fingerprint") != fp:
-        return (f"verifier PASS for {phase['id']} is stale: the working tree changed after "
-                "verification. Re-run plan-engine:phase-verifier.")
+        return (Reason("pe.gate.verdict_stale", f"verifier PASS for {phase['id']} is stale: the working tree changed after "
+                "verification. Re-run plan-engine:phase-verifier."))
     manual = [a["id"] for a in live_criteria(phase) if a.get("manual")]
     missing = sorted(set(manual) - set(verdict.get("manual_criteria_confirmed") or []))
     if missing:
-        return f"verifier did not confirm manual criteria {missing}."
+        return Reason("pe.gate.manual_unconfirmed", f"verifier did not confirm manual criteria {missing}.")
     hs = core.harness_state()
     home = core.home()
     if require_verdict_hmac or (hs is not None and hs.has_state(home, proj.state_dir)):
         if hs is None or not hs.verify_verdict_hmac(home, proj.state_dir, verdict):
-            return (f"verifier verdict for {phase['id']} lacks host attestation from "
+            return (Reason("pe.gate.verdict_unattested", f"verifier verdict for {phase['id']} lacks host attestation from "
                     "plan-engine:phase-verifier (or was forged/modified outside ledger-cli). "
-                    "Re-run plan-engine:phase-verifier.")
+                    "Re-run plan-engine:phase-verifier."))
     return None
 
 
@@ -170,17 +170,17 @@ def run_gate(proj: Project, ledger: Dict[str, Any], phase: Dict[str, Any],
     results: List[Dict[str, Any]] = []
     lock_msg = core.lockout_reason(proj)
     if lock_msg:
-        failures.append(lock_msg)
+        failures.append(Reason("pe.gate.lockout", lock_msg))
     elif tampered:
-        failures.append(f"plan-ledger.json was modified outside ledger-cli.py. {core.tamper_recovery_hint(proj)[1]}")
+        failures.append(Reason("pe.gate.ledger_tampered", f"plan-ledger.json was modified outside ledger-cli.py. {core.tamper_recovery_hint(proj)[1]}"))
     for ac in live_criteria(phase):
         if not ac.get("passes"):
-            failures.append(f"{ac['id']} has passes=false: {ac['description'][:120]}")
+            failures.append(Reason("pe.gate.criterion_unpassed", f"{ac['id']} has passes=false: {ac['description'][:120]}"))
     try:
         fp = fingerprint(proj, phase.get("allowed_paths"))
     except Exception as exc:  # noqa: BLE001 - surfaced as a gate failure
         fp = "unavailable"
-        failures.append(f"could not fingerprint the working tree: {exc}")
+        failures.append(Reason("pe.gate.fingerprint_failed", f"could not fingerprint the working tree: {exc}"))
     if fp != "unavailable":
         problem = verdict_problem(proj, phase, fp, require_verdict_hmac=require_verdict_hmac)
         if problem:
@@ -188,13 +188,13 @@ def run_gate(proj: Project, ledger: Dict[str, Any], phase: Dict[str, Any],
     base = phase.get("base_commit")
     if proj.is_git and base:
         findings = gitops.tamper_scan(proj.root, base, phase.get("test_change_allowlist", []))
-        failures += [f"test-tampering: {f}" for f in findings]
+        failures += [Reason("pe.gate.test_tampering", f"test-tampering: {f}") for f in findings]
         if ledger.get("strict_scope_lock", True):
             outside = [p for p in gitops.changed_since(proj.root, base)
                        if not path_allowed(p, phase.get("allowed_paths", []))]
             if outside:
-                failures.append(f"scope audit: files changed outside allowed_paths "
-                                f"{phase.get('allowed_paths')}: {outside[:10]}")
+                failures.append(Reason("pe.gate.scope_audit", f"scope audit: files changed outside allowed_paths "
+                                f"{phase.get('allowed_paths')}: {outside[:10]}"))
     if failures:
         return False, failures, fp, results
 
@@ -218,15 +218,15 @@ def run_gate(proj: Project, ledger: Dict[str, Any], phase: Dict[str, Any],
             continue
         remaining = deadline - time.monotonic()
         if remaining <= 5:
-            failures.append(f"gate time budget ({TOTAL_BUDGET_S}s) exhausted before `{cmd}`; run "
-                            f"`{core.cli_cmd()} run-checks --phase {phase['id']} --gate` manually.")
+            failures.append(Reason("pe.gate.time_budget", f"gate time budget ({TOTAL_BUDGET_S}s) exhausted before `{cmd}`; run "
+                            f"`{core.cli_cmd()} run-checks --phase {phase['id']} --gate` manually."))
             break
         res = run_cmd(cmd, proj.root, min(per_cmd, remaining))
         res["label"] = label
         results.append(res)
         if res["exit"] != 0:
             tail = res["tail"].strip().splitlines()[-8:]
-            failures.append(f"{label} failed (exit {res['exit']}): `{cmd}`\n    " + "\n    ".join(tail))
+            failures.append(Reason("pe.gate.command_failed", f"{label} failed (exit {res['exit']}): `{cmd}`\n    " + "\n    ".join(tail)))
         else:
             fresh_passes.append((cmd, res["output_sha256"]))
     if fresh_passes:

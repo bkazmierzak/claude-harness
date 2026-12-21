@@ -962,12 +962,18 @@ def is_allowed(command: str) -> bool:
     return _is_allowed(command)
 
 
+def _note_denial(site: str) -> None:
+    """Mark the refusal below; site is its literal denial-site ID (DL §4.1). The decision JSON stays
+    byte-identical."""
+
+
 def main() -> None:
     try:
         data = json.load(sys.stdin)
         command = (data.get("tool_input") or {}).get("command") or ""
         if is_allowed(command):
             return
+        _note_denial("ph.pip.base_env")
         print(json.dumps({
             "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",

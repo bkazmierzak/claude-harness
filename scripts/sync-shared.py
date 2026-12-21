@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Sync canonical core/runtime/*.py modules into plugins/*/hooks/_shared/ and verify repo parity."""
+"""Sync canonical core/runtime/*.py modules and core/recorder/ data into plugins/*/hooks/_shared/ and
+verify repo parity."""
 
 from __future__ import annotations
 
@@ -21,6 +22,9 @@ SYNC_MAP: dict[str, tuple[str, ...]] = {
     "plan-engine": ("_harness_platform.py", "_harness_contain.py", "_harness_state.py", "_verify_state.py"),
     "python-hooks": ("_harness_platform.py", "_harness_contain.py"),
 }
+
+# Recorder data synced next to the vendored modules in every plugin (DL §4.1).
+RECORDER_DATA: tuple[str, ...] = ("denial-sites.json",)
 
 EXPECTED_PLUGINS = tuple(SYNC_MAP.keys())
 _PYPROJECT_VERSION_RE = re.compile(r'^version\s*=\s*"([^"]+)"', re.M)
@@ -59,18 +63,23 @@ def _atomic_write_copy(src: Path, dst: Path) -> None:
         raise
 
 
-def sync_all(root: Path) -> list[Path]:
-    runtime_dir = root / "core" / "runtime"
-    written: list[Path] = []
+def _shared_pairs(root: Path) -> list[tuple[Path, Path]]:
+    """(canonical source, synced copy) for every file vendored into a plugin's hooks/_shared/."""
+    pairs: list[tuple[Path, Path]] = []
     for plugin, filenames in SYNC_MAP.items():
         shared_dir = root / "plugins" / plugin / "hooks" / "_shared"
-        for fname in filenames:
-            src = runtime_dir / fname
-            if not src.is_file():
-                raise FileNotFoundError(f"Canonical runtime file missing: {src}")
-            dst = shared_dir / fname
-            _atomic_write_copy(src, dst)
-            written.append(dst)
+        pairs += [(root / "core" / "runtime" / fname, shared_dir / fname) for fname in filenames]
+        pairs += [(root / "core" / "recorder" / fname, shared_dir / fname) for fname in RECORDER_DATA]
+    return pairs
+
+
+def sync_all(root: Path) -> list[Path]:
+    written: list[Path] = []
+    for src, dst in _shared_pairs(root):
+        if not src.is_file():
+            raise FileNotFoundError(f"Canonical runtime file missing: {src}")
+        _atomic_write_copy(src, dst)
+        written.append(dst)
     return written
 
 
@@ -91,28 +100,40 @@ def _find_symlinks(base: Path) -> list[Path]:
 
 
 def _check_shared_copies(root: Path, errors: list[str]) -> None:
-    runtime_dir = root / "core" / "runtime"
-    for plugin, filenames in SYNC_MAP.items():
-        shared_dir = root / "plugins" / plugin / "hooks" / "_shared"
-        for fname in filenames:
-            src = runtime_dir / fname
-            dst = shared_dir / fname
-            if not src.is_file():
-                errors.append(f"Canonical source missing: {src}")
-                continue
-            if os.path.islink(str(dst)):
-                errors.append(f"Symlink forbidden in _shared/: {dst}")
-                continue
-            if not dst.is_file():
-                errors.append(f"Missing synced copy: {dst} (run 'python3 scripts/sync-shared.py')")
-                continue
-            src_bytes = src.read_bytes()
-            dst_bytes = dst.read_bytes()
-            if _sha256_bytes(src_bytes) != _sha256_bytes(dst_bytes) or src_bytes != dst_bytes:
-                errors.append(
-                    f"Drift detected in {dst} vs {src} "
-                    f"(sha256 { _sha256_bytes(dst_bytes)[:12] } != { _sha256_bytes(src_bytes)[:12] })"
-                )
+    for src, dst in _shared_pairs(root):
+        if not src.is_file():
+            errors.append(f"Canonical source missing: {src}")
+            continue
+        if os.path.islink(str(dst)):
+            errors.append(f"Symlink forbidden in _shared/: {dst}")
+            continue
+        if not dst.is_file():
+            errors.append(f"Missing synced copy: {dst} (run 'python3 scripts/sync-shared.py')")
+            continue
+        src_bytes = src.read_bytes()
+        dst_bytes = dst.read_bytes()
+        if _sha256_bytes(src_bytes) != _sha256_bytes(dst_bytes) or src_bytes != dst_bytes:
+            errors.append(
+                f"Drift detected in {dst} vs {src} "
+                f"(sha256 { _sha256_bytes(dst_bytes)[:12] } != { _sha256_bytes(src_bytes)[:12] })"
+            )
+
+
+def _check_denial_sites(root: Path, errors: list[str]) -> None:
+    """Shape of the denial-site registry; tests/test_denial_sites.py checks its content against the code."""
+    path = root / "core" / "recorder" / "denial-sites.json"
+    if not path.is_file():
+        return  # reported by _check_shared_copies as a missing canonical source
+    reg = _load_json(path, "core/recorder/denial-sites.json", errors)
+    if reg is None:
+        return
+    if reg.get("schema") != 1:
+        errors.append(f"core/recorder/denial-sites.json schema must be 1 (got {reg.get('schema')!r})")
+    sites = reg.get("sites")
+    if not isinstance(sites, dict) or not sites:
+        errors.append("core/recorder/denial-sites.json 'sites' must be a non-empty JSON object")
+    if not isinstance(reg.get("aliases"), dict):
+        errors.append("core/recorder/denial-sites.json 'aliases' must be a JSON object")
 
 
 def _check_symlinks(root: Path, errors: list[str]) -> None:
@@ -259,6 +280,7 @@ def check_all(root: Path) -> list[str]:
     errors: list[str] = []
     _check_symlinks(root, errors)
     _check_shared_copies(root, errors)
+    _check_denial_sites(root, errors)
     _check_versions(root, errors)
     _check_protected_paths(root, errors)
     _check_hardening_profile(root, errors)

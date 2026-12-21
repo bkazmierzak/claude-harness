@@ -53,7 +53,29 @@ _CHAINABLE_MUTATING_SUBS = frozenset({"mark-criterion", "link-task", "log-adr", 
 
 
 class EngineError(Exception):
-    """A user-facing error: printed without a traceback, exit code 1."""
+    """A user-facing error: printed without a traceback, exit code 1.
+
+    site is the literal denial-site ID (DL §4.1). Only message reaches Exception, so str(exc) and the
+    printed error line stay byte-identical."""
+
+    def __init__(self, message: str = "", *, site: Optional[str] = None) -> None:
+        super().__init__(message)
+        self.site = site
+
+
+class Reason(str):
+    """A refusal reason: equal to its text (a plain str to every caller), plus .site, the literal
+    denial-site ID of the refusal that produced it (DL §4.1)."""
+
+    site: str
+
+    def __new__(cls, site: str, text: str) -> "Reason":
+        obj = super().__new__(cls, text)
+        obj.site = site
+        return obj
+
+    def __getnewargs__(self) -> Tuple[str, str]:  # type: ignore[override]
+        return (self.site, str(self))
 
 
 def _in_plugin_mode() -> bool:
@@ -487,7 +509,7 @@ class Lock:
     def __enter__(self) -> "Lock":
         hp = harness_platform()
         if hp is None:
-            raise EngineError("_harness_platform unavailable for Lock")
+            raise EngineError("_harness_platform unavailable for Lock", site="pe.cli.lock_platform_missing")
         key = hp.path_key_str(self.path)
         depths = _lock_depths()
         if depths.get(key, 0) > 0:
@@ -499,7 +521,7 @@ class Lock:
             self._cm.__enter__()
         except TimeoutError:
             self._cm = None
-            raise EngineError(f"could not lock {self.path} within {self.timeout}s")
+            raise EngineError(f"could not lock {self.path} within {self.timeout}s", site="pe.cli.lock_timeout")
         depths[key] = 1
         self._key = key
         return self
@@ -702,14 +724,14 @@ def save_ledger(proj: Project, ledger: Dict[str, Any]) -> None:
 def restore_from_bytes(proj: Project, raw_bytes: bytes) -> Dict[str, Any]:
     """Validate raw UTF-8 JSON dict bytes and restore LEDGER, DIGEST, and LAST_GOOD byte-for-byte."""
     if not isinstance(raw_bytes, (bytes, bytearray)):
-        raise EngineError("invalid ledger snapshot bytes; cannot restore")
+        raise EngineError("invalid ledger snapshot bytes; cannot restore", site="pe.cli.restore_invalid_bytes")
     raw = bytes(raw_bytes)
     try:
         good = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError, TypeError, RecursionError):
-        raise EngineError("corrupt ledger snapshot; cannot restore")
+        raise EngineError("corrupt ledger snapshot; cannot restore", site="pe.cli.restore_corrupt_snapshot")
     if not isinstance(good, dict):
-        raise EngineError("corrupt ledger snapshot: expected JSON object")
+        raise EngineError("corrupt ledger snapshot: expected JSON object", site="pe.cli.restore_snapshot_not_object")
     dig = ledger_digest(good) + "\n"
     atomic_write_bytes(proj.path(LAST_GOOD), raw)
     _write_ledger_bytes_and_digest(proj.path(LEDGER), proj.path(DIGEST), raw, dig)
@@ -721,7 +743,7 @@ def restore_last_good(proj: Project) -> Dict[str, Any]:
         with open(proj.path(LAST_GOOD), "rb") as fh:
             raw = fh.read()
     except OSError:
-        raise EngineError("no last-good ledger copy to restore from")
+        raise EngineError("no last-good ledger copy to restore from", site="pe.cli.restore_no_last_good")
     return restore_from_bytes(proj, raw)
 
 
@@ -733,7 +755,7 @@ def restore_last_sealed(proj: Project) -> Dict[str, Any]:
         with open(sealed_path, "rb") as fh:
             raw = fh.read()
     except OSError:
-        raise EngineError("last-sealed ledger copy is unreadable")
+        raise EngineError("last-sealed ledger copy is unreadable", site="pe.cli.restore_last_sealed_unreadable")
     return restore_from_bytes(proj, raw)
 
 

@@ -15,7 +15,7 @@ import shlex
 import sys
 from typing import Any, Callable, Dict, FrozenSet, List, NamedTuple, Optional, Sequence, Set, Tuple
 
-from .core import HOOKS_DIR, claude_dir, harness_contain, harness_platform, harness_state, home, plan_home
+from .core import HOOKS_DIR, Reason, claude_dir, harness_contain, harness_platform, harness_state, home, plan_home
 
 _GLOB_ERRORS = (OSError, ValueError, re.error)
 _PATH_ERRORS = (OSError, ValueError)
@@ -272,9 +272,9 @@ def protected_reason(abs_path: str, state_dir: Optional[str]) -> Optional[str]:
         pat = adir.replace("\\", "/").rstrip("/") + "/phase-*.md"
         if win:
             if fnmatch.fnmatchcase(norm_abs.lower(), pat.lower()):
-                return "plan-engine agent definition"
+                return Reason("pe.guards.protected_agent_definition", "plan-engine agent definition")
         elif fnmatch.fnmatchcase(abs_path, os.path.join(adir, "phase-*.md")):
-            return "plan-engine agent definition"
+            return Reason("pe.guards.protected_agent_definition_2", "plan-engine agent definition")
     return None
 
 
@@ -294,7 +294,7 @@ def destroys_protected_reason(abs_path: str, state_dir: Optional[str]) -> Option
         return what
     for root in protected_roots(state_dir):
         if not _same_path(root, abs_path) and under(root, abs_path):
-            return f"an ancestor of the protected path {root}"
+            return Reason("pe.guards.destroys_protected_ancestor_path", f"an ancestor of the protected path {root}")
     return None
 
 
@@ -703,8 +703,8 @@ def brace_problem(word: str, kinds: str) -> Optional[str]:
     for i, j in _brace_spans(word, kinds):
         inner, inner_kinds = word[i + 1:j], kinds[i + 1:j]
         if len(inner) > 1 or any(c == "," and k == "u" for c, k in zip(inner, inner_kinds)):
-            return (f"unquoted brace expansion in '{word}' turns one word into several; quote it "
-                    "or write the words out.")
+            return (Reason("pe.guards.brace_unquoted_expansion", f"unquoted brace expansion in '{word}' turns one word into several; quote it "
+                    "or write the words out."))
     return None
 
 
@@ -2954,11 +2954,11 @@ def _check_substitutions(cmd: str, cwds: List[Optional[str]], state_dir: Optiona
     except ValueError as e:
         if lex(cmd) is None:
             return None, cmd  # the shell can't parse it either; _fallback_bash handles it
-        return (f"the guard can't read a command substitution in this command ({e}); a substitution "
-                "it can't read could run anything. Simplify the command."), cmd
+        return (Reason("pe.guards.substitutions_command_substitution", f"the guard can't read a command substitution in this command ({e}); a substitution "
+                "it can't read could run anything. Simplify the command.")), cmd
     if depth >= CHECK_BASH_MAX_NESTING:
-        return (f"substitutions and shell code nested more than {CHECK_BASH_MAX_NESTING} levels deep "
-                "can't be checked."), text
+        return (Reason("pe.guards.substitutions_shell_code", f"substitutions and shell code nested more than {CHECK_BASH_MAX_NESTING} levels deep "
+                "can't be checked.")), text
     body_cwds = cwds
     lx = lex(text)
     if lx is not None:   # a cd before the substitution changes where its command runs
@@ -2969,7 +2969,7 @@ def _check_substitutions(cmd: str, cwds: List[Optional[str]], state_dir: Optiona
     for body in inners:
         reason = _check_bash_text(body, body_cwds, state_dir, agent_type, depth + 1, ifs, scope=scope)
         if reason:
-            return f"in the substitution '{body.strip()[:60]}': {reason}", text
+            return Reason("pe.guards.substitutions_substitution", f"in the substitution '{body.strip()[:60]}': {reason}"), text
     return None, text
 
 
@@ -2987,8 +2987,8 @@ def _check_bash_text(cmd: str, cwds: List[Optional[str]], state_dir: Optional[st
         if lexed is None:
             return _fallback_bash(cmd)
         if lexed.ansi_ambiguous:
-            return ("a $'...' escape (\\c, \\u, \\U or an unknown one) is decoded differently by bash "
-                    "and zsh; write the character directly.")
+            return (Reason("pe.guards.bash_text_escape_unknown", "a $'...' escape (\\c, \\u, \\U or an unknown one) is decoded differently by bash "
+                    "and zsh; write the character directly."))
         reason = _check_bash_toks(lexed.toks, cwds, state_dir, agent_type, depth, ifs,
                                   [body for _d, _q, body in lexed.heredocs], scope=scope)
         if reason:
@@ -3087,8 +3087,8 @@ def _git_unknown_arg_problem(seq: List[Word]) -> Optional[str]:
             attached = re.match(r"-[mFCct]|--(message|file|author|date|template|trailer)=", raw)
             if not (prev in _GIT_VALUE_OPTS or re.fullmatch(r"-[A-Za-z]*[mFCct]", prev)
                     or attached):
-                return (f"git {sub} gets '{raw}', whose value the guard can't know, in option "
-                        "position: it could be the hook-skip option. Write the options out.")
+                return (Reason("pe.guards.git_unknown_arg_gets_value", f"git {sub} gets '{raw}', whose value the guard can't know, in option "
+                        "position: it could be the hook-skip option. Write the options out."))
             prev = ""
     return None
 
@@ -3122,11 +3122,11 @@ def _scope_violation(abs_path: str, scope: Scope) -> Optional[str]:
         else:
             rel = os.path.relpath(abs_path, real_root).replace(os.sep, "/")
         if rel == "." or not path_allowed(rel, allowed):
-            return f"'{rel}' is outside allowed_paths {list(allowed)}"
+            return Reason("pe.guards.scope_violation_outside", f"'{rel}' is outside allowed_paths {list(allowed)}")
         return None
     if outside_root_allowed(abs_path, scratchpad):
         return None
-    return f"'{abs_path}' is outside the project root {real_root}"
+    return Reason("pe.guards.scope_violation_outside_project", f"'{abs_path}' is outside the project root {real_root}")
 
 
 def _check_target_words(cmd_name: str, targets: Sequence[Word],
@@ -3136,12 +3136,12 @@ def _check_target_words(cmd_name: str, targets: Sequence[Word],
             continue
         paths = _word_paths(w, cwds)
         if paths is None:
-            return (f"scope lock: '{cmd_name}' target '{w.raw}' can't be resolved to verify it stays "
-                    "in allowed_paths; write the path out.")
+            return (Reason("pe.guards.target_words_resolved_verify", f"scope lock: '{cmd_name}' target '{w.raw}' can't be resolved to verify it stays "
+                    "in allowed_paths; write the path out."))
         for p in paths:
             sv = _scope_violation(p, scope)
             if sv:
-                return f"scope lock: '{cmd_name}' target {sv}."
+                return Reason("pe.guards.scope_target_outside", f"scope lock: '{cmd_name}' target {sv}.")
     return None
 
 
@@ -3152,7 +3152,7 @@ def _check_scope_paths(cmd_name: str, paths_raw: Sequence[str],
     win = _is_win()
     if not known or None in base_cwds:
         if any(not _is_abs(hp.msys_to_win_path(p, force_win32=True) if (hp is not None and win) else p) for p in paths_raw):
-            return f"scope lock: '{cmd_name}' runs in an unknown working directory; cannot verify targets."
+            return Reason("pe.guards.scope_paths_runs_unknown", f"scope lock: '{cmd_name}' runs in an unknown working directory; cannot verify targets.")
     for p in paths_raw:
         if p == "/dev/null" or (win and p.lower() == "nul"):
             continue
@@ -3162,11 +3162,11 @@ def _check_scope_paths(cmd_name: str, paths_raw: Sequence[str],
                 _canon(os.path.join(c, p_exp)) for c in known
             ]
         except _PATH_ERRORS:
-            return f"scope lock: '{cmd_name}' target '{p}' is invalid."
+            return Reason("pe.guards.scope_paths_target_invalid", f"scope lock: '{cmd_name}' target '{p}' is invalid.")
         for cand in cands:
             sv = _scope_violation(cand, scope)
             if sv:
-                return f"scope lock: '{cmd_name}' target {sv}."
+                return Reason("pe.guards.scope_paths_target_outside", f"scope lock: '{cmd_name}' target {sv}.")
     return None
 
 
@@ -3204,10 +3204,10 @@ def _diff_scope_problem(cmd_name: str, patch_words: Sequence[Word], redirects: S
     sources: List[str] = []
     for pw in patch_words:
         if pw.known and pw.value == "-":
-            return f"scope lock: '{cmd_name}' reading from stdin '-' cannot be verified against allowed_paths."
+            return Reason("pe.guards.diff_scope_reading_stdin", f"scope lock: '{cmd_name}' reading from stdin '-' cannot be verified against allowed_paths.")
         paths = _word_paths(pw, cwds)
         if paths is None:
-            return f"scope lock: '{cmd_name}' patch file '{pw.raw}' can't be resolved."
+            return Reason("pe.guards.diff_scope_patch_file_resolved", f"scope lock: '{cmd_name}' patch file '{pw.raw}' can't be resolved.")
         sources.extend(paths)
     if not sources:
         rk_list = list(redirect_kinds) + [""] * (len(redirects) - len(redirect_kinds))
@@ -3215,20 +3215,20 @@ def _diff_scope_problem(cmd_name: str, patch_words: Sequence[Word], redirects: S
             if op == "<" and raw_target:
                 expanded = _operand_paths(raw_target, rk or "u" * len(raw_target), env, cwds)
                 if expanded is None:
-                    return f"scope lock: '{cmd_name}' input redirect '{raw_target}' can't be resolved."
+                    return Reason("pe.guards.diff_scope_input_redirect", f"scope lock: '{cmd_name}' input redirect '{raw_target}' can't be resolved.")
                 sources.extend(expanded)
     if not sources:
-        return (f"scope lock: '{cmd_name}' reads diff from stdin/pipe, so target paths cannot be "
-                "verified against allowed_paths.")
+        return (Reason("pe.guards.diff_scope_reads_stdin", f"scope lock: '{cmd_name}' reads diff from stdin/pipe, so target paths cannot be "
+                "verified against allowed_paths."))
     for src in sources:
         try:
             with open(src, encoding="utf-8", errors="replace") as fh:
                 text = fh.read(2 * 1024 * 1024)
         except OSError:
-            return f"scope lock: '{cmd_name}' patch file '{src}' cannot be read to verify allowed_paths."
+            return Reason("pe.guards.diff_scope_patch_file_verify", f"scope lock: '{cmd_name}' patch file '{src}' cannot be read to verify allowed_paths.")
         targets = _extract_diff_targets(text, strip)
         if not targets:
-            return f"scope lock: '{cmd_name}' patch '{src}' has no recognizable target file headers."
+            return Reason("pe.guards.diff_scope_patch_no", f"scope lock: '{cmd_name}' patch '{src}' has no recognizable target file headers.")
         problem = _check_scope_paths(cmd_name, targets, cwds, scope)
         if problem:
             return problem
@@ -3297,7 +3297,7 @@ def _tar_scope_problem(rest: List[Word], cwds: Sequence[Optional[str]],
     if target_dir_words:
         resolved_dirs = _word_paths(target_dir_words[-1], cwds)
         if resolved_dirs is None:
-            return "scope lock: 'tar -C' target directory can't be resolved."
+            return Reason("pe.guards.tar_scope_target_directory", "scope lock: 'tar -C' target directory can't be resolved.")
         extract_cwds = list(resolved_dirs)
     if create and archive_word is not None:
         problem = _check_target_words("tar", [archive_word], cwds, scope)
@@ -3306,10 +3306,10 @@ def _tar_scope_problem(rest: List[Word], cwds: Sequence[Optional[str]],
     if not extract:
         return None
     if archive_word is None or (archive_word.known and archive_word.value == "-"):
-        return "scope lock: 'tar' extracting from stdin/unknown archive cannot be verified against allowed_paths."
+        return Reason("pe.guards.tar_scope_extracting_stdin", "scope lock: 'tar' extracting from stdin/unknown archive cannot be verified against allowed_paths.")
     arch_paths = _word_paths(archive_word, cwds)
     if arch_paths is None:
-        return f"scope lock: 'tar' archive '{archive_word.raw}' can't be resolved."
+        return Reason("pe.guards.tar_scope_archive_resolved", f"scope lock: 'tar' archive '{archive_word.raw}' can't be resolved.")
     import tarfile
     tar_errors = (OSError, tarfile.TarError)
     for ap in arch_paths:
@@ -3317,21 +3317,21 @@ def _tar_scope_problem(rest: List[Word], cwds: Sequence[Optional[str]],
             with tarfile.open(ap, "r:*") as tf:
                 members = tf.getmembers()
         except tar_errors:
-            return f"scope lock: 'tar' archive '{ap}' cannot be opened to verify allowed_paths."
+            return Reason("pe.guards.tar_scope_archive_opened", f"scope lock: 'tar' archive '{ap}' cannot be opened to verify allowed_paths.")
         if len(members) > 2000:
-            return f"scope lock: 'tar' archive '{ap}' has too many entries ({len(members)}) to verify."
+            return Reason("pe.guards.tar_scope_archive_too", f"scope lock: 'tar' archive '{ap}' has too many entries ({len(members)}) to verify.")
         names = [m.name for m in members]
         for c in extract_cwds:
             if c is None:
-                return "scope lock: 'tar' extraction runs in an unknown working directory."
+                return Reason("pe.guards.tar_scope_extraction_runs", "scope lock: 'tar' extraction runs in an unknown working directory.")
             for nm in names:
                 real_m = _canon(os.path.join(c, nm))
                 what = destroys_protected_reason(real_m, state_dir)
                 if what:
-                    return f"'tar' would extract over '{real_m}' ({what})."
+                    return Reason("pe.guards.tar_scope_extract_over", f"'tar' would extract over '{real_m}' ({what}).")
                 sv = _scope_violation(real_m, scope)
                 if sv:
-                    return f"scope lock: 'tar' member {sv}."
+                    return Reason("pe.guards.tar_scope_member", f"scope lock: 'tar' member {sv}.")
     return None
 
 
@@ -3518,7 +3518,7 @@ def _awk_scope_problem(rest: List[Word], cwds: Sequence[Optional[str]], scope: S
                 if prob:
                     return prob
             if bad:
-                return "scope lock: awk print redirection target cannot be verified against allowed_paths."
+                return Reason("pe.guards.awk_scope_print_redirection", "scope lock: awk print redirection target cannot be verified against allowed_paths.")
     if inplace and files:
         return _check_target_words("awk -i inplace", files, cwds, scope)
     return None
@@ -3583,7 +3583,7 @@ def _patch_scope_problem(rest: List[Word], redirects: Sequence[Tuple[str, str]],
     if target_dirs:
         resolved = _word_paths(target_dirs[-1], cwds)
         if resolved is None:
-            return "scope lock: 'patch -d' directory can't be resolved."
+            return Reason("pe.guards.patch_scope_directory_resolved", "scope lock: 'patch -d' directory can't be resolved.")
         eff_cwds = resolved
     if operands:
         # patch [origfile [patchfile]]
@@ -3799,7 +3799,7 @@ def _unzip_scope_problem(
             if existing:
                 extract_cwds = _word_paths(target_dir, cwds)
                 if extract_cwds is None:
-                    return "scope lock: 'unzip -d' target directory can't be resolved."
+                    return Reason("pe.guards.unzip_scope_target_directory", "scope lock: 'unzip -d' target directory can't be resolved.")
                 import zipfile
                 zip_errors = (OSError, zipfile.BadZipFile)
                 for ap in existing:
@@ -3807,20 +3807,20 @@ def _unzip_scope_problem(
                         with zipfile.ZipFile(ap, "r") as zf:
                             names = zf.namelist()
                     except zip_errors:
-                        return f"scope lock: 'unzip' archive '{ap}' cannot be opened to verify allowed_paths."
+                        return Reason("pe.guards.unzip_scope_archive_opened", f"scope lock: 'unzip' archive '{ap}' cannot be opened to verify allowed_paths.")
                     if len(names) > 2000:
-                        return f"scope lock: 'unzip' archive '{ap}' has too many entries ({len(names)}) to verify."
+                        return Reason("pe.guards.unzip_scope_archive_too", f"scope lock: 'unzip' archive '{ap}' has too many entries ({len(names)}) to verify.")
                     for c in extract_cwds:
                         if c is None:
-                            return "scope lock: 'unzip' extraction runs in an unknown working directory."
+                            return Reason("pe.guards.unzip_scope_extraction_runs", "scope lock: 'unzip' extraction runs in an unknown working directory.")
                         for nm in names:
                             real_m = _canon(os.path.join(c, nm))
                             what = destroys_protected_reason(real_m, state_dir)
                             if what:
-                                return f"'unzip' would extract over '{real_m}' ({what})."
+                                return Reason("pe.guards.unzip_scope_extract_over", f"'unzip' would extract over '{real_m}' ({what}).")
                             sv = _scope_violation(real_m, scope)
                             if sv:
-                                return f"scope lock: 'unzip' member {sv}."
+                                return Reason("pe.guards.unzip_scope_member", f"scope lock: 'unzip' member {sv}.")
                 return None
     return _check_target_words("unzip", [target_dir], cwds, scope)
 
@@ -4283,8 +4283,8 @@ def _check_cli_authority(argv: List[str], cwds: Sequence[Optional[str]]) -> Opti
         has_auth = any(a == "--prompt" or a.startswith("--prompt=")
                        or a == "--adr" or a.startswith("--adr=") for a in argv)
         if has_abandon and not has_auth:
-            return ("deactivate --abandon requires human authorization via AskUserQuestion "
-                    "(--prompt latest|<seq> or --adr <ADR-ID>).")
+            return (Reason("pe.guards.cli_authority_deactivate_abandon", "deactivate --abandon requires human authorization via AskUserQuestion "
+                    "(--prompt latest|<seq> or --adr <ADR-ID>)."))
     if len(sub) >= 3 and "log-adr".startswith(sub):
         if any(a == "--unverified-verbatim" or (len(a) >= 5 and "--unverified-verbatim".startswith(a))
                for a in argv):
@@ -4307,12 +4307,12 @@ def _check_cli_authority(argv: List[str], cwds: Sequence[Optional[str]]) -> Opti
                     patch_arg = a.partition("=")[2]
                 idx += 1
             if trigger in ("scope_change", "invariant_amendment"):
-                return (f"log-adr --trigger {trigger} may not use --unverified-verbatim; cite a "
-                        "verified AskUserQuestion answer (--prompt latest|<seq> or --excerpt-stdin).")
+                return (Reason("pe.guards.cli_authority_log_adr_trigger", f"log-adr --trigger {trigger} may not use --unverified-verbatim; cite a "
+                        "verified AskUserQuestion answer (--prompt latest|<seq> or --excerpt-stdin)."))
             if patch_arg is not None:
                 if patch_arg == "-" or not cwd:
-                    return ("log-adr with --patch cannot use --unverified-verbatim; cite a "
-                            "verified AskUserQuestion answer (--prompt latest|<seq> or --excerpt-stdin).")
+                    return (Reason("pe.guards.cli_authority_log_adr_patch_unverified", "log-adr with --patch cannot use --unverified-verbatim; cite a "
+                            "verified AskUserQuestion answer (--prompt latest|<seq> or --excerpt-stdin)."))
                 import json
                 from .ledger import WEAKENING_OPS
                 pfile = resolve(patch_arg, cwd)
@@ -4320,13 +4320,13 @@ def _check_cli_authority(argv: List[str], cwds: Sequence[Optional[str]]) -> Opti
                     with open(pfile, encoding="utf-8") as fh:
                         ops = json.load(fh)
                 except _JSON_ERRORS:
-                    return ("log-adr with --patch could not be verified at PreToolUse; weakening "
-                            "ops require a verified AskUserQuestion answer (do not pass --unverified-verbatim).")
+                    return (Reason("pe.guards.cli_authority_log_adr_patch_verified", "log-adr with --patch could not be verified at PreToolUse; weakening "
+                            "ops require a verified AskUserQuestion answer (do not pass --unverified-verbatim)."))
                 if isinstance(ops, list) and any(
                     isinstance(o, dict) and o.get("op") in WEAKENING_OPS for o in ops
                 ):
-                    return ("weakening ADR patch ops require a verified AskUserQuestion answer "
-                            "(--prompt latest|<seq> or --excerpt-stdin), never --unverified-verbatim.")
+                    return (Reason("pe.guards.cli_authority_weakening_adr", "weakening ADR patch ops require a verified AskUserQuestion answer "
+                            "(--prompt latest|<seq> or --excerpt-stdin), never --unverified-verbatim."))
     return None
 
 
@@ -4350,7 +4350,7 @@ def _check_bash_toks(toks: List[Tok], cwds: List[Optional[str]], state_dir: Opti
     if not _matches_agent_type(agent_type, "phase-verifier") and command_may_record_verdict(
             [[w.value for w in q] for q in seqs if q], cwd,
             [[not w.known for w in q] for q in seqs if q], heredoc_bodies):
-        return _RECORD_VERDICT_REASON
+        return Reason("pe.guards.bash_toks_record_verdict", _RECORD_VERDICT_REASON)
     for seg, seq in zip(segs, seqs):
         if not (seg.argv or seg.redirects or seg.wrappers):
             continue  # assignment-only segment ('X=1;'): check_bash has always skipped these
@@ -4359,17 +4359,17 @@ def _check_bash_toks(toks: List[Tok], cwds: List[Optional[str]], state_dir: Opti
             vals = _assignment_values(value, (ak or "u" * len(a))[len(name) + 1:], env, cwds)
             for text in [a] + [f"{name}={v}" for v in vals or []]:
                 if re.match(r"^(HUSKY|LEFTHOOK)=['\"]?(0|false)", text):
-                    return f"'{a}' disables git hooks."
+                    return Reason("pe.guards.bash_toks_disables_git", f"'{a}' disables git hooks.")
                 if "core.hookspath" in text.lower():
-                    return "changing core.hooksPath disables git hooks."
+                    return Reason("pe.guards.bash_toks_changing_core", "changing core.hooksPath disables git hooks.")
                 if name == "GIT_CONFIG_PARAMETERS" or re.fullmatch(r"GIT_CONFIG_KEY_\d+", name):
                     low_t = text.lower()
                     for dkey in _DANGEROUS_GIT_CONFIG_EXACT:
                         if dkey in low_t:
-                            return f"{name} setting '{dkey}' can execute arbitrary programs."
+                            return Reason("pe.guards.bash_toks_setting_execute_arbitrary_programs", f"{name} setting '{dkey}' can execute arbitrary programs.")
                     for dpfx in _DANGEROUS_GIT_CONFIG_PREFIXES:
                         if dpfx in low_t:
-                            return f"{name} setting '{dpfx}*' can execute arbitrary programs."
+                            return Reason("pe.guards.bash_toks_setting_execute_arbitrary_programs_2", f"{name} setting '{dpfx}*' can execute arbitrary programs.")
         for (op, raw_target), tk in zip(seg.redirects, seg.redirect_kinds):
             if ">" not in op or not raw_target or raw_target.isdigit() or raw_target == "-":
                 continue
@@ -4380,27 +4380,27 @@ def _check_bash_toks(toks: List[Tok], cwds: List[Optional[str]], state_dir: Opti
             for target in targets if targets is not None else [raw_target]:
                 if target and not target.isdigit() and target != "-" and target != "/dev/null" \
                         and _mentions_protected_any(target, known, state_dir):
-                    return f"shell redirection into protected path '{target}'."
+                    return Reason("pe.guards.bash_toks_shell_redirection_protected", f"shell redirection into protected path '{target}'.")
             op_paths = _operand_paths(raw_target, tk, env, cwds)
             if scope is not None and op_paths is None:
-                return (f"scope lock: shell redirection target '{raw_target}' can't be resolved "
-                        "to verify it stays inside allowed_paths; write the path out.")
+                return (Reason("pe.guards.bash_toks_shell_redirection_target", f"scope lock: shell redirection target '{raw_target}' can't be resolved "
+                        "to verify it stays inside allowed_paths; write the path out."))
             for p in op_paths or []:
                 what = destroys_protected_reason(p, state_dir)
                 if what:
-                    return f"shell redirection into '{p}' ({what})."
+                    return Reason("pe.guards.bash_toks_shell_redirection", f"shell redirection into '{p}' ({what}).")
                 if scope is not None:
                     sv = _scope_violation(p, scope)
                     if sv:
-                        return f"scope lock: redirection target {sv}."
+                        return Reason("pe.guards.bash_toks_redirection_target", f"scope lock: redirection target {sv}.")
         if not seq:
             continue
         argv = [w.value for w in seq]
         base = _norm_cmd(argv[0])
         if not _resolved(seq[0]):
-            return (f"the command word '{seq[0].raw}' can't be resolved to one literal command (an "
+            return (Reason("pe.guards.bash_toks_command_word", f"the command word '{seq[0].raw}' can't be resolved to one literal command (an "
                     "unknown variable, a substitution, or a variable with several values), so the "
-                    "guard can't tell what would run. Write the command name out.")
+                    "guard can't tell what would run. Write the command name out."))
         auth_err = _check_cli_authority(argv, cwds)
         if auth_err:
             return auth_err
@@ -4434,19 +4434,19 @@ def _check_bash_toks(toks: List[Tok], cwds: List[Optional[str]], state_dir: Opti
                         return reason
         args = [a for a in argv[1:] if not a.startswith("-")]
         if base in WRITE_CMDS and any(_mentions_protected_any(a, known, state_dir) for a in args):
-            return f"'{base}' targets a protected plan-engine/Claude path."
+            return Reason("pe.guards.bash_toks_targets_protected", f"'{base}' targets a protected plan-engine/Claude path.")
         if base in ("sed", "perl") and any(t.startswith("-i") or t == "--in-place" for t in argv) \
                 and any(_mentions_protected_any(a, known, state_dir) for a in args):
-            return f"in-place '{base}' edit of a protected path."
+            return Reason("pe.guards.bash_toks_place_edit", f"in-place '{base}' edit of a protected path.")
         if base == "find" and FIND_DANGER & set(argv) \
                 and any(_mentions_protected_any(a, known, state_dir) for a in args):
-            return "find -delete/-exec on a protected path."
+            return Reason("pe.guards.bash_toks_find_delete", "find -delete/-exec on a protected path.")
         if (base == "py" or base.rstrip("0123456789.") in INTERPRETERS) and any(t in ("-c", "-e") for t in argv):
             if any(_mentions_protected_any(t, known, state_dir) for t in argv[1:] if len(t) > 3) \
                     or any(m in " ".join(argv) for m in STATE_FILE_MARKERS):
-                return (f"inline {base} code touching a protected plan-engine/Claude path. To read "
+                return (Reason("pe.guards.bash_toks_inline_code", f"inline {base} code touching a protected plan-engine/Claude path. To read "
                         "plan state, use the Read tool, jq on the file, or "
-                        "python3 \"$PLAN_ENGINE_CLI\" status --json.")
+                        "python3 \"$PLAN_ENGINE_CLI\" status --json."))
     return None
 
 
@@ -4470,8 +4470,8 @@ def _destructive_problem(seq: List[Word], cwds: Sequence[Optional[str]],
             if not any(x.value in FIND_DANGER for x in rest):
                 continue
             if ifs and any("$" in x.raw or "`" in x.raw for x in rest):
-                return ("find -delete/-exec with an operand from an expansion while IFS may not be "
-                        "the default; write the operands out.")
+                return (Reason("pe.guards.destructive_find_delete", "find -delete/-exec with an operand from an expansion while IFS may not be "
+                        "the default; write the operands out."))
             ops = [x for x in rest if not x.known or not (
                 x.value.startswith("-") or x.value in ("!", "(", ")", ",", ";", "+", "{}"))]
             strict = ancestors = True
@@ -4479,9 +4479,9 @@ def _destructive_problem(seq: List[Word], cwds: Sequence[Optional[str]],
             if ifs and name in REMOVE_CMDS:
                 for x in rest:   # options included: IFS=:; X=-rf:$HOME; rm $X
                     if "$" in x.raw or "`" in x.raw:
-                        return (f"'{name}' operand '{x.raw}' comes from an expansion while IFS may not "
+                        return (Reason("pe.guards.destructive_operand_comes", f"'{name}' operand '{x.raw}' comes from an expansion while IFS may not "
                                 "be the default (the command mentions IFS or the environment sets "
-                                "it), so the guard can't tell how it splits. Write the operands out.")
+                                "it), so the guard can't tell how it splits. Write the operands out."))
             opts_done = False
             for x in rest:
                 if x.known and not opts_done and x.value == "--":
@@ -4498,23 +4498,23 @@ def _destructive_problem(seq: List[Word], cwds: Sequence[Optional[str]],
                 ops.append(x)
             strict, ancestors = name in REMOVE_CMDS, name in ANCESTOR_CMDS
             if strict and any(_norm_cmd(x.value) in _ARGS_FROM_INPUT for x in seq[:i]):
-                return (f"'{name}' run by xargs/parallel takes its operands from input, which the guard "
+                return (Reason("pe.guards.destructive_run_xargs", f"'{name}' run by xargs/parallel takes its operands from input, which the guard "
                         "can't see; a delete or move of a protected path or an ancestor of one must be "
-                        "blocked. Use find ... -delete or list the paths.")
+                        "blocked. Use find ... -delete or list the paths."))
         for x in ops:
             paths = _word_paths(x, cwds)
             if paths is None:
                 if strict:
-                    return (f"'{name}' operand '{x.raw}': the guard can't tell which path it names "
+                    return (Reason("pe.guards.destructive_operand_tell", f"'{name}' operand '{x.raw}': the guard can't tell which path it names "
                             "(an unknown variable, a substitution, or a relative path after a cd it "
                             "can't follow), and a delete or move of a protected path or of an "
-                            "ancestor of one must be blocked. Write the path out.")
+                            "ancestor of one must be blocked. Write the path out."))
                 continue
             for p in paths:
                 what = (destroys_protected_reason(p, state_dir) if ancestors
                         else protected_reason(p, state_dir))
                 if what:
-                    return f"'{name}' would delete, move or overwrite '{p}' ({what})."
+                    return Reason("pe.guards.destructive_delete_move", f"'{name}' would delete, move or overwrite '{p}' ({what}).")
     return None
 
 
@@ -4535,16 +4535,16 @@ def _unknown_command_problem(seq: List[Word], cwds: Sequence[Optional[str]],
             if not x.known:
                 continue
             if hook_skip_spelling(x.value) or (short_n and x.value in HOOK_SKIP_SHORT):
-                return (f"'{w.raw}' can't be resolved to a command and is followed by a hook-skip "
-                        f"option ('{x.value}'); write the command out.")
+                return (Reason("pe.guards.unknown_command_resolved_followed", f"'{w.raw}' can't be resolved to a command and is followed by a hook-skip "
+                        f"option ('{x.value}'); write the command out."))
             if x.value.startswith("-"):
                 continue
             for p in _word_paths(x, cwds) or []:
                 what = destroys_protected_reason(p, state_dir)
                 if what:
-                    return (f"'{w.raw}' can't be resolved to a command and '{p}' follows it ({what}); "
+                    return (Reason("pe.guards.unknown_command_resolved_follows", f"'{w.raw}' can't be resolved to a command and '{p}' follows it ({what}); "
                             "if it were rm, mv, cp or similar, it would destroy that path. Write the "
-                            "command out.")
+                            "command out."))
     return None
 
 
@@ -4634,7 +4634,7 @@ def _win_shell_payload_problem(
     low_code = norm_code.lower()
     for m in _WIN_PROTECTED_MARKERS:
         if m in low_code:
-            return f"in '{shell_name}' code: references protected marker '{m}'."
+            return Reason("pe.guards.win_shell_payload_code_references", f"in '{shell_name}' code: references protected marker '{m}'.")
     known = [c for c in cwds if c is not None]
     try:
         tokens = shlex.split(norm_code)
@@ -4647,7 +4647,7 @@ def _win_shell_payload_problem(
             has_win_write = True
         if clean_tok and not clean_tok.startswith("-") and not (clean_tok.startswith("/") and len(clean_tok) <= 3):
             if any(_mentions_protected(clean_tok, c, state_dir) for c in known):
-                return f"in '{shell_name}' code: '{clean_tok}' targets a protected path."
+                return Reason("pe.guards.win_shell_payload_code_targets", f"in '{shell_name}' code: '{clean_tok}' targets a protected path.")
             for c in known:
                 try:
                     resolved = resolve(clean_tok, c)
@@ -4656,20 +4656,20 @@ def _win_shell_payload_problem(
                 if resolved:
                     what = destroys_protected_reason(resolved, state_dir)
                     if what and has_win_write:
-                        return f"in '{shell_name}' code: '{resolved}' ({what})."
+                        return Reason("pe.guards.win_shell_payload_code", f"in '{shell_name}' code: '{resolved}' ({what}).")
     if scope is not None and (has_win_write or ">" in norm_code):
         return (
-            f"scope lock: '{shell_name}' executes a write/redirection whose targets cannot be "
-            "verified against allowed_paths."
+            Reason("pe.guards.win_shell_payload_executes_redirection", f"scope lock: '{shell_name}' executes a write/redirection whose targets cannot be "
+            "verified against allowed_paths.")
         )
     if depth >= CHECK_BASH_MAX_DEPTH:
         return (
-            f"shell code nested more than {CHECK_BASH_MAX_DEPTH} levels deep ({shell_name}) "
-            "can't be checked; run the command directly."
+            Reason("pe.guards.win_shell_payload_code_nested", f"shell code nested more than {CHECK_BASH_MAX_DEPTH} levels deep ({shell_name}) "
+            "can't be checked; run the command directly.")
         )
     reason = _check_bash_text(norm_code, cwds, state_dir, agent_type, depth + 1, ifs, scope=scope)
     if reason:
-        return f"in the code run by '{shell_name}': {reason}"
+        return Reason("pe.guards.win_shell_payload_code_run", f"in the code run by '{shell_name}': {reason}")
     return None
 
 
@@ -4686,14 +4686,14 @@ def _opaque_win_shell_problem(
     known = [c for c in cwds if c is not None]
     if name in ("cscript", "wscript", "wsl"):
         if scope is not None:
-            return f"scope lock: '{name}' is an opaque Windows wrapper whose targets cannot be verified."
+            return Reason("pe.guards.opaque_win_shell_windows_wrapper", f"scope lock: '{name}' is an opaque Windows wrapper whose targets cannot be verified.")
         for w in args:
             if w.known:
                 norm_v = w.value.replace("\\", "/")
                 if any(m in norm_v.lower() for m in _WIN_PROTECTED_MARKERS):
-                    return f"'{name}' argument '{w.value}' references a protected path."
+                    return Reason("pe.guards.opaque_win_shell_argument_references", f"'{name}' argument '{w.value}' references a protected path.")
                 if any(_mentions_protected(norm_v, c, state_dir) for c in known):
-                    return f"'{name}' argument '{w.value}' targets a protected path."
+                    return Reason("pe.guards.opaque_win_shell_argument_targets", f"'{name}' argument '{w.value}' targets a protected path.")
         return None
     if name == "cmd":
         saw_c = False
@@ -4708,7 +4708,7 @@ def _opaque_win_shell_problem(
             if not saw_c:
                 if low == "/k":
                     if scope is not None:
-                        return "scope lock: 'cmd /k' is an opaque Windows wrapper whose commands cannot be verified."
+                        return Reason("pe.guards.opaque_win_shell_cmd_windows_wrapper_commands", "scope lock: 'cmd /k' is an opaque Windows wrapper whose commands cannot be verified.")
                     continue
                 if low == "/c":
                     saw_c = True
@@ -4719,20 +4719,20 @@ def _opaque_win_shell_problem(
                     continue
                 if low.startswith("/k") and len(norm_w) > 2:
                     if scope is not None:
-                        return "scope lock: 'cmd /k' is an opaque Windows wrapper whose commands cannot be verified."
+                        return Reason("pe.guards.opaque_win_shell_cmd_windows_wrapper_commands_2", "scope lock: 'cmd /k' is an opaque Windows wrapper whose commands cannot be verified.")
                     code_parts.append(norm_w[2:])
                     continue
                 if low.startswith("/"):
                     continue
                 if scope is not None:
-                    return "scope lock: 'cmd' without '/c' is an opaque Windows wrapper."
+                    return Reason("pe.guards.opaque_win_shell_cmd_without_windows_wrapper", "scope lock: 'cmd' without '/c' is an opaque Windows wrapper.")
                 code_parts.append(w.value)
             else:
                 code_parts.append(w.value)
         if not saw_c and scope is not None:
-            return "scope lock: 'cmd' without '/c' is an opaque Windows wrapper."
+            return Reason("pe.guards.opaque_win_shell_cmd_without_windows_wrapper_2", "scope lock: 'cmd' without '/c' is an opaque Windows wrapper.")
         if unk_code and scope is not None:
-            return "scope lock: 'cmd' code cannot be resolved to verify allowed_paths."
+            return Reason("pe.guards.opaque_win_shell_cmd_code", "scope lock: 'cmd' code cannot be resolved to verify allowed_paths.")
         if code_parts:
             return _win_shell_payload_problem(
                 name, " ".join(code_parts), cwds, state_dir, agent_type, depth, ifs, scope
@@ -4810,19 +4810,19 @@ def _opaque_win_shell_problem(
             unk_cmd = True
         break
     if saw_enc and scope is not None:
-        return f"scope lock: '{name}' with -EncodedCommand/-enc cannot be verified against allowed_paths."
+        return Reason("pe.guards.opaque_win_shell_encodedcommand_enc", f"scope lock: '{name}' with -EncodedCommand/-enc cannot be verified against allowed_paths.")
     if saw_file and scope is not None:
-        return f"scope lock: '{name}' with -File cannot be verified against allowed_paths."
+        return Reason("pe.guards.opaque_win_shell_file_verified", f"scope lock: '{name}' with -File cannot be verified against allowed_paths.")
     if unk_opt is not None and scope is not None:
-        return f"scope lock: '{name}' option '{unk_opt}' cannot be safely parsed to verify allowed_paths."
+        return Reason("pe.guards.opaque_win_shell_option_safely", f"scope lock: '{name}' option '{unk_opt}' cannot be safely parsed to verify allowed_paths.")
     if unk_cmd and scope is not None:
-        return f"scope lock: '{name}' command cannot be resolved to verify allowed_paths."
+        return Reason("pe.guards.opaque_win_shell_command_resolved", f"scope lock: '{name}' command cannot be resolved to verify allowed_paths.")
     for fv in file_vals:
         norm_fv = fv.replace("\\", "/")
         if any(m in norm_fv.lower() for m in _WIN_PROTECTED_MARKERS):
-            return f"'{name}' -File target '{fv}' references a protected path."
+            return Reason("pe.guards.opaque_win_shell_file_target_references", f"'{name}' -File target '{fv}' references a protected path.")
         if any(_mentions_protected(norm_fv, c, state_dir) for c in known):
-            return f"'{name}' -File target '{fv}' targets a protected path."
+            return Reason("pe.guards.opaque_win_shell_file_target_targets", f"'{name}' -File target '{fv}' targets a protected path.")
     if cmd_parts:
         return _win_shell_payload_problem(
             name, " ".join(cmd_parts), cwds, state_dir, agent_type, depth, ifs, scope
@@ -4862,14 +4862,14 @@ def _nested_shell_problem(seq: List[Word], cwds: List[Optional[str]], state_dir:
         if code is None:
             continue
         if unknown:
-            return (f"'{name}' would run code the guard can't know (an unknown variable or a "
-                    "substitution); write the code out.")
+            return (Reason("pe.guards.nested_shell_run_code", f"'{name}' would run code the guard can't know (an unknown variable or a "
+                    "substitution); write the code out."))
         if depth >= CHECK_BASH_MAX_DEPTH:
-            return (f"shell code nested more than {CHECK_BASH_MAX_DEPTH} levels deep (sh -c, eval) "
-                    "can't be checked; run the command directly.")
+            return (Reason("pe.guards.nested_shell_code_levels", f"shell code nested more than {CHECK_BASH_MAX_DEPTH} levels deep (sh -c, eval) "
+                    "can't be checked; run the command directly."))
         reason = _check_bash_text(code, cwds, state_dir, agent_type, depth + 1, ifs, scope=scope)
         if reason:
-            return f"in the code run by '{name}': {reason}"
+            return Reason("pe.guards.nested_shell_code_run", f"in the code run by '{name}': {reason}")
     return None
 
 
@@ -4899,16 +4899,16 @@ def _alias_problem(key: str, value: Optional[str]) -> Optional[str]:
     if not key.lower().startswith("alias."):
         return None
     if value is None:
-        return f"git alias '{key}' with a value the guard can't see (--config-env) may skip hooks."
+        return Reason("pe.guards.alias_git_value", f"git alias '{key}' with a value the guard can't see (--config-env) may skip hooks.")
     v = value.strip()
     if v.startswith("!"):
-        return (f"git alias '{key}' runs a shell command ('!...'), which the guard can't check; run "
-                "the command directly.")
+        return (Reason("pe.guards.alias_git_runs", f"git alias '{key}' runs a shell command ('!...'), which the guard can't check; run "
+                "the command directly."))
     words = v.split()
     if any(hook_skip_spelling(t) for t in words) or (
             words and words[0] in HOOK_SKIP_SHORT
             and any(re.fullmatch(r"-[A-Za-z]*n[A-Za-z]*", t) for t in words[1:])):
-        return f"git alias '{key}' skips git hooks; fix the failing check instead of bypassing it."
+        return Reason("pe.guards.alias_git_skips", f"git alias '{key}' skips git hooks; fix the failing check instead of bypassing it.")
     return None
 
 
@@ -4941,8 +4941,8 @@ def _check_git_scope(opts: List[Tuple[str, Optional[str]]], sub: Optional[str], 
             if t == "--":
                 break
             if t in ("--hard", "--merge", "--keep"):
-                return (f"scope lock: 'git reset {t}' discards uncommitted work across the "
-                        "repository during an active plan; revert specific in-scope files instead.")
+                return (Reason("pe.guards.git_scope_reset_discards", f"scope lock: 'git reset {t}' discards uncommitted work across the "
+                        "repository during an active plan; revert specific in-scope files instead."))
     elif sub == "clean":
         has_force = False
         has_dry = False
@@ -4961,8 +4961,8 @@ def _check_git_scope(opts: List[Tuple[str, Optional[str]]], sub: Optional[str], 
             operands.append(t)
         if has_force or not has_dry:
             if not operands:
-                return ("scope lock: 'git clean' without pathspecs deletes untracked/ignored "
-                        "files across the repository during an active plan.")
+                return (Reason("pe.guards.git_scope_clean_without", "scope lock: 'git clean' without pathspecs deletes untracked/ignored "
+                        "files across the repository during an active plan."))
             return _check_scope_paths("git clean", operands, git_cwds, scope)
     elif sub == "stash":
         action: Optional[str] = None
@@ -4982,12 +4982,12 @@ def _check_git_scope(opts: List[Tuple[str, Optional[str]]], sub: Optional[str], 
             break
         if action not in ("list", "show"):
             return (
-                "scope lock: mutating 'git stash' is disabled for Claude during an active plan "
+                Reason("pe.guards.stash_mutating", "scope lock: mutating 'git stash' is disabled for Claude during an active plan "
                 "(stash pop/apply cannot be statically verified against allowed_paths). "
                 "If pre-existing uncommitted files belong to this phase, use "
                 "`transition-phase <Pn> --status in_progress --allow-in-scope-dirty` after confirming "
                 "with the user; otherwise ask the user to stash unrelated work in their own shell "
-                "(never running ledger-cli.py themselves)."
+                "(never running ledger-cli.py themselves).")
             )
     elif sub == "checkout":
         if "--" in args:
@@ -5018,7 +5018,7 @@ def _check_git_scope(opts: List[Tuple[str, Optional[str]]], sub: Optional[str], 
         if path_hits:
             return _check_scope_paths("git checkout", path_hits, git_cwds, scope)
         if has_force:
-            return "scope lock: 'git checkout --force' without pathspecs discards work across the repository."
+            return Reason("pe.guards.git_scope_checkout_force", "scope lock: 'git checkout --force' without pathspecs discards work across the repository.")
     elif sub == "restore":
         operands = []
         skip = False
@@ -5150,7 +5150,7 @@ def _check_git_split(split: GitSplit, cwd: str, state_dir: Optional[str],
     globals_ = [x for t, v in opts for x in ((t,) if v is None else (t, v))]
     if any("core.hookspath" in t.lower() for t in globals_ + args):
         if not (sub == "config" and any(t in ("--get", "--get-all", "--list", "-l") for t in args)):
-            return "changing core.hooksPath disables git hooks; fix the failing hook instead."
+            return Reason("pe.guards.git_split_changing_core", "changing core.hooksPath disables git hooks; fix the failing hook instead.")
     for t, v in opts:
         name, eq, rest = t.partition("=")
         if name == "-c" and v is not None:
@@ -5159,14 +5159,14 @@ def _check_git_split(split: GitSplit, cwd: str, state_dir: Optional[str],
             if not reason:
                 dkey = _dangerous_git_config_key(key)
                 if dkey:
-                    reason = f"git -c setting '{dkey}' can execute arbitrary programs."
+                    reason = Reason("pe.guards.git_split_c_setting", f"git -c setting '{dkey}' can execute arbitrary programs.")
         elif name.startswith("-c") and not name.startswith("--") and len(name) > 2:
             key, eq2, val = name[2:].partition("=")
             reason = _alias_problem(key, val if eq2 else "")
             if not reason:
                 dkey = _dangerous_git_config_key(key)
                 if dkey:
-                    reason = f"git -c setting '{dkey}' can execute arbitrary programs."
+                    reason = Reason("pe.guards.git_split_c_attached_setting", f"git -c setting '{dkey}' can execute arbitrary programs.")
         elif name == "--config-env":
             spec = rest if eq else (v or "")
             key = spec.partition("=")[0]
@@ -5174,7 +5174,7 @@ def _check_git_split(split: GitSplit, cwd: str, state_dir: Optional[str],
             if not reason:
                 dkey = _dangerous_git_config_key(key)
                 if dkey:
-                    reason = f"git --config-env setting '{dkey}' can execute arbitrary programs."
+                    reason = Reason("pe.guards.git_split_config_env_setting", f"git --config-env setting '{dkey}' can execute arbitrary programs.")
         else:
             reason = None
         if reason:
@@ -5197,16 +5197,16 @@ def _check_git_split(split: GitSplit, cwd: str, state_dir: Optional[str],
                         return reason
                 dkey = _dangerous_git_config_key(t)
                 if dkey:
-                    return f"git config mutating '{dkey}' can execute arbitrary programs."
+                    return Reason("pe.guards.git_split_config_mutating", f"git config mutating '{dkey}' can execute arbitrary programs.")
     if sub in _GIT_REMOTE_EXEC_SUBS:
         for t in args:
             if t == "--":
                 break
             if _is_git_remote_exec_flag(t):
-                return f"git {sub} '{t}' overrides the remote helper program."
+                return Reason("pe.guards.git_split_overrides_remote", f"git {sub} '{t}' overrides the remote helper program.")
     if any(hook_skip_spelling(t) for t in args):
-        return ("--no-verify (in any spelling git accepts: exact, abbreviated, or as a negation) "
-                "skips git hooks; fix the failing check instead of bypassing it.")
+        return (Reason("pe.guards.git_split_no_verify_spelling", "--no-verify (in any spelling git accepts: exact, abbreviated, or as a negation) "
+                "skips git hooks; fix the failing check instead of bypassing it."))
     if sub in HOOK_SKIP_SHORT:
         value_letters = HOOK_SKIP_SHORT[sub]
         long_val = COMMIT_LONG_VAL if sub == "commit" else set()
@@ -5221,12 +5221,12 @@ def _check_git_split(split: GitSplit, cwd: str, state_dir: Optional[str],
             if t.startswith("-") and not t.startswith("--") and len(t) > 1:
                 flags = t[1:]
                 if "n" in flags:
-                    return f"git {sub} -n (--no-verify) skips git hooks."
+                    return Reason("pe.guards.git_split_no_verify_skips", f"git {sub} -n (--no-verify) skips git hooks.")
                 if flags[-1] in value_letters and "=" not in t:
                     skip = True
     if sub in ("rm", "clean", "checkout", "restore", "mv") and \
             any(_mentions_protected(a, cwd, state_dir) for a in args if not a.startswith("-")):
-        return f"git {sub} on a protected plan-engine path."
+        return Reason("pe.guards.git_split_protected_path", f"git {sub} on a protected plan-engine path.")
     if scope is not None:
         reason = _check_git_scope(opts, sub, args, cwd, cwds, redirects, redirect_kinds, env, scope)
         if reason:
@@ -5237,18 +5237,18 @@ def _check_git_split(split: GitSplit, cwd: str, state_dir: Optional[str],
 def _fallback_bash(cmd: str) -> Optional[str]:
     low = cmd.lower()
     if _HOOK_SKIP_RE.search(cmd):
-        return "--no-verify (or an abbreviation of it) skips git hooks."
+        return Reason("pe.guards.fallback_bash_no_verify", "--no-verify (or an abbreviation of it) skips git hooks.")
     if "core.hookspath" in low:
-        return "changing core.hooksPath disables git hooks."
+        return Reason("pe.guards.fallback_bash_changing_core", "changing core.hooksPath disables git hooks.")
     if "git" in low:
         for dkey in _DANGEROUS_GIT_CONFIG_EXACT:
             if dkey in low:
-                return f"git config setting '{dkey}' can execute arbitrary programs."
+                return Reason("pe.guards.fallback_bash_git_config", f"git config setting '{dkey}' can execute arbitrary programs.")
         if re.search(r"(?:^|\s)--(?:receive-pack|upload-pack|exec)(?:\s|=|$)", low):
-            return "git remote helper override (--receive-pack/--upload-pack/--exec) is blocked."
+            return Reason("pe.guards.fallback_bash_git_remote", "git remote helper override (--receive-pack/--upload-pack/--exec) is blocked.")
     if any(m in cmd for m in STATE_FILE_MARKERS) and re.search(
             r"(^|[\s;&|])(rm|mv|cp|tee|truncate|touch|chmod|ln|dd)\s|sed\s+-i|perl\s+-i|>", cmd):
-        return "unparseable command that appears to write a protected plan-engine path."
+        return Reason("pe.guards.fallback_bash_unparseable_command", "unparseable command that appears to write a protected plan-engine path.")
     return None
 
 
@@ -5367,8 +5367,8 @@ def _checked_readings(cmd: str, argv: List[str], *tables: OptTable,
     readings = _readings(argv, *tables, start=start)
     for r in readings:
         if r.unknown:
-            return (f"{cmd} {r.unknown[0]}: unknown or abbreviated option; use the full option name "
-                    "(the read-only verifier only accepts options it knows)."), readings
+            return (Reason("pe.guards.checked_readings_unknown_abbreviated", f"{cmd} {r.unknown[0]}: unknown or abbreviated option; use the full option name "
+                    "(the read-only verifier only accepts options it knows).")), readings
     return None, readings
 
 
@@ -5465,11 +5465,11 @@ def _sort_policy(argv: List[str]) -> Optional[str]:
     for r in readings:
         for t in r.tokens:
             if t == "--output" or t.startswith("--output="):
-                return f"sort {t} writes a file; the verifier is read-only."
+                return Reason("pe.guards.sort_writes_file", f"sort {t} writes a file; the verifier is read-only.")
             if t == "--compress-program" or t.startswith("--compress-program="):
-                return f"sort {t} runs a program; the verifier is read-only."
+                return Reason("pe.guards.sort_runs_program", f"sort {t} runs a program; the verifier is read-only.")
             if re.match(r"^-[^-]*o", t):  # -o, -ofile, -uo (knowingly also blocks -to)
-                return f"sort {t} (-o) writes a file; the verifier is read-only."
+                return Reason("pe.guards.sort_writes_file_2", f"sort {t} (-o) writes a file; the verifier is read-only.")
     return None
 
 
@@ -5479,8 +5479,8 @@ def _uniq_policy(argv: List[str]) -> Optional[str]:
         return problem
     for r in readings:
         if len(r.operands) > 1:
-            return (f"uniq with a second operand ('{r.operands[1]}') writes its output to that file; "
-                    "the verifier is read-only.")
+            return (Reason("pe.guards.uniq_second_operand", f"uniq with a second operand ('{r.operands[1]}') writes its output to that file; "
+                    "the verifier is read-only."))
     return None
 
 
@@ -5491,8 +5491,8 @@ def _tree_policy(argv: List[str]) -> Optional[str]:
     for r in readings:
         for t in r.tokens:
             if re.match(r"^-[^-]*[oR]", t):
-                return (f"tree {t} (-o writes a file, -R writes 00Tree.html files); "
-                        "the verifier is read-only.")
+                return (Reason("pe.guards.tree_writes_file", f"tree {t} (-o writes a file, -R writes 00Tree.html files); "
+                        "the verifier is read-only."))
     return None
 
 
@@ -5504,7 +5504,7 @@ def _rg_policy(argv: List[str]) -> Optional[str]:
         for t in r.tokens:
             for name in ("--pre", "--pre-glob", "--hostname-bin"):
                 if t == name or t.startswith(name + "="):
-                    return f"rg {name} runs a program; the verifier is read-only."
+                    return Reason("pe.guards.rg_runs_program", f"rg {name} runs a program; the verifier is read-only.")
     return None
 
 
@@ -5515,8 +5515,8 @@ def _file_policy(argv: List[str]) -> Optional[str]:
     for r in readings:
         for t in r.tokens:
             if t == "--compile" or re.match(r"^-[^-]*C", t):
-                return (f"file {t} (-C/--compile) writes a compiled magic file; "
-                        "the verifier is read-only.")
+                return (Reason("pe.guards.file_compile_writes", f"file {t} (-C/--compile) writes a compiled magic file; "
+                        "the verifier is read-only."))
     return None
 
 
@@ -5527,16 +5527,16 @@ def _date_policy(argv: List[str]) -> Optional[str]:
     for r in readings:
         for name, _value in r.opts:
             if name in ("-s", "--set"):
-                return f"date {name} sets the system clock; the verifier is read-only."
+                return Reason("pe.guards.date_sets_system", f"date {name} sets the system clock; the verifier is read-only.")
         # macOS date hands an operand after +FORMAT to setthetime() (with -f, parsed by strptime),
         # so only a single operand, the +FORMAT itself, is read-only.
         if len(r.operands) > 1:
-            return (f"date takes at most one operand, a +FORMAT; '{r.operands[1]}' would set the "
-                    "system clock. The verifier is read-only.")
+            return (Reason("pe.guards.date_takes_most", f"date takes at most one operand, a +FORMAT; '{r.operands[1]}' would set the "
+                    "system clock. The verifier is read-only."))
         for t in r.operands:
             if not t.startswith("+"):
-                return (f"date operand '{t}' sets the system clock (only +FORMAT operands are "
-                        "allowed); the verifier is read-only.")
+                return (Reason("pe.guards.date_operand_sets", f"date operand '{t}' sets the system clock (only +FORMAT operands are "
+                        "allowed); the verifier is read-only."))
     return None
 
 
@@ -5563,7 +5563,7 @@ def _find_policy(argv: List[str]) -> Optional[str]:
         t = argv[i]
         if t in FIND_VALUE_PRIMARIES:
             if i + 1 >= n:
-                return f"find {t} needs a value."
+                return Reason("pe.guards.find_needs_value", f"find {t} needs a value.")
             i += 2
             continue
         if t in FIND_FLAG_PRIMARIES:
@@ -5571,8 +5571,8 @@ def _find_policy(argv: List[str]) -> Optional[str]:
             continue
         what = (" writes a file or runs a program" if t in FIND_DANGER
                 else " is not on the verifier's find allowlist")
-        return (f"find {t}{what}; the read-only verifier accepts only -L/-H/-P before the start "
-                f"paths and the primaries {_FIND_LIST}.")
+        return (Reason("pe.guards.find_accepts_before", f"find {t}{what}; the read-only verifier accepts only -L/-H/-P before the start "
+                f"paths and the primaries {_FIND_LIST}."))
     return None
 
 
@@ -5593,12 +5593,12 @@ _PRINTF_GRAMMAR = ("the read-only verifier accepts printf only as printf FORMAT 
 
 def _printf_policy(argv: List[str]) -> Optional[str]:
     if len(argv) < 2:
-        return "printf needs a format; " + _PRINTF_GRAMMAR
+        return Reason("pe.guards.printf_needs_format", "printf needs a format; " + _PRINTF_GRAMMAR)
     fmt = argv[1]
     if fmt.startswith("-"):
-        return f"printf option '{fmt}' is not allowed (-v assigns a variable); " + _PRINTF_GRAMMAR
+        return Reason("pe.guards.printf_option_assigns", f"printf option '{fmt}' is not allowed (-v assigns a variable); " + _PRINTF_GRAMMAR)
     if fmt.startswith("~"):
-        return "printf format starting with '~' (tilde expansion) is not literal; " + _PRINTF_GRAMMAR
+        return Reason("pe.guards.printf_format_starting", "printf format starting with '~' (tilde expansion) is not literal; " + _PRINTF_GRAMMAR)
     i, n = 0, len(fmt)
     while i < n:
         c = fmt[i]
@@ -5606,7 +5606,7 @@ def _printf_policy(argv: List[str]) -> Optional[str]:
             if i + 1 < n and fmt[i + 1] in _PRINTF_ESCAPES:
                 i += 2
                 continue
-            return f"printf escape '{fmt[i:i + 2]}' is not allowed; " + _PRINTF_GRAMMAR
+            return Reason("pe.guards.printf_escape_accepts", f"printf escape '{fmt[i:i + 2]}' is not allowed; " + _PRINTF_GRAMMAR)
         if c != "%":
             i += 1
             continue
@@ -5625,9 +5625,9 @@ def _printf_policy(argv: List[str]) -> Optional[str]:
         if j < n and fmt[j] in _PRINTF_CONVERSIONS:
             i = j + 1
             continue
-        return (f"printf conversion '{fmt[i:j + 1]}' is not allowed (zsh evaluates numeric "
+        return (Reason("pe.guards.printf_conversion_zsh", f"printf conversion '{fmt[i:j + 1]}' is not allowed (zsh evaluates numeric "
                 "conversions and '*' width/precision arguments as arithmetic, which can run "
-                "commands); " + _PRINTF_GRAMMAR)
+                "commands); " + _PRINTF_GRAMMAR))
     return None
 
 
@@ -5646,19 +5646,19 @@ def _test_policy(argv: List[str]) -> Optional[str]:
     args = argv[1:]
     if argv[0] == "[":
         if not args or args[-1] != "]":
-            return "'[' needs a closing ']' as its last argument."
+            return Reason("pe.guards.test_needs_closing", "'[' needs a closing ']' as its last argument.")
         args = args[:-1]
     for t in args:
         if (t.startswith("-") and t not in TEST_DASH_OPS) or t in TEST_REJECTED_OPS:
-            return (f"{argv[0]} operator '{t}' is not allowed (zsh evaluates -t's and -v's operands, "
+            return (Reason("pe.guards.test_operator_zsh", f"{argv[0]} operator '{t}' is not allowed (zsh evaluates -t's and -v's operands, "
                     "which can run commands); the read-only verifier accepts only the operators "
-                    f"{' '.join(sorted(TEST_DASH_OPS | TEST_OTHER_OPS))}.")
+                    f"{' '.join(sorted(TEST_DASH_OPS | TEST_OTHER_OPS))}."))
     return None
 
 
 def _env_policy(argv: List[str]) -> Optional[str]:
     if len(argv) > 1:
-        return "env may only be used without arguments."
+        return Reason("pe.guards.env_used_without", "env may only be used without arguments.")
     return None
 
 
@@ -5677,11 +5677,11 @@ GIT_BRANCH_OPTS = OptTable(
 def _git_branch_policy(args: List[str]) -> Optional[str]:
     problem, readings = _checked_readings("git branch", args, GIT_BRANCH_OPTS, start=0)
     if problem:
-        return problem + " Only listing branches is allowed."
+        return Reason("pe.guards.git_branch_listing_branches", problem + " Only listing branches is allowed.")
     for r in readings:
         if r.operands and not any(name == "--list" for name, _v in r.opts):
-            return (f"git branch '{r.operands[0]}' would create a branch; only listing branches is "
-                    "allowed (patterns need --list).")
+            return (Reason("pe.guards.git_branch_create_listing", f"git branch '{r.operands[0]}' would create a branch; only listing branches is "
+                    "allowed (patterns need --list)."))
     return None
 
 
@@ -5809,14 +5809,14 @@ def _git_repo_problem(cwd: str, opts: List[str], pager_off: bool, depth: int,
     writable_why = ("the read-only verifier may write there (a temp dir outside the project), so the "
                     "file could change between this check and git running; git is refused.")
     if verifier_writable(cwd, root, scratchpad_dir=scratchpad_dir):
-        return f"git would run in {cwd}, which the verifier can write to: {writable_why}"
+        return Reason("pe.guards.git_repo_run", f"git would run in {cwd}, which the verifier can write to: {writable_why}")
     out = _git_run([*opts, "config", "--list", "--show-scope", "--show-origin", "-z"], cwd)
     if out is None:
         # Fail closed: a directory or git dir that does not exist yet may be created earlier in
         # the same command (mkdir, a redirect), and git would then read its configuration.
-        return (f"could not read the git configuration for '{cwd}' (git config --list failed), so "
+        return (Reason("pe.guards.git_repo_configuration_config", f"could not read the git configuration for '{cwd}' (git config --list failed), so "
                 "the guard can't rule out a configured program; the verifier's git command is "
-                "refused.")
+                "refused."))
     fields = out.decode("utf-8", "replace").split("\0")
     entries: List[Tuple[Optional[str], str, Optional[str]]] = []   # (origin file, key, value)
     for k in range(0, len(fields) - 2, 3):
@@ -5830,16 +5830,16 @@ def _git_repo_problem(cwd: str, opts: List[str], pager_off: bool, depth: int,
     for key, value in final.items():
         hit = git_program_entry(key, value)
         if hit and not (hit[0] == "pager" and pager_off):
-            return (f"the git configuration sets '{key}' ({hit[1]}), so this git command could run a "
+            return (Reason("pe.guards.git_repo_configuration_sets", f"the git configuration sets '{key}' ({hit[1]}), so this git command could run a "
                     "program the repository configured; the read-only verifier refuses git here. "
                     "Inspect the files with cat/rg instead, or ask the orchestrator to declare the "
-                    "check as a verify command.")
+                    "check as a verify command."))
     for origin, key, value in entries:
         if origin and verifier_writable(origin, root, scratchpad_dir=scratchpad_dir):
-            return f"git reads the configuration file {origin}: {writable_why}"
+            return Reason("pe.guards.git_repo_reads_configuration", f"git reads the configuration file {origin}: {writable_why}")
         for target in _config_path_values(key, value or "", origin, cwd):
             if verifier_writable(target, root, scratchpad_dir=scratchpad_dir):
-                return f"the git configuration entry '{key}' points at {target}: {writable_why}"
+                return Reason("pe.guards.git_repo_configuration_entry", f"the git configuration entry '{key}' points at {target}: {writable_why}")
     safe = ["-c", "core.fsmonitor=false", *opts]
     dirs = _git_run([*safe, "rev-parse", "--path-format=absolute", "--absolute-git-dir",
                      "--git-common-dir", "--git-path", "hooks"], cwd)
@@ -5850,11 +5850,11 @@ def _git_repo_problem(cwd: str, opts: List[str], pager_off: bool, depth: int,
         if verifier_writable(p, root, scratchpad_dir=scratchpad_dir) or verifier_writable(
             os.path.join(p, "config"), root, scratchpad_dir=scratchpad_dir
         ):
-            return f"the repository's {what} {p} is somewhere {writable_why}"
+            return Reason("pe.guards.git_repo_repositorys_somewhere", f"the repository's {what} {p} is somewhere {writable_why}")
     for name in _GIT_INDEX_HOOKS:
         if os.path.exists(os.path.join(hooks_dir, name)):
-            return (f"the repository has a {name} hook ({hooks_dir}), which git runs when it "
-                    "refreshes the index (git status); the read-only verifier refuses git here.")
+            return (Reason("pe.guards.git_repo_repository_hook", f"the repository has a {name} hook ({hooks_dir}), which git runs when it "
+                    "refreshes the index (git status); the read-only verifier refuses git here."))
     top = _git_run([*safe, "rev-parse", "--show-toplevel"], cwd)
     if top is None:
         return None  # bare repository: no work tree, no submodule checkouts
@@ -5862,10 +5862,10 @@ def _git_repo_problem(cwd: str, opts: List[str], pager_off: bool, depth: int,
     if verifier_writable(top_dir, root, scratchpad_dir=scratchpad_dir) or verifier_writable(
         os.path.join(top_dir, ".gitattributes"), root, scratchpad_dir=scratchpad_dir
     ):
-        return f"the work tree {top_dir} (its .gitattributes) is somewhere {writable_why}"
+        return Reason("pe.guards.git_repo_work_tree", f"the work tree {top_dir} (its .gitattributes) is somewhere {writable_why}")
     staged = _git_run([*safe, "ls-files", "--stage", "-z"], cwd)
     if staged is None:
-        return "could not list the repository's index (git ls-files failed); git is refused."
+        return Reason("pe.guards.git_repo_list_repositorys", "could not list the repository's index (git ls-files failed); git is refused.")
     for entry in staged.decode("utf-8", "replace").split("\0"):
         meta, tab, path = entry.partition("\t")
         if not tab or not meta.startswith("160000 "):
@@ -5874,10 +5874,10 @@ def _git_repo_problem(cwd: str, opts: List[str], pager_off: bool, depth: int,
         if not os.path.exists(os.path.join(sub_dir, ".git")):
             continue  # not checked out: git runs nothing there
         if depth >= GIT_PROBE_MAX_DEPTH:
-            return f"submodules nested deeper than {GIT_PROBE_MAX_DEPTH} levels can't be checked."
+            return Reason("pe.guards.git_repo_submodules_nested", f"submodules nested deeper than {GIT_PROBE_MAX_DEPTH} levels can't be checked.")
         reason = _git_repo_problem(sub_dir, [], pager_off, depth + 1, root, scratchpad_dir=scratchpad_dir)
         if reason:
-            return f"in submodule '{path}': {reason}"
+            return Reason("pe.guards.git_repo_submodule", f"in submodule '{path}': {reason}")
     return None
 
 
@@ -5963,13 +5963,13 @@ def git_config_program_problem(argv: List[str], cwds: Sequence[Optional[str]],
     pager_off = any(t in ("-P", "--no-pager") for t, _v in _git_split(argv)[0])
     for c in cwds:
         if c is None:
-            return ("git after a cd to a directory the guard can't resolve: it can't check which "
-                    "repository's configuration git would read. Write the directory out.")
+            return (Reason("pe.guards.git_config_program_after_cd", "git after a cd to a directory the guard can't resolve: it can't check which "
+                    "repository's configuration git would read. Write the directory out."))
         for d, opts in _git_probe_plans(argv, kinds or [], c):
             if d is None:
-                return ("a git -C, --git-dir or --work-tree path does not exist (yet) or can't be "
+                return (Reason("pe.guards.git_config_program_dir_work", "a git -C, --git-dir or --work-tree path does not exist (yet) or can't be "
                         "resolved, so the guard can't check which repository's configuration git "
-                        "would read; the read-only verifier refuses it.")
+                        "would read; the read-only verifier refuses it."))
             reason = _git_repo_problem(d, opts, pager_off, 0, root, scratchpad_dir=scratchpad_dir)
             if reason:
                 return reason
@@ -5983,18 +5983,19 @@ def _git_policy(argv: List[str]) -> Optional[str]:
     opts, sub, args = _git_split(argv)
     for tok, _value in opts:
         if _git_global_arity(tok) is None:
-            return (f"git {tok}: unknown or abbreviated option; use the full option name "
-                    "(the read-only verifier only accepts options it knows).")
+            return (Reason("pe.guards.git_unknown_abbreviated", f"git {tok}: unknown or abbreviated option; use the full option name "
+                    "(the read-only verifier only accepts options it knows)."))
         reason = GIT_GLOBAL_OPTS[tok.partition("=")[0]][1]
         if reason:
-            return reason if reason.startswith("git ") else f"git {tok} {reason}"
+            return (Reason("pe.guards.git_global_option_refused", reason) if reason.startswith("git ")
+                    else Reason("pe.guards.git_global_option_not_allowed", f"git {tok} {reason}"))
     if sub not in GIT_READONLY:
-        return f"git {sub} is not read-only."
+        return Reason("pe.guards.git_not_readonly", f"git {sub} is not read-only.")
     if any(a.startswith("--output") for a in args):
-        return "git --output writes a file."
+        return Reason("pe.guards.git_output_writes", "git --output writes a file.")
     if "--help" in args:
-        return ("git <subcommand> --help runs the help viewer (man or a browser), which the "
-                "configuration can replace; use -h for the usage text.")
+        return (Reason("pe.guards.git_subcommand_help", "git <subcommand> --help runs the help viewer (man or a browser), which the "
+                "configuration can replace; use -h for the usage text."))
     if sub == "grep":
         problem, readings = _checked_readings("git grep", args, GIT_GREP_OPTS, start=0)
         if problem:
@@ -6002,7 +6003,7 @@ def _git_policy(argv: List[str]) -> Optional[str]:
         for r in readings:
             for a in r.tokens:
                 if a.startswith("--open-files-in-pager") or re.match(r"^-[^-]*O", a):
-                    return f"git grep {a} (-O/--open-files-in-pager) runs a pager command."
+                    return Reason("pe.guards.git_grep_open", f"git grep {a} (-O/--open-files-in-pager) runs a pager command.")
     if sub == "branch":
         return _git_branch_policy(args)
     if sub == "reflog":
@@ -6010,8 +6011,8 @@ def _git_policy(argv: List[str]) -> Optional[str]:
         # subcommand, and a ref literally named 'expire' is not worth the ambiguity.
         for a in args:
             if a in GIT_REFLOG_WRITERS:
-                return (f"git reflog {a} rewrites or deletes reflog entries; only listing (git reflog "
-                        "[show|list|exists] ...) is allowed.")
+                return (Reason("pe.guards.git_reflog_rewrites", f"git reflog {a} rewrites or deletes reflog entries; only listing (git reflog "
+                        "[show|list|exists] ...) is allowed."))
     return None
 
 
@@ -6072,10 +6073,10 @@ def _sed_part(s: str, i: int, regex: bool) -> Tuple[Optional[int], Optional[str]
     while i < n:
         c = s[i]
         if c in "\n\r":
-            return None, "sed script contains a newline or CR; " + _SED_GRAMMAR
+            return None, Reason("pe.guards.sed_part_script_contains", "sed script contains a newline or CR; " + _SED_GRAMMAR)
         if c == "\\":
             if i + 1 >= n or s[i + 1] in "\n\r":
-                return None, "sed script has a backslash at the end of a line; " + _SED_GRAMMAR
+                return None, Reason("pe.guards.sed_part_script_backslash", "sed script has a backslash at the end of a line; " + _SED_GRAMMAR)
             i += 2
             continue
         if c == "/":
@@ -6083,13 +6084,13 @@ def _sed_part(s: str, i: int, regex: bool) -> Tuple[Optional[int], Optional[str]
         if regex and c == "[":
             j = _sed_bracket_end(s, i)
             if j is None:
-                return None, ("sed bracket expression [...] must close before the next '/' and "
+                return None, (Reason("pe.guards.sed_part_bracket_expression", "sed bracket expression [...] must close before the next '/' and "
                               "contain no '/' or backslash (GNU and BSD sed split it differently); "
-                              + _SED_GRAMMAR)
+                              + _SED_GRAMMAR))
             i = j
             continue
         i += 1
-    return None, "sed script has an unterminated /.../ part; " + _SED_GRAMMAR
+    return None, Reason("pe.guards.sed_part_script_unterminated", "sed script has an unterminated /.../ part; " + _SED_GRAMMAR)
 
 
 def _sed_address(s: str, i: int) -> Tuple[Optional[int], Optional[str]]:
@@ -6111,20 +6112,20 @@ def _sed_unexpected(s: str, i: int, where: str) -> str:
     where: 'command', 'range' (after ','), 'p' or 's' (after that command)."""
     if i >= len(s):
         what = "a second address" if where == "range" else "a command (p or s)"
-        return f"sed script ends where {what} is required; " + _SED_GRAMMAR
+        return Reason("pe.guards.sed_unexpected_script_ends", f"sed script ends where {what} is required; " + _SED_GRAMMAR)
     c = s[i]
     if c in " \t":
-        return ("blank outside RE/REPL in the sed script (e.g. BSD sed reads 's/a/b/ w f' as the w "
-                "flag); " + _SED_GRAMMAR)
+        return (Reason("pe.guards.sed_unexpected_blank_outside", "blank outside RE/REPL in the sed script (e.g. BSD sed reads 's/a/b/ w f' as the w "
+                "flag); " + _SED_GRAMMAR))
     hint = (" (it writes a file)" if c in "wW" else " (it runs a shell command)" if c == "e"
             else "")
     if where == "s":
-        return f"sed s///{c} flag is not allowed{hint}; " + _SED_GRAMMAR
+        return Reason("pe.guards.sed_unexpected_flag_accepts", f"sed s///{c} flag is not allowed{hint}; " + _SED_GRAMMAR)
     if where == "p":
-        return f"'{c}' after the sed p command is not allowed{hint}; " + _SED_GRAMMAR
+        return Reason("pe.guards.sed_unexpected_after_command", f"'{c}' after the sed p command is not allowed{hint}; " + _SED_GRAMMAR)
     if where == "range":
-        return f"'{c}' after ',' is not a sed address; " + _SED_GRAMMAR
-    return f"sed command '{c}' is not allowed{hint}; " + _SED_GRAMMAR
+        return Reason("pe.guards.sed_unexpected_after_address", f"'{c}' after ',' is not a sed address; " + _SED_GRAMMAR)
+    return Reason("pe.guards.sed_unexpected_command_accepts", f"sed command '{c}' is not allowed{hint}; " + _SED_GRAMMAR)
 
 
 def sed_allowlist_problem(script: str) -> Optional[str]:
@@ -6147,7 +6148,7 @@ def sed_allowlist_problem(script: str) -> Optional[str]:
             after = "p"
         elif i < n and s[i] == "s":
             if i + 1 >= n or s[i + 1] != "/":
-                return "sed s command must use the '/' delimiter; " + _SED_GRAMMAR
+                return Reason("pe.guards.sed_allowlist_command_delimiter", "sed s command must use the '/' delimiter; " + _SED_GRAMMAR)
             j, err = _sed_part(s, i + 2, regex=True)
             if j is None:
                 return err
@@ -6182,7 +6183,7 @@ def _sed_option_problem(t: str) -> str:
         hint = " (unknown option)"
     else:
         hint = ""
-    return f"sed option '{t}' is not allowed{hint}; " + _SED_OPTIONS
+    return Reason("pe.guards.sed_option_accepts_options", f"sed option '{t}' is not allowed{hint}; " + _SED_OPTIONS)
 
 
 def _sed_policy(argv: List[str]) -> Optional[str]:
@@ -6193,7 +6194,7 @@ def _sed_policy(argv: List[str]) -> Optional[str]:
         t = argv[i]
         if t == "-e":
             if i + 1 >= n:
-                return "sed -e needs a script; " + _SED_OPTIONS
+                return Reason("pe.guards.sed_needs_script_accepts_options", "sed -e needs a script; " + _SED_OPTIONS)
             scripts.append(argv[i + 1])
             i += 2
             continue
@@ -6203,16 +6204,16 @@ def _sed_policy(argv: List[str]) -> Optional[str]:
             continue
         return _sed_option_problem(t)
     if not has_n:
-        return "only 'sed -n' is allowed; " + _SED_OPTIONS
+        return Reason("pe.guards.sed_accepts_options", "only 'sed -n' is allowed; " + _SED_OPTIONS)
     operands = argv[i:]
     if not scripts:
         if not operands:
-            return "sed needs a script; " + _SED_GRAMMAR
+            return Reason("pe.guards.sed_needs_script_accepts_scripts", "sed needs a script; " + _SED_GRAMMAR)
         scripts, operands = [operands[0]], operands[1:]
     for f in operands:
         if f.startswith("-"):
-            return (f"sed operand '{f}' starts with '-' (GNU sed would read it as an option); "
-                    + _SED_OPTIONS)
+            return (Reason("pe.guards.sed_operand_starts", f"sed operand '{f}' starts with '-' (GNU sed would read it as an option); "
+                    + _SED_OPTIONS))
     for sc in scripts:
         problem = sed_allowlist_problem(sc)
         if problem:
@@ -6241,18 +6242,18 @@ _AWK_PRINT_RE = re.compile(r"\bprintf?\b")
 def awk_program_problem(prog: str) -> Optional[str]:
     for word in ("system", "getline"):
         if word in prog:
-            return f"awk program contains '{word}', which runs a command; not allowed for the verifier."
+            return Reason("pe.guards.awk_program_contains_runs", f"awk program contains '{word}', which runs a command; not allowed for the verifier.")
     if "|" in prog:
-        return ("awk program contains '|' (a pipe to or from a command, or ||); not allowed for the "
-                "verifier.")
+        return (Reason("pe.guards.awk_program_contains_pipe", "awk program contains '|' (a pipe to or from a command, or ||); not allowed for the "
+                "verifier."))
     if "@" in prog:
-        return ("awk program contains '@' (gawk @load/@include or an indirect function call); not "
-                "allowed for the verifier.")
+        return (Reason("pe.guards.awk_program_contains_gawk", "awk program contains '@' (gawk @load/@include or an indirect function call); not "
+                "allowed for the verifier."))
     m = _AWK_PRINT_RE.search(prog)
     if m and ">" in prog[m.start():]:
-        return ("awk program has a '>' after print/printf, which may redirect output into a file; "
+        return (Reason("pe.guards.awk_program_after_print", "awk program has a '>' after print/printf, which may redirect output into a file; "
                 "not allowed for the verifier. A comparison after a print is refused too, e.g. "
-                "print ($1 > 5): compute it first (x = ($1 > 5)) or compare before the print.")
+                "print ($1 > 5): compute it first (x = ($1 > 5)) or compare before the print."))
     return None
 
 
@@ -6271,27 +6272,27 @@ def _awk_policy(argv: List[str]) -> Optional[str]:
             name = t.partition("=")[0]
             for short, long_ in _AWK_FILE_OPTS.items():
                 if name == long_:
-                    return (f"{cmd} {name} ({short}) reads program text or an extension from a file the "
-                            "guard can't check; " + _AWK_OPTIONS)
-            return (f"{cmd} {t}: not accepted; no long option is, by full option name or "
-                    "abbreviated; " + _AWK_OPTIONS)
+                    return (Reason("pe.guards.awk_reads_program_text_extension", f"{cmd} {name} ({short}) reads program text or an extension from a file the "
+                            "guard can't check; " + _AWK_OPTIONS))
+            return (Reason("pe.guards.awk_accepted_no", f"{cmd} {t}: not accepted; no long option is, by full option name or "
+                    "abbreviated; " + _AWK_OPTIONS))
         letter = t[:2]
         if letter in ("-F", "-v"):
             i += 1 if len(t) > 2 else 2
             if i > len(argv):
-                return f"{cmd} {letter} needs a value; " + _AWK_OPTIONS
+                return Reason("pe.guards.awk_needs_value", f"{cmd} {letter} needs a value; " + _AWK_OPTIONS)
             continue
         if letter in _AWK_FILE_OPTS:
-            return (f"{cmd} {letter} ({_AWK_FILE_OPTS[letter]}) reads program text or an extension from "
-                    "a file the guard can't check; " + _AWK_OPTIONS)
-        return f"{cmd} {t}: unknown option (-{t[1:2]}); " + _AWK_OPTIONS
+            return (Reason("pe.guards.awk_reads_program_text_extension_2", f"{cmd} {letter} ({_AWK_FILE_OPTS[letter]}) reads program text or an extension from "
+                    "a file the guard can't check; " + _AWK_OPTIONS))
+        return Reason("pe.guards.awk_unknown_option", f"{cmd} {t}: unknown option (-{t[1:2]}); " + _AWK_OPTIONS)
     if i >= len(argv):
-        return f"{cmd} needs a program operand; " + _AWK_OPTIONS
+        return Reason("pe.guards.awk_needs_program", f"{cmd} needs a program operand; " + _AWK_OPTIONS)
     program = argv[i]
     for f in argv[i + 1:]:
         if f.startswith("-") and f != "-":
-            return (f"{cmd} operand '{f}' starts with '-' (a permuting getopt would read it as an "
-                    "option); " + _AWK_OPTIONS)
+            return (Reason("pe.guards.awk_operand_starts", f"{cmd} operand '{f}' starts with '-' (a permuting getopt would read it as an "
+                    "option); " + _AWK_OPTIONS))
     return awk_program_problem(program)
 
 
@@ -6312,11 +6313,11 @@ def mkdir_operands(argv: List[str]) -> Tuple[Optional[str], List[int]]:
             break
         if t.startswith("-") and t != "-":
             if ops:
-                return (f"mkdir option '{t}' after an operand (a permuting getopt reads it as an "
-                        "option, BSD mkdir as a directory); " + _MKDIR_OPTIONS), []
+                return (Reason("pe.guards.mkdir_operands_option_after", f"mkdir option '{t}' after an operand (a permuting getopt reads it as an "
+                        "option, BSD mkdir as a directory); " + _MKDIR_OPTIONS)), []
             if t.startswith("--"):
-                return (f"mkdir {t}: not accepted; no long option is, by full option name or "
-                        "abbreviated; " + _MKDIR_OPTIONS), []
+                return (Reason("pe.guards.mkdir_operands_accepted_no", f"mkdir {t}: not accepted; no long option is, by full option name or "
+                        "abbreviated; " + _MKDIR_OPTIONS)), []
             k = 1
             while k < len(t):
                 ch = t[k]
@@ -6327,15 +6328,15 @@ def mkdir_operands(argv: List[str]) -> Tuple[Optional[str], List[int]]:
                     if k + 1 == len(t):
                         i += 1
                         if i >= len(argv):
-                            return "mkdir -m needs a MODE; " + _MKDIR_OPTIONS, []
+                            return Reason("pe.guards.mkdir_operands_needs_mode", "mkdir -m needs a MODE; " + _MKDIR_OPTIONS), []
                     break
-                return f"mkdir -{ch} in '{t}' is not accepted; " + _MKDIR_OPTIONS, []
+                return Reason("pe.guards.mkdir_operands_accepted_accepts", f"mkdir -{ch} in '{t}' is not accepted; " + _MKDIR_OPTIONS), []
             i += 1
             continue
         ops.append(i)
         i += 1
     if not ops:
-        return "mkdir needs a directory operand; " + _MKDIR_OPTIONS, []
+        return Reason("pe.guards.mkdir_operands_needs_directory", "mkdir needs a directory operand; " + _MKDIR_OPTIONS), []
     return None, ops
 
 
@@ -6724,9 +6725,9 @@ def temp_write_problem(
 ) -> Optional[str]:
     """None if the verifier may write to target (see above), else the reason."""
     if not root:
-        return "the project root is unknown, so the verifier may not write anywhere."
+        return Reason("pe.guards.temp_write_project_root", "the project root is unknown, so the verifier may not write anywhere.")
     if SUBST_WORD in target:
-        return "a substitution in a write target can name any file; write the path out."
+        return Reason("pe.guards.temp_write_substitution_target", "a substitution in a write target can name any file; write the path out.")
     kinds = kinds or "u" * len(target)
     win = _is_win()
     hp = harness_platform()
@@ -6742,28 +6743,28 @@ def temp_write_problem(
             if tmp and hp is not None and win:
                 tmp = hp.msys_to_win_path(tmp, force_win32=True)
             if not tmp or not _is_abs(tmp):
-                return f"{var_name} is not set to an absolute path in the hook's environment."
+                return Reason("pe.guards.temp_write_set_absolute", f"{var_name} is not set to an absolute path in the hook's environment.")
             base, rest = tmp, target[len(p):]
             break
     if base is None and not (target.startswith("/") or (win and _WIN_ABS_RE.match(target))):
-        return ("the read-only verifier may write only to \"$TMPDIR/...\" or an absolute path under "
-                "/tmp or $TMPDIR, never into the project.")
+        return (Reason("pe.guards.temp_write_tmpdir_absolute", "the read-only verifier may write only to \"$TMPDIR/...\" or an absolute path under "
+                "/tmp or $TMPDIR, never into the project."))
     bad = sorted(set(rest) & set(_TEMP_BAD_CHARS))
     if bad:
-        return (f"{''.join(bad)!r} in the write target: no other expansion, glob or substitution is "
-                "allowed after $TMPDIR/; write the path out.")
+        return (Reason("pe.guards.temp_write_target_no", f"{''.join(bad)!r} in the write target: no other expansion, glob or substitution is "
+                "allowed after $TMPDIR/; write the path out."))
     if ".." in rest.split("/"):
-        return "a '..' component in the write target is not allowed."
+        return Reason("pe.guards.temp_write_component_target", "a '..' component in the write target is not allowed.")
     joined = os.path.join(base, rest) if base else rest
     real = _canon(joined)
     # The specific reasons first: where the system temp dir lives must not change which one is given.
     if under(real, _canon(root)):
-        return f"{real} is inside the project root {root}."
+        return Reason("pe.guards.temp_write_inside_project", f"{real} is inside the project root {root}.")
     if under(real, _canon(plan_home())):
-        return f"{real} is inside the plan state home."
+        return Reason("pe.guards.temp_write_inside_state", f"{real} is inside the plan state home.")
     what = protected_reason(real, None)
     if what:
-        return f"{real} is {what}."
+        return Reason("pe.guards.temp_write_protected", f"{real} is {what}.")
     allowed_bases = list(_temp_bases())
     if scratchpad_dir:
         scratch_norm = hp.msys_to_win_path(scratchpad_dir, force_win32=True) if (hp is not None and win) else scratchpad_dir
@@ -6773,8 +6774,8 @@ def temp_write_problem(
                 allowed_bases.append(scratch_real)
     if not any(under(real, b) for b in allowed_bases):
         if scratchpad_dir:
-            return f"{real} is not under /tmp, $TMPDIR, or scratchpad_dir."
-        return f"{real} is not under /tmp or $TMPDIR."
+            return Reason("pe.guards.temp_write_under_tmp_tmpdir_scratchpad", f"{real} is not under /tmp, $TMPDIR, or scratchpad_dir.")
+        return Reason("pe.guards.temp_write_under_tmp_tmpdir", f"{real} is not under /tmp or $TMPDIR.")
     return None
 
 
@@ -6802,13 +6803,13 @@ _VAR_NAME_RE = re.compile(r"[a-z][a-z0-9_]*")
 def var_name_problem(name: str, kinds: str) -> Optional[str]:
     """None if for/read may assign the shell variable `name`, else the reason."""
     if set(kinds or "u") - {"u"} or not _VAR_NAME_RE.fullmatch(name):
-        return (f"shell variable name '{name}': for/read in the read-only verifier may assign only "
+        return (Reason("pe.guards.var_name_shell_variable_assign", f"shell variable name '{name}': for/read in the read-only verifier may assign only "
                 "unquoted lowercase names ([a-z][a-z0-9_]*); an uppercase name can be PATH, IFS, "
-                "TMPDIR, HOME or PLAN_ENGINE_CLI, which change what later commands run or write.")
+                "TMPDIR, HOME or PLAN_ENGINE_CLI, which change what later commands run or write."))
     if name in SHELL_SPECIAL_NAMES or name in os.environ:
-        return (f"shell variable '{name}' already has a meaning (a zsh special parameter or an "
+        return (Reason("pe.guards.var_name_shell_variable_already", f"shell variable '{name}' already has a meaning (a zsh special parameter or an "
                 "environment variable); assigning it in for/read could change what later commands "
-                "run or write. Use another name.")
+                "run or write. Use another name."))
     return None
 
 
@@ -6818,8 +6819,8 @@ def read_problem(argv: List[str], kinds: List[str]) -> Optional[str]:
         if word.startswith("-"):
             if re.fullmatch(r"-r+", word):
                 continue
-            return (f"read option '{word}' is not accepted; the read-only verifier accepts only "
-                    "read [-r] NAME...")
+            return (Reason("pe.guards.read_option_accepted", f"read option '{word}' is not accepted; the read-only verifier accepts only "
+                    "read [-r] NAME..."))
         problem = var_name_problem(word, wk)
         if problem:
             return problem
@@ -6871,13 +6872,13 @@ def _strip_keywords(seg: Segment) -> None:
 def _for_problem(seg: Segment) -> Optional[str]:
     argv, kinds = seg.argv, seg.argv_kinds
     if len(argv) < 2:
-        return "for needs a NAME; the read-only verifier accepts for NAME [in WORD...]."
+        return Reason("pe.guards.for_needs_name", "for needs a NAME; the read-only verifier accepts for NAME [in WORD...].")
     problem = var_name_problem(argv[1], kinds[1])
     if problem:
         return problem
     if len(argv) > 2 and not (argv[2] == "in" and _unquoted(kinds[2])):
-        return ("the read-only verifier accepts only `for NAME` or `for NAME in WORD...` (one name; "
-                "not zsh's `for a b in ...`).")
+        return (Reason("pe.guards.for_accepts_name", "the read-only verifier accepts only `for NAME` or `for NAME in WORD...` (one name; "
+                "not zsh's `for a b in ...`)."))
     return None
 
 
@@ -6920,9 +6921,9 @@ def literal_subscript_problem(word: str) -> Optional[str]:
     """'${' or '$NAME[' in any quoting (checked last, so command-specific reasons come first)."""
     m = _SUBSCRIPT_RE.search(word)
     if m:
-        return (f"parameter expansion '{m.group(0)}' in '{word}' (a ${{...}} or $[...] expansion or a NAME[...] "
+        return (Reason("pe.guards.literal_subscript_parameter_expansion", f"parameter expansion '{m.group(0)}' in '{word}' (a ${{...}} or $[...] expansion or a NAME[...] "
                 "subscript, which zsh evaluates as arithmetic and can run a command) is not allowed "
-                "for the read-only verifier, in any quoting.")
+                "for the read-only verifier, in any quoting."))
     return None
 
 
@@ -6942,10 +6943,10 @@ def expansion_problem(word: str, kinds: str, bound: Set[str]) -> Optional[str]:
         whole = word == SUBST_WORD and set(kinds) <= {"u"}
         quoted = set(kinds[j:end]) == {"d"} and word[end:end + 1] not in tuple(EXPANSION_FOLLOW_BAD)
         if not (whole or quoted):
-            return (f"substitution inside '{word}': the read-only verifier accepts a substitution only "
+            return (Reason("pe.guards.expansion_substitution_inside", f"substitution inside '{word}': the read-only verifier accepts a substitution only "
                     "as a whole unquoted word (cat $(ls)) or fully inside double quotes and not "
                     f"followed by any of {EXPANSION_FOLLOW_BAD!r} (\"$(ls)\"), so its output can't "
-                    "reach a subscript, modifier or glob qualifier.")
+                    "reach a subscript, modifier or glob qualifier."))
         start = end
     for j, (ch, k) in enumerate(zip(word, kinds)):
         if ch != "$" or k not in ("u", "d"):
@@ -6957,10 +6958,10 @@ def expansion_problem(word: str, kinds: str, bound: Set[str]) -> Optional[str]:
               and set(kinds[j:end]) == {"d"}
               and word[end:end + 1] not in tuple(EXPANSION_FOLLOW_BAD))
         if not ok:
-            return (f"parameter expansion in '{word}' is not allowed for the read-only verifier: only "
+            return (Reason("pe.guards.expansion_parameter_name", f"parameter expansion in '{word}' is not allowed for the read-only verifier: only "
                     "\"$name\" of a variable assigned by for/read in the same command (or "
                     "\"$PLAN_ENGINE_CLI\") is, fully inside double quotes and not followed by any of "
-                    f"{EXPANSION_FOLLOW_BAD!r}. Write the value out.")
+                    f"{EXPANSION_FOLLOW_BAD!r}. Write the value out."))
     return None
 
 
@@ -7006,9 +7007,9 @@ def verifier_check(
     if reason is None and facts.get("git") and facts.get("write"):
         # Defence in depth (P4 verification round 2): git reads files, so nothing else in the same
         # command may write one. git's own output redirection (git log > "$TMPDIR/x") stays allowed.
-        return ("a command that runs git may not also write a file (a redirect of another command, "
+        return (Reason("pe.guards.verifier_command_runs", "a command that runs git may not also write a file (a redirect of another command, "
                 "mkdir): the write could change what git reads. Run the write and git as separate "
-                "commands; git's own output redirection is allowed.")
+                "commands; git's own output redirection is allowed."))
     return reason
 
 
@@ -7054,76 +7055,76 @@ def _verifier_check(cmd: str, declared: Sequence[str], cwds: List[Optional[str]]
         # which the substitution scanner can't follow: no substitution at all next to a heredoc.
         for bad in ("$(", "`", "<(", ">("):
             if bad in lexed.exec_text:
-                return (f"'{bad}' (command/process substitution) together with a here-document is "
-                        "not allowed for the read-only verifier.")
+                return (Reason("pe.guards.verifier_command_process_substitution_together", f"'{bad}' (command/process substitution) together with a here-document is "
+                        "not allowed for the read-only verifier."))
         # The body of an UNQUOTED-delimiter here-document is expanded like a double-quoted word
         # ($name, $NAME[...] subscripts, ${...}, $[...], $((...)), backticks), and lex() moves it out
         # of the tokens the word checks see. Fail closed: no '$' or backtick in such a body at all.
         # A quoted delimiter (<<'EOF', <<"EOF", <<\EOF) keeps the body literal and stays allowed.
         for delim, quoted, body in lexed.heredocs:
             if not quoted and ("$" in body or "`" in body):
-                return (f"here-document <<{delim}: its body is expanded (unquoted delimiter) and "
+                return (Reason("pe.guards.verifier_document_body", f"here-document <<{delim}: its body is expanded (unquoted delimiter) and "
                         "contains '$' or a backtick, which the read-only verifier refuses there. "
-                        f"Quote the delimiter (<<'{delim}') to keep the body literal.")
+                        f"Quote the delimiter (<<'{delim}') to keep the body literal."))
     else:
         try:
             text, inners = substitutions(cmd, depth)
         except ValueError as e:
-            return str(e)
+            return Reason("pe.guards.verifier_substitutions_unreadable", str(e))
         outer_cwds = _verifier_cwds(text, cwds)
         for body in inners:
             reason = _verifier_check(
                 body, declared, outer_cwds, root, depth + 1, facts, scratchpad_dir=scratchpad_dir
             )
             if reason:
-                return f"in the substitution '{body.strip()[:80]}': {reason}"
+                return Reason("pe.guards.verifier_substitution", f"in the substitution '{body.strip()[:80]}': {reason}")
         if text != cmd:
             lexed = lex(text)
     if lexed is None:
-        return "could not parse the command; use simple read-only commands."
+        return Reason("pe.guards.verifier_parse_command", "could not parse the command; use simple read-only commands.")
     # Constructs whose meaning differs between shells or that the guard can't follow: rejected on
     # purpose, not by accident of tokenisation.
     if lexed.hash_word:
-        return ("an unquoted '#' at the start of a word is a comment in some shells and a word in "
-                "others; remove the comment or quote the '#'.")
+        return (Reason("pe.guards.verifier_unquoted_start", "an unquoted '#' at the start of a word is a comment in some shells and a word in "
+                "others; remove the comment or quote the '#'."))
     for ch in lexed.exec_text:
         if (ord(ch) < 32 and ch not in "\t\n") or ord(ch) == 127:
-            return (f"control character {ch!r} in the command; shells and this guard may read it "
-                    "differently. Remove it.")
+            return (Reason("pe.guards.verifier_control_character", f"control character {ch!r} in the command; shells and this guard may read it "
+                    "differently. Remove it."))
     # Substitutions were checked and replaced above; what is left is quoted or escaped text, refused
     # as before (defence in depth: the scanner and the shell must agree on every one).
     for bad in ("$(", "`", "<(", ">("):
         if bad in lexed.exec_text:
-            return (f"'{bad}' (command/process substitution) is not allowed for the read-only verifier "
-                    "outside a substitution it can check (quoted, escaped or next to a here-document).")
+            return (Reason("pe.guards.verifier_command_process_substitution_outside", f"'{bad}' (command/process substitution) is not allowed for the read-only verifier "
+                    "outside a substitution it can check (quoted, escaped or next to a here-document)."))
     toks = lexed.toks
     for i, t in enumerate(toks):
         if t.punct:
             if t.value == "&":
-                return ("'&' (a background job) is not allowed for the read-only verifier: a job that "
-                        "keeps running can change files after the guard checked a later command.")
+                return (Reason("pe.guards.verifier_background_job", "'&' (a background job) is not allowed for the read-only verifier: a job that "
+                        "keeps running can change files after the guard checked a later command."))
             if t.value == "(" and i + 1 < len(toks) and toks[i + 1].punct and toks[i + 1].value == "(" \
                     and toks[i + 1].glued:
-                return ("'((' (an arithmetic command) is not allowed for the read-only verifier: it "
-                        "evaluates variable values as arithmetic, where a subscript can run a command.")
+                return (Reason("pe.guards.verifier_arithmetic_command", "'((' (an arithmetic command) is not allowed for the read-only verifier: it "
+                        "evaluates variable values as arithmetic, where a subscript can run a command."))
             if t.value == "(" and i > 0 and not (toks[i - 1].punct
                                                 and toks[i - 1].value in COMMAND_SEPARATORS):
                 # zsh glob qualifiers (*(e:'cmd':) runs cmd), =(cmd), (a|b) pattern groups, <(...)
-                return (f"'(' after '{toks[i - 1].value}' is a glob qualifier or pattern group (zsh "
+                return (Reason("pe.guards.verifier_after_glob", f"'(' after '{toks[i - 1].value}' is a glob qualifier or pattern group (zsh "
                         "glob qualifiers run code); a '(' may only open a subshell at the start of "
-                        "a command. Quote it.")
+                        "a command. Quote it."))
             continue
         if set(t.kinds) & {"a", "l"}:
-            return (f"ANSI-C $'...' or locale $\"...\" quoting in '{t.value}' is not allowed for the "
-                    "read-only verifier; use plain single or double quotes.")
+            return (Reason("pe.guards.verifier_ansi_locale", f"ANSI-C $'...' or locale $\"...\" quoting in '{t.value}' is not allowed for the "
+                    "read-only verifier; use plain single or double quotes."))
         for j, (ch, k) in enumerate(zip(t.value, t.kinds)):
             if ch == "$" and k in ("u", "d") and j + 1 < len(t.value) and t.value[j + 1] in "{[(":
                 if t.value.startswith("${TMPDIR}", j) or (
                     _is_win() and (t.value.startswith("${TEMP}", j) or t.value.startswith("${TMP}", j))
                 ):
                     continue  # the plain braced name, for "${TMPDIR}/..." write targets
-                return (f"'${t.value[j + 1]}' expansion in '{t.value}' is not allowed for the "
-                        "read-only verifier; write the value out.")
+                return (Reason("pe.guards.verifier_expansion_value", f"'${t.value[j + 1]}' expansion in '{t.value}' is not allowed for the "
+                        "read-only verifier; write the value out."))
     segs = segments(toks)
     for seg in segs:
         _strip_keywords(seg)
@@ -7137,7 +7138,7 @@ def _verifier_check(cmd: str, declared: Sequence[str], cwds: List[Optional[str]]
                     problem = (expansion_problem(target, tk, bound)  # < file, <<< here-string
                                or literal_subscript_problem(target))
                     if problem:
-                        return f"redirection '{op} {target}': {problem}"
+                        return Reason("pe.guards.verifier_redirection", f"redirection '{op} {target}': {problem}")
                 continue
             if op in (">&", "<&") and (target.isdigit() or target == "-"):
                 continue
@@ -7145,34 +7146,34 @@ def _verifier_check(cmd: str, declared: Sequence[str], cwds: List[Optional[str]]
                 continue
             problem = temp_write_problem(target, tk, root, scratchpad_dir=scratchpad_dir)
             if problem:
-                return (f"output redirection '{op} {target}' writes a file; the verifier is read-only "
-                        f"except for temp files: {problem}")
+                return (Reason("pe.guards.verifier_output_redirection", f"output redirection '{op} {target}' writes a file; the verifier is read-only "
+                        f"except for temp files: {problem}"))
             if not (seg.argv and _norm_cmd(seg.argv[0]) == "git"):
                 facts["write"] = True
         if _seg_signature(seg) in decl_segs:
             continue  # the whole segment, assignments and wrappers included, is a declared command
         if seg.assignments:
-            return (f"variable assignment '{seg.assignments[0]}' is not allowed for the read-only "
+            return (Reason("pe.guards.verifier_variable_assignment", f"variable assignment '{seg.assignments[0]}' is not allowed for the read-only "
                     "verifier (it can change what a command runs, e.g. GIT_EXTERNAL_DIFF, PATH) "
-                    "unless the whole command is a declared verify/check command.")
+                    "unless the whole command is a declared verify/check command."))
         if seg.wrappers:
-            return (f"command wrapper '{' '.join(seg.wrappers)}' is not allowed for the read-only "
-                    "verifier; run the command directly (bare 'env' is allowed).")
+            return (Reason("pe.guards.verifier_command_wrapper", f"command wrapper '{' '.join(seg.wrappers)}' is not allowed for the read-only "
+                    "verifier; run the command directly (bare 'env' is allowed)."))
         argv = seg.argv
         if not argv:
             continue
         if len(argv) == 1 and argv[0] in _END_KEYWORDS and _unquoted(seg.argv_kinds[0]):
             continue  # fi, done, }
         if argv[0] in _REJECTED_KEYWORDS and _unquoted(seg.argv_kinds[0]):
-            return (f"shell keyword '{argv[0]}' is not allowed for the read-only verifier; only "
-                    f"{_KEYWORDS_ALLOWED}.")
+            return (Reason("pe.guards.verifier_shell_keyword", f"shell keyword '{argv[0]}' is not allowed for the read-only verifier; only "
+                    f"{_KEYWORDS_ALLOWED}."))
         # zsh ends a { } group at an unquoted '}' word even mid-line and then reads what follows
         # (probed: `{ echo hi } always { echo X }` ran echo X), so '{' and '}' must be the leading
         # or the lone word of a command; anywhere else they are refused.
         for word, wk in zip(argv, seg.argv_kinds):
             if word in ("{", "}") and _unquoted(wk):
-                return (f"an unquoted '{word}' inside a command: zsh ends or opens a {{ }} group there "
-                        "and runs what follows. End the command with ';' before '}' (or quote it).")
+                return (Reason("pe.guards.verifier_unquoted_inside", f"an unquoted '{word}' inside a command: zsh ends or opens a {{ }} group there "
+                        "and runs what follows. End the command with ';' before '}' (or quote it)."))
         # The shell turns an unquoted {a,b} into several words AFTER this guard has read them.
         for word, wk in zip(argv, seg.argv_kinds):
             problem = brace_problem(word, wk)
@@ -7198,8 +7199,8 @@ def _verifier_check(cmd: str, declared: Sequence[str], cwds: List[Optional[str]]
                     return problem
                 continue  # assigns NAME only; its words were checked like any other word
         if SUBST_WORD in argv[0]:
-            return ("a substitution in command position runs whatever it prints; the read-only "
-                    "verifier needs the command name written out.")
+            return (Reason("pe.guards.verifier_substitution_command", "a substitution in command position runs whatever it prints; the read-only "
+                    "verifier needs the command name written out."))
         base = _norm_cmd(argv[0])
         mkdir_ops: Set[int] = set()
         if base == "mkdir":
@@ -7215,25 +7216,25 @@ def _verifier_check(cmd: str, declared: Sequence[str], cwds: List[Optional[str]]
                 if idx in mkdir_ops:
                     continue
                 if SUBST_WORD in word:
-                    return (f"substitution in '{word}': '{base}' has an option policy, which can't "
+                    return (Reason("pe.guards.verifier_substitution_option", f"substitution in '{word}': '{base}' has an option policy, which can't "
                             "know what a substitution prints (it may print an option). Write the "
-                            "value out.")
+                            "value out."))
                 if "\n" in word or "\r" in word:
-                    return (f"multi-line word {word!r}: '{base}' has an option policy, which reads "
+                    return (Reason("pe.guards.verifier_multi_line", f"multi-line word {word!r}: '{base}' has an option policy, which reads "
                             "each word as one line (sed would run every line as a command). Use "
-                            "one line per word, e.g. several sed -e options.")
+                            "one line per word, e.g. several sed -e options."))
                 if word.startswith("=") and wk[:1] == "u" and word != "=":  # a lone = is literal
-                    return (f"'{word}': zsh replaces a word starting with an unquoted '=' by a "
-                            "command's path. Quote it.")
+                    return (Reason("pe.guards.verifier_zsh_replaces", f"'{word}': zsh replaces a word starting with an unquoted '=' by a "
+                            "command's path. Quote it."))
                 metas = unquoted_chars(word, wk, GLOB_META + EXTGLOB_META)
                 if metas and word != "[":  # a lone '[' (e.g. the command '[') has no ']': no glob
-                    return (f"unquoted glob character(s) {metas!r} in '{word}': '{base}' has an "
+                    return (Reason("pe.guards.verifier_unquoted_glob", f"unquoted glob character(s) {metas!r} in '{word}': '{base}' has an "
                             "option policy, which can't know what a glob expands to (several "
                             "operands, or files named like options). Quote the word or list the "
-                            "files.")
+                            "files."))
                 if any(c == "$" and k in ("u", "d") for c, k in zip(word, wk)):
-                    return (f"parameter expansion in '{word}': '{base}' has an option policy, "
-                            "which can't know what $... expands to. Write the value out.")
+                    return (Reason("pe.guards.verifier_parameter_expansion", f"parameter expansion in '{word}': '{base}' has an option policy, "
+                            "which can't know what $... expands to. Write the value out."))
         sanc = sanctioned(argv)
         if sanc:
             if sanc[0] == "cli" and sanc[1] in VERIFIER_CLI:
@@ -7241,18 +7242,18 @@ def _verifier_check(cmd: str, declared: Sequence[str], cwds: List[Optional[str]]
                 if problem:
                     return problem
                 continue
-            return f"ledger-cli.py {sanc[1]} is not available to the verifier ({sorted(VERIFIER_CLI)})."
+            return Reason("pe.guards.verifier_ledger_cli", f"ledger-cli.py {sanc[1]} is not available to the verifier ({sorted(VERIFIER_CLI)}).")
         if "/" in argv[0] or ("\\" in argv[0] and _is_win()):
             # `./sort` or `src/ls` runs a file from the repo, not the read-only system command.
-            return (f"'{argv[0]}' runs a program by path; call allowlisted commands by name "
-                    f"('{base}').")
+            return (Reason("pe.guards.verifier_runs_program", f"'{argv[0]}' runs a program by path; call allowlisted commands by name "
+                    f"('{base}')."))
         if base not in READONLY_CMDS:
             if base == "py" or base.rstrip("0123456789.") in INTERPRETERS or base in _OPAQUE_WIN_WRAPPERS:
-                return (f"'{base}' is not on the verifier's read-only allowlist; interpreters are "
+                return (Reason("pe.guards.verifier_verifiers_allowlist_interpreters", f"'{base}' is not on the verifier's read-only allowlist; interpreters are "
                         "never allowed. Read the ledger with jq instead, e.g. "
                         "jq '.phases[] | select(.id==\"P2\")' \"<state_dir>/plan-ledger.json\" "
-                        "(state_dir from: python3 \"$PLAN_ENGINE_CLI\" status --json).")
-            return f"'{base}' is not on the verifier's read-only allowlist."
+                        "(state_dir from: python3 \"$PLAN_ENGINE_CLI\" status --json)."))
+            return Reason("pe.guards.verifier_verifiers_allowlist", f"'{base}' is not on the verifier's read-only allowlist.")
         policy = VERIFIER_ARG_POLICY[base]
         if policy is not None:
             problem = policy(argv)
@@ -7270,7 +7271,7 @@ def _verifier_check(cmd: str, declared: Sequence[str], cwds: List[Optional[str]]
                 argv[idx], seg.argv_kinds[idx], root, scratchpad_dir=scratchpad_dir
             )
             if problem:
-                return f"mkdir '{argv[idx]}': {problem}"
+                return Reason("pe.guards.verifier_mkdir", f"mkdir '{argv[idx]}': {problem}")
             facts["write"] = True
         if base == "read":
             problem = read_problem(argv, seg.argv_kinds)
@@ -7280,19 +7281,19 @@ def _verifier_check(cmd: str, declared: Sequence[str], cwds: List[Optional[str]]
             for word, wk in zip(argv[1:], seg.argv_kinds[1:]):
                 if base in ZSH_PRINT_ONLY:
                     if "`" in word or not _dollars_are_bound(word, wk, bound):
-                        return (f"'{base}' is a zsh builtin; the read-only verifier lets it take a '$' "
+                        return (Reason("pe.guards.verifier_zsh_builtin_lets", f"'{base}' is a zsh builtin; the read-only verifier lets it take a '$' "
                                 "only as \"$name\" of a variable assigned by for/read in the same "
                                 f"command, never a literal '$' or backtick: {word!r}. Write the value "
-                                "without '$' or backticks.")
+                                "without '$' or backticks."))
                     continue
                 if "$" in word or "`" in word:
-                    return (f"'{base}' is a zsh builtin, which may re-evaluate an argument (name "
+                    return (Reason("pe.guards.verifier_zsh_builtin_re_evaluate", f"'{base}' is a zsh builtin, which may re-evaluate an argument (name "
                             "subscripts, arithmetic, (e) flags), and an argument containing '$' or a "
                             f"backtick can then run a command, even quoted: {word!r}. Write the value "
-                            "without '$' or backticks.")
+                            "without '$' or backticks."))
                 if SUBST_WORD in word:
-                    return (f"'{base}' is a zsh builtin, which may re-evaluate an argument, so it may "
-                            "not take a substitution's output (only echo may). Write the value out.")
+                    return (Reason("pe.guards.verifier_zsh_builtin_re_evaluate_2", f"'{base}' is a zsh builtin, which may re-evaluate an argument, so it may "
+                            "not take a substitution's output (only echo may). Write the value out."))
         problem = _literal_words_problem(
             [w for idx, w in enumerate(argv) if idx not in mkdir_ops]
         )
