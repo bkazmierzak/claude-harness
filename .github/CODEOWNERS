@@ -1,4 +1,5 @@
-# Code owners (DL-18). Branch protection requires code-owner review for these paths.
+# Code owners (DL-18). These take effect only if branch protection requires code-owner review,
+# which main does not yet (its one required check is bench-d2).
 # The last matching pattern takes precedence.
 
 # Default owner for everything.
