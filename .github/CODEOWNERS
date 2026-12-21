@@ -1,0 +1,25 @@
+# Code owners (DL-18). These take effect only if branch protection requires code-owner review,
+# which main does not yet (its one required check is bench-d2).
+# The last matching pattern takes precedence.
+
+# Default owner for everything.
+*                                                   @bkazmierzak
+
+# Guards
+/plugins/*/hooks/guard_*.py                         @bkazmierzak
+/plugins/python-hooks/hooks/pip_guard.py            @bkazmierzak
+/plugins/plan-engine/hooks/plan_engine/guards.py    @bkazmierzak
+
+# Tests, including the public bench subset (D2 gate)
+/tests/                                             @bkazmierzak
+/tests/bench/                                       @bkazmierzak
+
+# Protected paths, hardening profile and the denial-site registry
+/core/protected-paths.json                          @bkazmierzak
+/core/hardening-profile.json                        @bkazmierzak
+/core/recorder/                                     @bkazmierzak
+
+# Workflows, repository configuration and agent configuration
+/.github/                                           @bkazmierzak
+/.mcp.json                                          @bkazmierzak
+/.claude/                                           @bkazmierzak
