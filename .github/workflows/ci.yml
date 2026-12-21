@@ -6,14 +6,43 @@ on:
     tags: ["v*"]
   pull_request:
 
+# No workflow-wide grants: each job declares the scopes it needs (DL-18).
+permissions: {}
+
 defaults:
   run:
     shell: bash
 
 jobs:
+  # Public D2 subset as its own job, so branch protection can require it by name (RC-5, Q47, Q82).
+  # The Test matrix below also runs all of tests/bench/ (D2 and the D5 latency probe) on every OS.
+  bench-d2:
+    name: bench-d2
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.11"
+
+      - name: Run public D2 subset (block rate, false-block rate, denial sites)
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python -m unittest discover -s tests/bench -t tests/bench -p 'test_d2_*.py' -v
+
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -21,10 +50,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.11"
 
@@ -69,7 +98,7 @@ jobs:
 
       - name: Install just (Linux and Windows)
         if: runner.os == 'Linux' || runner.os == 'Windows'
-        uses: extractions/setup-just@v2
+        uses: extractions/setup-just@dd310ad5a97d8e7b41793f8ef055398d51ad4de6 # v2.0.0
 
       - name: Resolve portable Python command
         run: |
